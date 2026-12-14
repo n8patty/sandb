@@ -34,7 +34,7 @@ A high-performance, ACID-compliant relational database written in pure Go (**Go 
   - PostgreSQL-style SQL `COPY <table|(SELECT ...)> TO '<file>'|STDOUT WITH (FORMAT csv|json|jsonl, HEADER true|false, DELIMITER ',', PRETTY true|false)`.
   - Standard Go `database/sql/driver` (`import _ "sandb/pkg/sandb"`).
   - **PostgreSQL v3 Wire Protocol** TCP server (`-listen :5432`, compatible with `psql` and standard PG clients).
-  - Interactive SQL REPL CLI (with `.mode table|json|json-pretty|jsonl|csv` and `.export`), batch `-format` / `-export-json` / `-export-csv-dir` flags, and built-in benchmark runner.
+  - Full-featured interactive SQL REPL (pure Go raw terminal line editor with **Up/Down** persistent history in `~/.sandb_history`, **Left/Right/Home/End/word** editing, **Ctrl-R** reverse incremental search, **Tab** schema-aware autocompletion for SQL keywords/tables/columns/commands, Unicode box-drawing tables with color & right-aligned numbers, `psql`-style `\dt`/`\d`/`\di`/`\dc`/`\q` shortcuts, `.mode` & `.export`), batch `-format` / `-export-json` / `-export-csv-dir` flags, and built-in benchmark runner.
 
 ## Quick Start
 
