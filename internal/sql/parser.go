@@ -198,7 +198,21 @@ func (p *parser) parseStmt() (Stmt, error) {
 			}
 			return &ShowConstraintsStmt{TableName: tbl}, nil
 		}
-		return nil, p.errorf("expected TABLES, INDEXES, or CONSTRAINTS after SHOW, got %q", p.cur.Text)
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIME") {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+				return nil, p.errorf("expected ZONE after SHOW TIME, got %q", p.cur.Text)
+			}
+			p.advance()
+			return &ShowTimeZoneStmt{}, nil
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIMEZONE") {
+			p.advance()
+			return &ShowTimeZoneStmt{}, nil
+		}
+		return nil, p.errorf("expected TABLES, INDEXES, CONSTRAINTS, or TIME ZONE after SHOW, got %q", p.cur.Text)
+	case KwSET:
+		return p.parseSetStmt()
 	case KwDESCRIBE:
 		p.advance()
 		tbl, err := p.expectIdent()
@@ -211,6 +225,53 @@ func (p *parser) parseStmt() (Stmt, error) {
 	default:
 		return nil, p.errorf("unexpected token %q at start of statement", p.cur.Text)
 	}
+}
+
+func (p *parser) parseSetStmt() (Stmt, error) {
+	p.advance() // SET
+	// Optional SESSION keyword (PostgreSQL: SET SESSION TIME ZONE '...')
+	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SESSION") {
+		p.advance()
+	}
+	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIME") {
+		p.advance()
+		if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+			return nil, p.errorf("expected ZONE after SET TIME, got %q", p.cur.Text)
+		}
+		p.advance()
+	} else if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIMEZONE") {
+		p.advance()
+	} else {
+		return nil, p.errorf("expected TIME ZONE after SET, got %q", p.cur.Text)
+	}
+
+	// Optional '=' or 'TO'
+	if p.cur.Kind == TokEq || p.cur.Kind == KwTO {
+		p.advance()
+	}
+
+	var zone string
+	switch p.cur.Kind {
+	case TokString:
+		zone = p.advance().Text
+	case KwDEFAULT:
+		p.advance()
+		zone = "DEFAULT"
+	case TokIdent:
+		zone = p.advance().Text
+	case TokInt:
+		hrs := p.advance().Text
+		zone = "+" + hrs
+	case TokPlus, TokMinus:
+		sign := p.advance().Text
+		if p.cur.Kind != TokInt {
+			return nil, p.errorf("expected integer hour offset after %s in SET TIME ZONE, got %q", sign, p.cur.Text)
+		}
+		zone = sign + p.advance().Text
+	default:
+		return nil, p.errorf("expected timezone name, offset, LOCAL, or DEFAULT, got %q", p.cur.Text)
+	}
+	return &SetTimeZoneStmt{Zone: zone}, nil
 }
 
 // --- COPY TO Serialization Parsing ---
@@ -416,7 +477,7 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	}
 
 	for {
-		if p.cur.Kind == KwPRIMARY || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwCHECK || p.cur.Kind == KwCONSTRAINT {
+		if p.cur.Kind == KwPRIMARY || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwCHECK || p.cur.Kind == KwFOREIGN || p.cur.Kind == KwCONSTRAINT {
 			tc, err := p.parseTableConstraint()
 			if err != nil {
 				return nil, err
@@ -484,9 +545,119 @@ func (p *parser) parseTableConstraint() (TableConstraint, error) {
 		tc.IsCheck = true
 		tc.Check = chk
 		return tc, nil
+	case KwFOREIGN:
+		p.advance()
+		if _, err := p.expect(KwKEY); err != nil {
+			return tc, err
+		}
+		cols, err := p.parseIdentList()
+		if err != nil {
+			return tc, err
+		}
+		fk, err := p.parseReferencesClause(tc.Name, cols)
+		if err != nil {
+			return tc, err
+		}
+		tc.IsForeignKey = true
+		tc.Columns = cols
+		tc.ForeignKey = fk
+		return tc, nil
 	default:
-		return tc, p.errorf("expected PRIMARY KEY, UNIQUE, or CHECK in constraint, got %q", p.cur.Text)
+		return tc, p.errorf("expected PRIMARY KEY, UNIQUE, CHECK, or FOREIGN KEY in constraint, got %q", p.cur.Text)
 	}
+}
+
+func (p *parser) parseReferencesClause(name string, cols []string) (ForeignKeySpec, error) {
+	if _, err := p.expect(KwREFERENCES); err != nil {
+		return ForeignKeySpec{}, err
+	}
+	refTable, err := p.expectIdent()
+	if err != nil {
+		return ForeignKeySpec{}, err
+	}
+	var refCols []string
+	if p.cur.Kind == TokLParen {
+		refCols, err = p.parseIdentList()
+		if err != nil {
+			return ForeignKeySpec{}, err
+		}
+	}
+	fk := ForeignKeySpec{
+		Name:       name,
+		Columns:    cols,
+		RefTable:   refTable,
+		RefColumns: refCols,
+		OnDelete:   FKActionNoAction,
+		OnUpdate:   FKActionNoAction,
+	}
+	for {
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "MATCH") {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "SIMPLE") {
+				return fk, p.errorf("only MATCH SIMPLE is supported for FOREIGN KEY, got %q", p.cur.Text)
+			}
+			p.advance()
+			continue
+		}
+		if p.cur.Kind == KwON {
+			p.advance()
+			switch p.cur.Kind {
+			case KwDELETE:
+				p.advance()
+				act, err := p.parseFKAction()
+				if err != nil {
+					return fk, err
+				}
+				fk.OnDelete = act
+			case KwUPDATE:
+				p.advance()
+				act, err := p.parseFKAction()
+				if err != nil {
+					return fk, err
+				}
+				fk.OnUpdate = act
+			default:
+				return fk, p.errorf("expected DELETE or UPDATE after ON in FOREIGN KEY, got %q", p.cur.Text)
+			}
+			continue
+		}
+		break
+	}
+	return fk, nil
+}
+
+func (p *parser) parseFKAction() (FKAction, error) {
+	if p.cur.Kind == TokIdent {
+		switch strings.ToUpper(p.cur.Text) {
+		case "NO":
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ACTION") {
+				return FKActionNoAction, p.errorf("expected ACTION after NO, got %q", p.cur.Text)
+			}
+			p.advance()
+			return FKActionNoAction, nil
+		case "RESTRICT":
+			p.advance()
+			return FKActionRestrict, nil
+		case "CASCADE":
+			p.advance()
+			return FKActionCascade, nil
+		}
+	}
+	if p.cur.Kind == KwSET {
+		p.advance()
+		switch p.cur.Kind {
+		case KwNULL:
+			p.advance()
+			return FKActionSetNull, nil
+		case KwDEFAULT:
+			p.advance()
+			return FKActionSetDefault, nil
+		default:
+			return FKActionNoAction, p.errorf("expected NULL or DEFAULT after SET, got %q", p.cur.Text)
+		}
+	}
+	return FKActionNoAction, p.errorf("expected NO ACTION, RESTRICT, CASCADE, SET NULL, or SET DEFAULT, got %q", p.cur.Text)
 }
 
 func (p *parser) parseCheckClause(name string) (CheckSpec, error) {
@@ -589,6 +760,12 @@ func (p *parser) parseColumnSpec() (ColumnSpec, error) {
 				return cs, err
 			}
 			cs.Checks = append(cs.Checks, chk)
+		case KwREFERENCES:
+			fk, err := p.parseReferencesClause(pendingName, []string{colName})
+			if err != nil {
+				return cs, err
+			}
+			cs.References = &fk
 		case KwDEFAULT:
 			p.advance()
 			defExpr, err := p.parseExpr(precLowest)
@@ -624,7 +801,7 @@ func (p *parser) parseDataTypeWithSerial() (types.DataType, bool, error) {
 		p.advance()
 		typeName = "CHARACTER VARYING"
 	}
-	// Consume optional length/precision specifier like VARCHAR(255) or DECIMAL(10,2)
+	// Consume optional length/precision specifier like VARCHAR(255), DECIMAL(10,2), or TIMESTAMP(6)
 	if p.cur.Kind == TokLParen {
 		p.advance()
 		for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
@@ -632,6 +809,32 @@ func (p *parser) parseDataTypeWithSerial() (types.DataType, bool, error) {
 		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return types.TypeNull, false, err
+		}
+	}
+	// Handle TIMESTAMP [(p)] WITH TIME ZONE and TIMESTAMP [(p)] WITHOUT TIME ZONE
+	if typeName == "TIMESTAMP" {
+		if p.cur.Kind == KwWITH {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "TIME") {
+				return types.TypeNull, false, p.errorf("expected TIME after TIMESTAMP WITH, got %q", p.cur.Text)
+			}
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+				return types.TypeNull, false, p.errorf("expected ZONE after TIMESTAMP WITH TIME, got %q", p.cur.Text)
+			}
+			p.advance()
+			typeName = "TIMESTAMP WITH TIME ZONE"
+		} else if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "WITHOUT") {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "TIME") {
+				return types.TypeNull, false, p.errorf("expected TIME after TIMESTAMP WITHOUT, got %q", p.cur.Text)
+			}
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+				return types.TypeNull, false, p.errorf("expected ZONE after TIMESTAMP WITHOUT TIME, got %q", p.cur.Text)
+			}
+			p.advance()
+			typeName = "TIMESTAMP WITHOUT TIME ZONE"
 		}
 	}
 	dt, ok := types.ParseDataType(typeName)
@@ -712,7 +915,16 @@ func (p *parser) parseDropStmt() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &DropTableStmt{Name: name, IfExists: ifExists}, nil
+		cascade := false
+		if p.cur.Kind == TokIdent {
+			if strings.EqualFold(p.cur.Text, "CASCADE") {
+				cascade = true
+				p.advance()
+			} else if strings.EqualFold(p.cur.Text, "RESTRICT") {
+				p.advance()
+			}
+		}
+		return &DropTableStmt{Name: name, IfExists: ifExists, Cascade: cascade}, nil
 	case KwINDEX:
 		p.advance()
 		ifExists := false
@@ -753,7 +965,7 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 	switch p.cur.Kind {
 	case KwADD:
 		p.advance()
-		if p.cur.Kind == KwCONSTRAINT || p.cur.Kind == KwCHECK || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwPRIMARY {
+		if p.cur.Kind == KwCONSTRAINT || p.cur.Kind == KwCHECK || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwPRIMARY || p.cur.Kind == KwFOREIGN {
 			tc, err := p.parseTableConstraint()
 			if err != nil {
 				return nil, err
@@ -1392,15 +1604,16 @@ func (p *parser) parseIdentList() ([]string, error) {
 // --- Pratt Expression Parser ---
 
 const (
-	precLowest  = 1
-	precOr      = 2
-	precAnd     = 3
-	precNot     = 4
-	precCompare = 5 // =, !=, <, <=, >, >=, IS, IN, BETWEEN, LIKE
-	precConcat  = 6 // ||
-	precAdd     = 7 // +, -
-	precMul     = 8 // *, /, %
-	precUnary   = 9 // -x, +x
+	precLowest     = 1
+	precOr         = 2
+	precAnd        = 3
+	precNot        = 4
+	precCompare    = 5  // =, !=, <, <=, >, >=, IS, IN, BETWEEN, LIKE
+	precConcat     = 6  // ||
+	precAdd        = 7  // +, -
+	precMul        = 8  // *, /, %
+	precUnary      = 9  // -x, +x
+	precAtTimeZone = 10 // AT TIME ZONE
 )
 
 func infixPrecedence(k TokenKind) int {
@@ -1432,9 +1645,29 @@ func (p *parser) parseExpr(minPrec int) (Expr, error) {
 
 func (p *parser) parseExprContinuing(left Expr, minPrec int) (Expr, error) {
 	for {
+		isAtTZ := p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "AT") &&
+			p.peek.Kind == TokIdent && strings.EqualFold(p.peek.Text, "TIME")
 		prec := infixPrecedence(p.cur.Kind)
+		if isAtTZ {
+			prec = precAtTimeZone
+		}
 		if prec == 0 || prec < minPrec {
 			break
+		}
+
+		if isAtTZ {
+			p.advance() // AT
+			p.advance() // TIME
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+				return nil, p.errorf("expected ZONE after AT TIME, got %q", p.cur.Text)
+			}
+			p.advance() // ZONE
+			zoneExpr, err := p.parseExpr(precAtTimeZone + 1)
+			if err != nil {
+				return nil, err
+			}
+			left = &AtTimeZoneExpr{Expr: left, Zone: zoneExpr}
+			continue
 		}
 
 		// Handle NOT IN / NOT BETWEEN / NOT LIKE / NOT ILIKE
@@ -1594,6 +1827,19 @@ func (p *parser) parsePrefix() (Expr, error) {
 		p.advance()
 		return &DefaultValueExpr{}, nil
 
+	case KwCURRENT_TIMESTAMP:
+		p.advance()
+		if p.cur.Kind == TokLParen {
+			p.advance()
+			if p.cur.Kind == TokInt {
+				p.advance()
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+		}
+		return &CallExpr{Name: "CURRENT_TIMESTAMP"}, nil
+
 	case TokParam:
 		p.advance()
 		idx, err := strconv.Atoi(tok.Text)
@@ -1709,6 +1955,45 @@ func (p *parser) parsePrefix() (Expr, error) {
 	// Identifier or Function call (also allow LEFT/RIGHT as string functions when followed by '(')
 	if tok.Kind == TokIdent || ((tok.Kind == KwLEFT || tok.Kind == KwRIGHT) && p.peek.Kind == TokLParen) ||
 		tok.Kind == KwKEY || tok.Kind == KwFIRST || tok.Kind == KwLAST || tok.Kind == KwOFFSET {
+		// SQL EXTRACT(field FROM expr)
+		if tok.Kind == TokIdent && strings.EqualFold(tok.Text, "EXTRACT") && p.peek.Kind == TokLParen {
+			return p.parseExtractExpr()
+		}
+		// Typed timestamp literals: TIMESTAMPTZ '...', TIMESTAMP '...', TIMESTAMP [WITH|WITHOUT] TIME ZONE '...'
+		if tok.Kind == TokIdent && strings.EqualFold(tok.Text, "TIMESTAMPTZ") && p.peek.Kind == TokString {
+			p.advance()
+			s := p.advance().Text
+			return &CastExpr{Expr: &LiteralExpr{Val: types.TextValue(s)}, Target: types.TypeTimestamptz}, nil
+		}
+		if tok.Kind == TokIdent && strings.EqualFold(tok.Text, "TIMESTAMP") {
+			if p.peek.Kind == TokString {
+				p.advance()
+				s := p.advance().Text
+				return &CastExpr{Expr: &LiteralExpr{Val: types.TextValue(s)}, Target: types.TypeTimestamp}, nil
+			}
+			if p.peek.Kind == KwWITH || (p.peek.Kind == TokIdent && strings.EqualFold(p.peek.Text, "WITHOUT")) {
+				p.advance() // TIMESTAMP
+				isWith := p.cur.Kind == KwWITH
+				p.advance() // WITH or WITHOUT
+				if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "TIME") {
+					return nil, p.errorf("expected TIME in TIMESTAMP literal, got %q", p.cur.Text)
+				}
+				p.advance()
+				if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
+					return nil, p.errorf("expected ZONE in TIMESTAMP literal, got %q", p.cur.Text)
+				}
+				p.advance()
+				strTok, err := p.expect(TokString)
+				if err != nil {
+					return nil, err
+				}
+				target := types.TypeTimestamp
+				if isWith {
+					target = types.TypeTimestamptz
+				}
+				return &CastExpr{Expr: &LiteralExpr{Val: types.TextValue(strTok.Text)}, Target: target}, nil
+			}
+		}
 		name := p.advance().Text
 		if p.cur.Kind == TokLParen {
 			return p.parseCallExpr(name)
@@ -1729,6 +2014,28 @@ func (p *parser) parsePrefix() (Expr, error) {
 
 // sentinel to keep switch tidy
 const KwREPLACE_UNUSED_GUARD TokenKind = -1
+
+func (p *parser) parseExtractExpr() (*ExtractExpr, error) {
+	p.advance() // EXTRACT
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind != TokIdent {
+		return nil, p.errorf("expected date/time field name in EXTRACT, got %q", p.cur.Text)
+	}
+	field := strings.ToUpper(p.advance().Text)
+	if _, err := p.expect(KwFROM); err != nil {
+		return nil, err
+	}
+	expr, err := p.parseExpr(precLowest)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return &ExtractExpr{Field: field, Expr: expr}, nil
+}
 
 func (p *parser) parseCallExpr(name string) (*CallExpr, error) {
 	p.advance() // '('

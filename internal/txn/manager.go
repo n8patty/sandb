@@ -100,6 +100,36 @@ func (tx *Tx) HasWrites() bool {
 	return false
 }
 
+// WriteSnapshot captures a transaction's write buffers for statement-level rollback.
+type WriteSnapshot struct {
+	tableWrites map[uint32]*TableWriteBuf
+	indexWrites map[uint32]*IndexWriteBuf
+}
+
+// SnapshotWrites saves a copy of the transaction's current write buffers.
+func (tx *Tx) SnapshotWrites() WriteSnapshot {
+	var snap WriteSnapshot
+	if len(tx.TableWrites) > 0 {
+		snap.tableWrites = make(map[uint32]*TableWriteBuf, len(tx.TableWrites))
+		for id, tb := range tx.TableWrites {
+			snap.tableWrites[id] = tb.Clone()
+		}
+	}
+	if len(tx.IndexWrites) > 0 {
+		snap.indexWrites = make(map[uint32]*IndexWriteBuf, len(tx.IndexWrites))
+		for id, ib := range tx.IndexWrites {
+			snap.indexWrites[id] = ib.Clone()
+		}
+	}
+	return snap
+}
+
+// RestoreWrites rolls back a transaction's write buffers to a previously captured snapshot.
+func (tx *Tx) RestoreWrites(snap WriteSnapshot) {
+	tx.TableWrites = snap.tableWrites
+	tx.IndexWrites = snap.indexWrites
+}
+
 // Manager coordinates MVCC timestamps, active read snapshots, GC watermarks, and row locks.
 type Manager struct {
 	nextTxID    atomic.Uint64

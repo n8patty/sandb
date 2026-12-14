@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"sandb/internal/txn"
+	"sandb/internal/types"
 	"sandb/pkg/sandb"
 )
 
@@ -1058,6 +1059,394 @@ func TestJSONAndCSVSerialization(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(csvDir, "sites.csv")); err != nil {
 		t.Fatalf("missing sites.csv: %v", err)
+	}
+}
+
+func TestForeignKeysAndReferentialActions(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fk.sdb")
+	db, err := sandb.Open(dbPath, sandb.WithSyncMode(sandb.SyncFull))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Parent tables (PK and UNIQUE parent keys, plus composite PK)
+	mustExec(t, db, `
+		CREATE TABLE orgs (
+			id INTEGER PRIMARY KEY,
+			code TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL
+		);
+		CREATE TABLE products (
+			org_id INTEGER NOT NULL,
+			sku TEXT NOT NULL,
+			title TEXT NOT NULL,
+			PRIMARY KEY (org_id, sku),
+			CONSTRAINT fk_prod_org FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE ON UPDATE CASCADE
+		);
+	`)
+
+	// Invalid FK DDL checks
+	if _, err := db.Exec(`CREATE TABLE bad_ref_tbl (id INT PRIMARY KEY, x INT REFERENCES nonexistent(id))`); err == nil {
+		t.Fatalf("expected error referencing nonexistent table")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_non_unique (id INT PRIMARY KEY, nm TEXT REFERENCES orgs(name))`); err == nil {
+		t.Fatalf("expected error referencing non-unique column")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_type_fk (id INT PRIMARY KEY, org_id TEXT REFERENCES orgs(id))`); err == nil {
+		t.Fatalf("expected error for incompatible FK column types")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_arity_fk (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES products(org_id, sku))`); err == nil {
+		t.Fatalf("expected error for mismatched FK column count")
+	}
+
+	// 2. Child tables exercising RESTRICT, CASCADE, SET NULL, SET DEFAULT, UNIQUE-ref, composite FK, and self-referencing FK
+	mustExec(t, db, `
+		CREATE TABLE order_lines (
+			id SERIAL PRIMARY KEY,
+			org_id INTEGER,
+			sku TEXT,
+			qty INTEGER NOT NULL CHECK (qty > 0),
+			CONSTRAINT fk_line_prod FOREIGN KEY (org_id, sku) REFERENCES products(org_id, sku) ON DELETE CASCADE ON UPDATE CASCADE
+		);
+		CREATE TABLE audits (
+			id SERIAL PRIMARY KEY,
+			org_code TEXT REFERENCES orgs(code) ON DELETE RESTRICT ON UPDATE CASCADE
+		);
+		CREATE TABLE tickets (
+			id SERIAL PRIMARY KEY,
+			owner_org INTEGER REFERENCES orgs(id) ON DELETE SET NULL,
+			fallback_org INTEGER NOT NULL DEFAULT 0 REFERENCES orgs(id) ON DELETE SET DEFAULT
+		);
+		CREATE TABLE employees (
+			id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			manager_id INTEGER REFERENCES employees(id) ON DELETE RESTRICT ON UPDATE CASCADE
+		);
+	`)
+
+	// Seed orgs (including fallback org 0)
+	mustExec(t, db, `INSERT INTO orgs VALUES (0, 'DEFAULT', 'Unassigned'), (1, 'ENG', 'Engineering'), (2, 'OPS', 'Operations')`)
+	mustExec(t, db, `INSERT INTO products VALUES (1, 'VSP-5600', 'Hitachi VSP 5600'), (1, 'HNAS-5300', 'Hitachi NAS 5300'), (2, 'MDS-9710', 'Cisco MDS 9710')`)
+
+	// Reject orphan insert on single & composite FKs
+	if _, err := db.Exec(`INSERT INTO products VALUES (99, 'BAD', 'No Org')`); err == nil {
+		t.Fatalf("expected FK violation inserting product with unknown org_id")
+	}
+	if _, err := db.Exec(`INSERT INTO order_lines (org_id, sku, qty) VALUES (1, 'NO-SUCH-SKU', 2)`); err == nil {
+		t.Fatalf("expected composite FK violation")
+	}
+	// MATCH SIMPLE: partial NULL in composite FK must be permitted!
+	mustExec(t, db, `INSERT INTO order_lines (org_id, sku, qty) VALUES (1, NULL, 5)`)
+	mustExec(t, db, `INSERT INTO order_lines (org_id, sku, qty) VALUES (1, 'VSP-5600', 2), (1, 'HNAS-5300', 3), (2, 'MDS-9710', 1)`)
+
+	// 3. ON UPDATE CASCADE (multi-level: orgs -> products -> order_lines, plus UNIQUE ref audits)
+	mustExec(t, db, `INSERT INTO audits (org_code) VALUES ('ENG')`)
+	mustExec(t, db, `UPDATE orgs SET id = 10, code = 'ENG-CORE' WHERE id = 1`)
+	rProd := mustExec(t, db, `SELECT org_id, sku FROM products WHERE sku = 'VSP-5600'`)
+	if len(rProd.Rows) != 1 || rProd.Rows[0][0].AsInt() != 10 {
+		t.Fatalf("ON UPDATE CASCADE to products failed: %v", rProd.Rows)
+	}
+	rLines := mustExec(t, db, `SELECT COUNT(*) FROM order_lines WHERE org_id = 10 AND sku IS NOT NULL`)
+	if rLines.Rows[0][0].AsInt() != 2 {
+		t.Fatalf("2-level ON UPDATE CASCADE to order_lines expected 2 rows, got %v", rLines.Rows[0][0])
+	}
+	rAud := mustExec(t, db, `SELECT org_code FROM audits`)
+	if len(rAud.Rows) != 1 || rAud.Rows[0][0].AsText() != "ENG-CORE" {
+		t.Fatalf("ON UPDATE CASCADE via UNIQUE column failed: %v", rAud.Rows)
+	}
+
+	// 4. ON DELETE RESTRICT blocks deleting org 10 while audit references 'ENG-CORE'
+	if _, err := db.Exec(`DELETE FROM orgs WHERE id = 10`); err == nil {
+		t.Fatalf("expected ON DELETE RESTRICT on audits to block deleting org 10")
+	}
+	// Atomicity check: products & order_lines must NOT have been deleted when sibling RESTRICT failed!
+	rStill := mustExec(t, db, `SELECT COUNT(*) FROM order_lines WHERE org_id = 10 AND sku IS NOT NULL`)
+	if rStill.Rows[0][0].AsInt() != 2 {
+		t.Fatalf("expected rollback of cascade on RESTRICT error; got %v order_lines", rStill.Rows[0][0])
+	}
+
+	// 5. Remove blocking audit row, add ticket referencing org 10, then delete org 10:
+	//    - products + order_lines CASCADE delete
+	//    - tickets.owner_org SET NULL
+	//    - tickets.fallback_org SET DEFAULT (0)
+	mustExec(t, db, `DELETE FROM audits WHERE org_code = 'ENG-CORE'`)
+	mustExec(t, db, `INSERT INTO tickets (owner_org, fallback_org) VALUES (10, 10)`)
+	mustExec(t, db, `DELETE FROM orgs WHERE id = 10`)
+
+	rProdAfter := mustExec(t, db, `SELECT COUNT(*) FROM products WHERE org_id = 10`)
+	if rProdAfter.Rows[0][0].AsInt() != 0 {
+		t.Fatalf("expected products for org 10 to cascade-delete, got %v", rProdAfter.Rows[0][0])
+	}
+	rLinesAfter := mustExec(t, db, `SELECT COUNT(*) FROM order_lines WHERE org_id = 10 AND sku IS NOT NULL`)
+	if rLinesAfter.Rows[0][0].AsInt() != 0 {
+		t.Fatalf("expected order_lines for org 10 to 2-level cascade-delete, got %v", rLinesAfter.Rows[0][0])
+	}
+	rTkt := mustExec(t, db, `SELECT owner_org, fallback_org FROM tickets`)
+	if len(rTkt.Rows) != 1 || !rTkt.Rows[0][0].IsNull() || rTkt.Rows[0][1].AsInt() != 0 {
+		t.Fatalf("expected ON DELETE SET NULL & SET DEFAULT -> (NULL, 0), got %v", rTkt.Rows)
+	}
+
+	// 6. ON DELETE SET NULL on a NOT NULL column must fail and roll back cleanly inside explicit tx!
+	mustExec(t, db, `CREATE TABLE strict_child (id SERIAL PRIMARY KEY, org_id INT NOT NULL REFERENCES orgs(id) ON DELETE SET NULL)`)
+	mustExec(t, db, `INSERT INTO strict_child (org_id) VALUES (2)`)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DELETE FROM orgs WHERE id = 2`); err == nil {
+		t.Fatalf("expected ON DELETE SET NULL on NOT NULL column to fail")
+	}
+	// Transaction write buffer must remain clean after statement rollback
+	rOrg2, err := tx.Query(`SELECT COUNT(*) FROM orgs WHERE id = 2`)
+	if err != nil || rOrg2.Rows[0][0].AsInt() != 1 {
+		t.Fatalf("expected org 2 to remain intact after failed statement rollback: rows=%v err=%v", rOrg2.Rows, err)
+	}
+	_ = tx.Rollback()
+
+	// 7. Self-referencing FK: self-loop insert, out-of-order multi-row insert, self ON UPDATE CASCADE, multi-row DELETE
+	mustExec(t, db, `INSERT INTO employees VALUES (1, 'CEO', 1)`) // self-referencing row
+	mustExec(t, db, `INSERT INTO employees VALUES (3, 'Dev', 2), (2, 'VP', 1)`)
+	if _, err := db.Exec(`DELETE FROM employees WHERE id = 1`); err == nil {
+		t.Fatalf("expected ON DELETE RESTRICT on self-referencing FK when VP references CEO")
+	}
+	// Self-referencing ON UPDATE CASCADE (CEO id 1 -> 100 updates both CEO.manager_id and VP.manager_id!)
+	mustExec(t, db, `UPDATE employees SET id = 100 WHERE id = 1`)
+	rEmp := mustExec(t, db, `SELECT id, manager_id FROM employees ORDER BY id ASC`)
+	if len(rEmp.Rows) != 3 ||
+		rEmp.Rows[0][0].AsInt() != 2 || rEmp.Rows[0][1].AsInt() != 100 ||
+		rEmp.Rows[1][0].AsInt() != 3 || rEmp.Rows[1][1].AsInt() != 2 ||
+		rEmp.Rows[2][0].AsInt() != 100 || rEmp.Rows[2][1].AsInt() != 100 {
+		t.Fatalf("self-referencing ON UPDATE CASCADE mismatch: %v", rEmp.Rows)
+	}
+	// Multi-row DELETE removing entire self-referencing hierarchy at once must succeed!
+	mustExec(t, db, `DELETE FROM employees`)
+
+	// 8. DROP TABLE / DROP UNIQUE dependency protection
+	if _, err := db.Exec(`DROP TABLE orgs`); err == nil {
+		t.Fatalf("expected DROP TABLE orgs to be blocked by FK dependencies")
+	}
+	if _, err := db.Exec(`ALTER TABLE orgs DROP CONSTRAINT orgs_code_key`); err == nil {
+		t.Fatalf("expected dropping UNIQUE constraint referenced by audits FK to fail")
+	}
+
+	// 9. ALTER TABLE ADD CONSTRAINT FOREIGN KEY validates existing rows + SHOW CONSTRAINTS + persistence
+	mustExec(t, db, `CREATE TABLE notes (id SERIAL PRIMARY KEY, org_id INT)`)
+	mustExec(t, db, `INSERT INTO notes (org_id) VALUES (999)`)
+	if _, err := db.Exec(`ALTER TABLE notes ADD CONSTRAINT fk_notes_org FOREIGN KEY (org_id) REFERENCES orgs(id)`); err == nil {
+		t.Fatalf("expected ALTER TABLE ADD FOREIGN KEY to fail on orphan row org_id=999")
+	}
+	mustExec(t, db, `UPDATE notes SET org_id = 2`)
+	mustExec(t, db, `ALTER TABLE notes ADD CONSTRAINT fk_notes_org FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT`)
+
+	rCons := mustExec(t, db, `SHOW CONSTRAINTS FROM notes`)
+	foundFK := false
+	for _, r := range rCons.Rows {
+		if r[0].AsText() == "fk_notes_org" && r[2].AsText() == "FOREIGN KEY" {
+			foundFK = true
+		}
+	}
+	if !foundFK {
+		t.Fatalf("SHOW CONSTRAINTS did not report fk_notes_org: %v", rCons.Rows)
+	}
+
+	// Persist across Close + Reopen (catalog & WAL recovery)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sandb.Open(dbPath, sandb.WithSyncMode(sandb.SyncFull))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	if _, err := reopened.Exec(`INSERT INTO notes (org_id) VALUES (777)`); err == nil {
+		t.Fatalf("expected persisted FK constraint to reject orphan insert after restart")
+	}
+	// DROP CONSTRAINT disables FK check
+	mustExec(t, reopened, `ALTER TABLE notes DROP CONSTRAINT fk_notes_org`)
+	mustExec(t, reopened, `INSERT INTO notes (org_id) VALUES (777)`)
+
+	// DROP TABLE ... CASCADE removes dependent FKs on child tables and drops parent table!
+	mustExec(t, reopened, `DROP TABLE orgs CASCADE`)
+	// Child table strict_child still exists and now accepts any org_id
+	mustExec(t, reopened, `INSERT INTO strict_child (org_id) VALUES (4242)`)
+}
+
+func TestTimezonesAndTimestamptz(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tz.sdb")
+	db, err := sandb.Open(dbPath, sandb.WithSyncMode(sandb.SyncFull))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default session timezone is UTC
+	rTZ := mustExec(t, db, `SHOW TIME ZONE`)
+	if len(rTZ.Rows) != 1 || rTZ.Rows[0][0].AsText() != "UTC" {
+		t.Fatalf("expected default TimeZone UTC, got %v", rTZ.Rows)
+	}
+
+	mustExec(t, db, `
+		CREATE TABLE events (
+			id SERIAL PRIMARY KEY,
+			label TEXT NOT NULL,
+			occurred_at TIMESTAMPTZ NOT NULL,
+			recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			wall_time TIMESTAMP WITHOUT TIME ZONE
+		);
+		CREATE INDEX idx_events_occurred ON events (occurred_at);
+	`)
+
+	// 2. Insert the EXACT same UTC instant (2026-12-14T16:00:00Z) in 5 different timezone formats + Go time.Time!
+	tokyoLoc, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goInstant := time.Date(2026, 12, 15, 1, 0, 0, 0, tokyoLoc) // == 2026-12-14T16:00:00Z
+
+	mustExec(t, db, `INSERT INTO events (label, occurred_at, wall_time) VALUES
+		('utc', '2026-12-14T16:00:00Z', '2026-12-14 16:00:00'),
+		('chicago_offset', '2026-12-14 10:00:00-06:00', '2026-12-14 10:00:00'),
+		('ny_offset', '2026-12-14 11:00:00-05', '2026-12-14 11:00:00'),
+		('tokyo_offset', '2026-12-15 01:00:00+09:00', '2026-12-15 01:00:00'),
+		('chicago_iana', '2026-12-14 10:00:00 America/Chicago', '2026-12-14 10:00:00')
+	`)
+	mustExec(t, db, `INSERT INTO events (label, occurred_at) VALUES ($1, $2)`, "go_tokyo", goInstant)
+
+	// All 6 rows must match exact UTC equality via index scan AND have populated DEFAULT CURRENT_TIMESTAMP!
+	rEq := mustExec(t, db, `SELECT COUNT(*) FROM events WHERE occurred_at = '2026-12-14T16:00:00Z'`)
+	if rEq.Rows[0][0].AsInt() != 6 {
+		t.Fatalf("expected all 6 timezone representations to equal 2026-12-14T16:00:00Z, got %v", rEq.Rows[0][0])
+	}
+	rDef := mustExec(t, db, `SELECT recorded_at FROM events WHERE label = 'utc'`)
+	if rDef.Rows[0][0].IsNull() || rDef.Rows[0][0].Type != types.TypeTimestamptz {
+		t.Fatalf("expected DEFAULT CURRENT_TIMESTAMP to populate TIMESTAMPTZ, got %v", rDef.Rows[0][0])
+	}
+
+	// 3. SET TIME ZONE affects display, zone-less parsing, WHERE comparisons, and JSON/CSV export!
+	if _, err := db.Exec(`SET TIME ZONE 'Invalid/ZoneName'`); err == nil {
+		t.Fatalf("expected error for invalid timezone")
+	}
+	mustExec(t, db, `SET TIME ZONE 'America/Chicago'`)
+	rTZ2 := mustExec(t, db, `SHOW TIMEZONE`)
+	if rTZ2.Rows[0][0].AsText() != "America/Chicago" {
+		t.Fatalf("expected America/Chicago, got %v", rTZ2.Rows)
+	}
+	rCurSet := mustExec(t, db, `SELECT CURRENT_SETTING('TIMEZONE')`)
+	if rCurSet.Rows[0][0].AsText() != "America/Chicago" {
+		t.Fatalf("CURRENT_SETTING mismatch: %v", rCurSet.Rows)
+	}
+
+	// Display in America/Chicago (winter CST = -06:00)
+	rDisp := mustExec(t, db, `SELECT occurred_at FROM events WHERE label = 'utc'`)
+	if got := rDisp.Rows[0][0].String(); got != "2026-12-14T10:00:00-06:00" {
+		t.Fatalf("expected America/Chicago display 2026-12-14T10:00:00-06:00, got %q", got)
+	}
+	// JSON serialization preserves session timezone RFC3339 offset!
+	jb, err := rDisp.ToJSON()
+	if err != nil || !strings.Contains(string(jb), "2026-12-14T10:00:00-06:00") {
+		t.Fatalf("JSON TIMESTAMPTZ serialization mismatch: %s err=%v", string(jb), err)
+	}
+
+	// Zone-less insert under America/Chicago interprets DST accurately!
+	// Summer (2026-07-15) in America/Chicago is CDT (-05:00) -> 17:00:00Z!
+	// Winter (2026-01-15) in America/Chicago is CST (-06:00) -> 18:00:00Z!
+	mustExec(t, db, `INSERT INTO events (label, occurred_at) VALUES
+		('summer_chi', '2026-07-15 12:00:00'),
+		('winter_chi', '2026-01-15 12:00:00')
+	`)
+
+	// Querying using zone-less literal in America/Chicago hits idx_events_occurred accurately!
+	rSum := mustExec(t, db, `SELECT label, occurred_at FROM events WHERE occurred_at = '2026-07-15 12:00:00'`)
+	if len(rSum.Rows) != 1 || rSum.Rows[0][0].AsText() != "summer_chi" || rSum.Rows[0][1].String() != "2026-07-15T12:00:00-05:00" {
+		t.Fatalf("summer DST lookup mismatch: %v", rSum.Rows)
+	}
+
+	// Switch to Asia/Tokyo (+09:00) and inspect the exact same instants!
+	mustExec(t, db, `SET TIME ZONE 'Asia/Tokyo'`)
+	rTok := mustExec(t, db, `SELECT occurred_at FROM events WHERE label = 'summer_chi'`)
+	// 2026-07-15 12:00 CDT = 17:00 UTC = 2026-07-16 02:00+09:00 JST!
+	if got := rTok.Rows[0][0].String(); got != "2026-07-16T02:00:00+09:00" {
+		t.Fatalf("expected 2026-07-16T02:00:00+09:00 in Asia/Tokyo, got %q", got)
+	}
+
+	// 4. AT TIME ZONE (both directions + chaining) & TIMEZONE() function + no-DST America/Phoenix
+	mustExec(t, db, `SET TIME ZONE 'UTC'`)
+	rAt := mustExec(t, db, `
+		SELECT
+			TIMESTAMPTZ '2026-07-15 17:00:00Z' AT TIME ZONE 'America/Chicago' AS chi_wall,
+			TIMESTAMPTZ '2026-07-15 17:00:00Z' AT TIME ZONE 'America/Phoenix' AS phx_wall,
+			TIMESTAMP '2026-07-15 12:00:00' AT TIME ZONE 'America/Chicago' AS back_utc,
+			TIMESTAMP '2026-07-15 12:00:00' AT TIME ZONE 'America/Chicago' AT TIME ZONE 'Asia/Tokyo' AS chained_tokyo,
+			TIMEZONE('America/New_York', TIMESTAMPTZ '2026-07-15 17:00:00Z') AS ny_func
+	`)
+	if rAt.Rows[0][0].Type != types.TypeTimestamp || rAt.Rows[0][0].AsTime().Hour() != 12 {
+		t.Fatalf("chi_wall mismatch: %v", rAt.Rows[0][0])
+	}
+	if rAt.Rows[0][1].Type != types.TypeTimestamp || rAt.Rows[0][1].AsTime().Hour() != 10 {
+		t.Fatalf("phx_wall (UTC-7 no DST) mismatch: %v", rAt.Rows[0][1])
+	}
+	if rAt.Rows[0][2].Type != types.TypeTimestamptz || rAt.Rows[0][2].String() != "2026-07-15T17:00:00Z" {
+		t.Fatalf("back_utc mismatch: %v", rAt.Rows[0][2])
+	}
+	if rAt.Rows[0][3].Type != types.TypeTimestamp || rAt.Rows[0][3].AsTime().Day() != 16 || rAt.Rows[0][3].AsTime().Hour() != 2 {
+		t.Fatalf("chained AT TIME ZONE mismatch: %v", rAt.Rows[0][3])
+	}
+	if rAt.Rows[0][4].Type != types.TypeTimestamp || rAt.Rows[0][4].AsTime().Hour() != 13 {
+		t.Fatalf("TIMEZONE() func mismatch: %v", rAt.Rows[0][4])
+	}
+
+	// 5. EXTRACT & DATE_TRUNC & TO_TIMESTAMP (respecting session timezone!)
+	mustExec(t, db, `SET TIME ZONE 'America/Chicago'`)
+	rExt := mustExec(t, db, `
+		SELECT
+			EXTRACT(YEAR FROM occurred_at),
+			EXTRACT(MONTH FROM occurred_at),
+			EXTRACT(DAY FROM occurred_at),
+			EXTRACT(HOUR FROM occurred_at),
+			EXTRACT(TIMEZONE_HOUR FROM occurred_at),
+			EXTRACT(EPOCH FROM occurred_at),
+			DATE_TRUNC('day', occurred_at),
+			DATE_TRUNC('day', occurred_at, 'Asia/Tokyo'),
+			TO_TIMESTAMP(1768500000)
+		FROM events WHERE label = 'winter_chi'
+	`)
+	// winter_chi = 2026-01-15 12:00:00-06:00 (18:00:00Z, 2026-01-16 03:00:00+09:00)
+	if rExt.Rows[0][0].AsInt() != 2026 || rExt.Rows[0][1].AsInt() != 1 || rExt.Rows[0][2].AsInt() != 15 ||
+		rExt.Rows[0][3].AsInt() != 12 || rExt.Rows[0][4].AsInt() != -6 {
+		t.Fatalf("EXTRACT mismatch: %v", rExt.Rows[0][:5])
+	}
+	wantEpoch := time.Date(2026, 1, 15, 18, 0, 0, 0, time.UTC).Unix()
+	if rExt.Rows[0][5].AsInt() != wantEpoch {
+		t.Fatalf("EXTRACT(EPOCH) want %d got %v", wantEpoch, rExt.Rows[0][5])
+	}
+	// DATE_TRUNC('day') in Chicago -> 2026-01-15T00:00:00-06:00 (= 06:00:00Z)
+	if got := rExt.Rows[0][6].String(); got != "2026-01-15T00:00:00-06:00" {
+		t.Fatalf("DATE_TRUNC('day') in Chicago mismatch: got %q", got)
+	}
+	// DATE_TRUNC('day', ..., 'Asia/Tokyo') -> 2026-01-16T00:00:00+09:00 = 2026-01-15T15:00:00Z = 2026-01-15T09:00:00-06:00
+	if got := rExt.Rows[0][7].AsTime().UTC().Format(time.RFC3339); got != "2026-01-15T15:00:00Z" {
+		t.Fatalf("DATE_TRUNC('day', ..., 'Asia/Tokyo') UTC mismatch: got %q", got)
+	}
+	if rExt.Rows[0][8].Type != types.TypeTimestamptz || rExt.Rows[0][8].AsTime().Unix() != 1768500000 {
+		t.Fatalf("TO_TIMESTAMP mismatch: %v", rExt.Rows[0][8])
+	}
+
+	// 6. Verify chronological B+Tree range ordering & disk persistence across restart!
+	mustExec(t, db, `SET TIME ZONE DEFAULT`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sandb.Open(dbPath, sandb.WithSyncMode(sandb.SyncFull))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	rOrd := mustExec(t, reopened, `SELECT label FROM events WHERE label IN ('winter_chi', 'summer_chi', 'utc') ORDER BY occurred_at ASC`)
+	if len(rOrd.Rows) != 3 || rOrd.Rows[0][0].AsText() != "winter_chi" || rOrd.Rows[1][0].AsText() != "summer_chi" || rOrd.Rows[2][0].AsText() != "utc" {
+		t.Fatalf("persisted chronological TIMESTAMPTZ ordering mismatch: %v", rOrd.Rows)
 	}
 }
 

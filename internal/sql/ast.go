@@ -20,6 +20,43 @@ type CheckSpec struct {
 	ExprSQL string
 }
 
+// FKAction specifies the referential action for ON DELETE / ON UPDATE clauses.
+type FKAction uint8
+
+const (
+	FKActionNoAction FKAction = iota
+	FKActionRestrict
+	FKActionCascade
+	FKActionSetNull
+	FKActionSetDefault
+)
+
+func (a FKAction) String() string {
+	switch a {
+	case FKActionNoAction:
+		return "NO ACTION"
+	case FKActionRestrict:
+		return "RESTRICT"
+	case FKActionCascade:
+		return "CASCADE"
+	case FKActionSetNull:
+		return "SET NULL"
+	case FKActionSetDefault:
+		return "SET DEFAULT"
+	default:
+		return "NO ACTION"
+	}
+}
+
+type ForeignKeySpec struct {
+	Name       string
+	Columns    []string
+	RefTable   string
+	RefColumns []string
+	OnDelete   FKAction
+	OnUpdate   FKAction
+}
+
 type ColumnSpec struct {
 	Name            string
 	Type            types.DataType
@@ -31,15 +68,18 @@ type ColumnSpec struct {
 	UniqueName      string
 	DefaultExpr     Expr
 	Checks          []CheckSpec
+	References      *ForeignKeySpec
 }
 
 type TableConstraint struct {
 	IsPrimaryKey bool
 	IsUnique     bool
 	IsCheck      bool
+	IsForeignKey bool
 	Name         string
 	Columns      []string
 	Check        CheckSpec
+	ForeignKey   ForeignKeySpec
 }
 
 type CreateTableStmt struct {
@@ -54,6 +94,7 @@ func (*CreateTableStmt) stmtNode() {}
 type DropTableStmt struct {
 	Name     string
 	IfExists bool
+	Cascade  bool
 }
 
 func (*DropTableStmt) stmtNode() {}
@@ -280,6 +321,12 @@ type ShowConstraintsStmt struct {
 	TableName string
 }
 
+type SetTimeZoneStmt struct {
+	Zone string
+}
+
+type ShowTimeZoneStmt struct{}
+
 // CopyStmt implements PostgreSQL-style COPY <table|(SELECT ...)> TO '<file>'|STDOUT WITH (FORMAT csv|json|jsonl, ...).
 type CopyStmt struct {
 	TableName string      // non-empty for COPY table
@@ -299,6 +346,8 @@ func (*ShowTablesStmt) stmtNode()      {}
 func (*DescribeStmt) stmtNode()        {}
 func (*ShowIndexesStmt) stmtNode()     {}
 func (*ShowConstraintsStmt) stmtNode() {}
+func (*SetTimeZoneStmt) stmtNode()     {}
+func (*ShowTimeZoneStmt) stmtNode()    {}
 func (*CopyStmt) stmtNode()            {}
 
 // --- Expressions ---
@@ -395,6 +444,20 @@ type CastExpr struct {
 }
 
 func (*CastExpr) exprNode() {}
+
+type AtTimeZoneExpr struct {
+	Expr Expr
+	Zone Expr
+}
+
+func (*AtTimeZoneExpr) exprNode() {}
+
+type ExtractExpr struct {
+	Field string // normalized uppercase (YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, EPOCH, DOW, DOY, ...)
+	Expr  Expr
+}
+
+func (*ExtractExpr) exprNode() {}
 
 type CallExpr struct {
 	Name     string // normalized uppercase

@@ -33,7 +33,7 @@ func EncodeTuple(dst []byte, row []Value) []byte {
 		case TypeNull:
 		case TypeBool:
 			payloadSize += 1
-		case TypeInt, TypeFloat, TypeTimestamp:
+		case TypeInt, TypeFloat, TypeTimestamp, TypeTimestamptz:
 			payloadSize += 8
 		case TypeText, TypeBlob:
 			payloadSize += len(v.Str)
@@ -93,7 +93,7 @@ func EncodeTuple(dst []byte, row []Value) []byte {
 				buf[payloadPos+cur] = 0
 			}
 			cur += 1
-		case TypeInt, TypeFloat, TypeTimestamp:
+		case TypeInt, TypeFloat, TypeTimestamp, TypeTimestamptz:
 			binary.LittleEndian.PutUint64(buf[payloadPos+cur:], uint64(v.Int))
 			cur += 8
 		case TypeText, TypeBlob:
@@ -250,6 +250,11 @@ func decodeColValue(dt DataType, b []byte) Value {
 			return TimestampNanosValue(int64(binary.LittleEndian.Uint64(b)))
 		}
 		return TimestampNanosValue(0)
+	case TypeTimestamptz:
+		if len(b) >= 8 {
+			return TimestamptzNanosValue(int64(binary.LittleEndian.Uint64(b)), "")
+		}
+		return TimestamptzNanosValue(0, "")
 	case TypeText:
 		return TextValue(string(b))
 	case TypeBlob:

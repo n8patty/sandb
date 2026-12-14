@@ -246,6 +246,11 @@ func appendJSONValue(dst []byte, v types.Value) []byte {
 		dst = append(dst, '"')
 		dst = append(dst, ts...)
 		return append(dst, '"')
+	case types.TypeTimestamptz:
+		ts := v.AsTimeInLoc(time.UTC).Format(time.RFC3339Nano)
+		dst = append(dst, '"')
+		dst = append(dst, ts...)
+		return append(dst, '"')
 	default:
 		return append(dst, "null"...)
 	}
@@ -363,6 +368,7 @@ func (e *Engine) execCopy(ctx context.Context, sess *Session, stmt *sql.CopyStmt
 // ExportDatabaseJSON writes a consistent MVCC snapshot of all tables (schemas + rows) as JSON.
 func (e *Engine) ExportDatabaseJSON(ctx context.Context, w io.Writer, pretty bool) error {
 	sess := NewSession()
+	sess.location = e.effectiveLocation(nil)
 	sess.tx = e.BeginTx(true)
 	defer sess.Close(e)
 
@@ -427,6 +433,7 @@ func (e *Engine) ExportDatabaseCSVDir(ctx context.Context, dir string) (int, err
 		return 0, err
 	}
 	sess := NewSession()
+	sess.location = e.effectiveLocation(nil)
 	sess.tx = e.BeginTx(true)
 	defer sess.Close(e)
 

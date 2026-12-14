@@ -61,6 +61,19 @@ func (b *TableWriteBuf) Get(logicalKey []byte) (RowWrite, bool) {
 	return op, ok
 }
 
+// Clone makes a shallow copy of the buffered operations for statement-level rollback.
+func (b *TableWriteBuf) Clone() *TableWriteBuf {
+	cp := &TableWriteBuf{
+		TableID: b.TableID,
+		Ops:     make(map[string]RowWrite, len(b.Ops)),
+		dirty:   true,
+	}
+	for k, v := range b.Ops {
+		cp.Ops[k] = v
+	}
+	return cp
+}
+
 // SortedKeys returns all modified logical keys in ascending byte order.
 func (b *TableWriteBuf) SortedKeys() []string {
 	if !b.dirty && len(b.sorted) == len(b.Ops) {
@@ -181,6 +194,25 @@ func (b *IndexWriteBuf) UniqueLookup(prefix []byte) ([]byte, bool) {
 func (b *IndexWriteBuf) Get(logicalKey []byte) (IndexWrite, bool) {
 	op, ok := b.Ops[string(logicalKey)]
 	return op, ok
+}
+
+// Clone makes a shallow copy of the buffered index operations for statement-level rollback.
+func (b *IndexWriteBuf) Clone() *IndexWriteBuf {
+	cp := &IndexWriteBuf{
+		IndexID: b.IndexID,
+		Ops:     make(map[string]IndexWrite, len(b.Ops)),
+		dirty:   true,
+	}
+	for k, v := range b.Ops {
+		cp.Ops[k] = v
+	}
+	if len(b.uniqueLive) > 0 {
+		cp.uniqueLive = make(map[string][]byte, len(b.uniqueLive))
+		for k, v := range b.uniqueLive {
+			cp.uniqueLive[k] = v
+		}
+	}
+	return cp
 }
 
 func (b *IndexWriteBuf) SortedKeys() []string {

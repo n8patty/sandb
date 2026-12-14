@@ -97,7 +97,7 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 				hasNull = true
 				continue
 			}
-			if types.Compare(lv, rv) == 0 {
+			if compareValues(lv, rv, ctx) == 0 {
 				return types.BoolValue(!x.Not), nil
 			}
 		}
@@ -173,7 +173,7 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		if v.IsNull() || lo.IsNull() || hi.IsNull() {
 			return types.NullValue(), nil
 		}
-		inRange := types.Compare(v, lo) >= 0 && types.Compare(v, hi) <= 0
+		inRange := compareValues(v, lo, ctx) >= 0 && compareValues(v, hi, ctx) <= 0
 		if x.Not {
 			return types.BoolValue(!inRange), nil
 		}
@@ -214,7 +214,7 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 			}
 			var match bool
 			if hasOp {
-				match = !operand.IsNull() && !wv.IsNull() && types.Compare(operand, wv) == 0
+				match = !operand.IsNull() && !wv.IsNull() && compareValues(operand, wv, ctx) == 0
 			} else {
 				match = !wv.IsNull() && wv.AsBool()
 			}
@@ -232,7 +232,24 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		if err != nil {
 			return types.NullValue(), err
 		}
-		return types.Cast(v, x.Target)
+		return types.CastInZone(v, x.Target, ctx.Loc())
+
+	case *planner.BoundAtTimeZone:
+		v, err := Eval(x.Expr, row, ctx)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		zv, err := Eval(x.Zone, row, ctx)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		if v.IsNull() || zv.IsNull() {
+			return types.NullValue(), nil
+		}
+		return types.ApplyAtTimeZone(v, zv.String(), ctx.Loc())
+
+	case *planner.BoundExtract:
+		return evalExtract(x, row, ctx)
 
 	case *planner.BoundCall:
 		return evalScalarCall(x, row, ctx)
@@ -436,17 +453,17 @@ func evalBinary(x *planner.BoundBinary, row types.Row, ctx *ExecCtx) (types.Valu
 
 	switch x.Op {
 	case sql.TokEq:
-		return types.BoolValue(types.Compare(lv, rv) == 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) == 0), nil
 	case sql.TokNeq:
-		return types.BoolValue(types.Compare(lv, rv) != 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) != 0), nil
 	case sql.TokLt:
-		return types.BoolValue(types.Compare(lv, rv) < 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) < 0), nil
 	case sql.TokLte:
-		return types.BoolValue(types.Compare(lv, rv) <= 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) <= 0), nil
 	case sql.TokGt:
-		return types.BoolValue(types.Compare(lv, rv) > 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) > 0), nil
 	case sql.TokGte:
-		return types.BoolValue(types.Compare(lv, rv) >= 0), nil
+		return types.BoolValue(compareValues(lv, rv, ctx) >= 0), nil
 	case sql.TokConcat:
 		return types.TextValue(lv.String() + rv.String()), nil
 	case sql.TokPlus:
@@ -734,12 +751,258 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		}
 		return types.TextValue(args[0].Type.String()), nil
 
-	case "NOW":
-		return types.TimestampValue(time.Now().UTC()), nil
+	case "NOW", "CURRENT_TIMESTAMP":
+		loc := ctx.Loc()
+		dispTZ := ""
+		if loc != nil && loc != time.UTC {
+			dispTZ = loc.String()
+		}
+		return types.TimestamptzValue(time.Now().UTC(), dispTZ), nil
+
+	case "TIMEZONE":
+		if len(args) != 2 {
+			return types.NullValue(), fmt.Errorf("TIMEZONE expects 2 arguments (zone, timestamp)")
+		}
+		if args[0].IsNull() || args[1].IsNull() {
+			return types.NullValue(), nil
+		}
+		return types.ApplyAtTimeZone(args[1], args[0].String(), ctx.Loc())
+
+	case "DATE_TRUNC":
+		return evalDateTrunc(args, ctx)
+
+	case "TO_TIMESTAMP":
+		if len(args) != 1 {
+			return types.NullValue(), fmt.Errorf("TO_TIMESTAMP expects 1 argument (unix seconds)")
+		}
+		if args[0].IsNull() {
+			return types.NullValue(), nil
+		}
+		var sec, nsec int64
+		if args[0].Type == types.TypeInt {
+			sec = args[0].Int
+		} else {
+			f := args[0].AsFloat()
+			sec = int64(math.Floor(f))
+			nsec = int64(math.Round((f - float64(sec)) * 1e9))
+		}
+		loc := ctx.Loc()
+		dispTZ := ""
+		if loc != nil && loc != time.UTC {
+			dispTZ = loc.String()
+		}
+		return types.TimestamptzValue(time.Unix(sec, nsec).UTC(), dispTZ), nil
+
+	case "CURRENT_SETTING":
+		if len(args) != 1 {
+			return types.NullValue(), fmt.Errorf("CURRENT_SETTING expects 1 argument")
+		}
+		if args[0].IsNull() {
+			return types.NullValue(), nil
+		}
+		switch strings.ToLower(strings.TrimSpace(args[0].String())) {
+		case "timezone", "time_zone", "time zone":
+			return types.TextValue(ctx.Loc().String()), nil
+		default:
+			return types.NullValue(), fmt.Errorf("unrecognized configuration parameter %q", args[0].String())
+		}
 
 	default:
 		return types.NullValue(), fmt.Errorf("unknown function %q", call.Name)
 	}
+}
+
+func compareValues(a, b types.Value, ctx *ExecCtx) int {
+	if a.Type == types.TypeTimestamptz && b.Type == types.TypeText {
+		if t, err := types.ParseTimestampInZone(b.Str, ctx.Loc()); err == nil {
+			ns := t.UTC().UnixNano()
+			if a.Int < ns {
+				return -1
+			}
+			if a.Int > ns {
+				return 1
+			}
+			return 0
+		}
+	}
+	if a.Type == types.TypeText && b.Type == types.TypeTimestamptz {
+		if t, err := types.ParseTimestampInZone(a.Str, ctx.Loc()); err == nil {
+			ns := t.UTC().UnixNano()
+			if ns < b.Int {
+				return -1
+			}
+			if ns > b.Int {
+				return 1
+			}
+			return 0
+		}
+	}
+	return types.Compare(a, b)
+}
+
+func evalExtract(x *planner.BoundExtract, row types.Row, ctx *ExecCtx) (types.Value, error) {
+	v, err := Eval(x.Expr, row, ctx)
+	if err != nil {
+		return types.NullValue(), err
+	}
+	if v.IsNull() {
+		return types.NullValue(), nil
+	}
+	var t time.Time
+	switch v.Type {
+	case types.TypeTimestamptz:
+		t = v.AsTimeInLoc(ctx.Loc())
+	case types.TypeTimestamp:
+		t = time.Unix(0, v.Int).UTC()
+	case types.TypeText:
+		parsed, err := types.ParseTimestampInZone(v.Str, ctx.Loc())
+		if err != nil {
+			return types.NullValue(), err
+		}
+		t = parsed.In(ctx.Loc())
+	default:
+		return types.NullValue(), fmt.Errorf("EXTRACT requires TIMESTAMP or TIMESTAMPTZ, got %s", v.Type)
+	}
+
+	switch x.Field {
+	case "YEAR":
+		return types.IntValue(int64(t.Year())), nil
+	case "MONTH":
+		return types.IntValue(int64(t.Month())), nil
+	case "DAY":
+		return types.IntValue(int64(t.Day())), nil
+	case "HOUR":
+		return types.IntValue(int64(t.Hour())), nil
+	case "MINUTE":
+		return types.IntValue(int64(t.Minute())), nil
+	case "SECOND":
+		if t.Nanosecond() == 0 {
+			return types.IntValue(int64(t.Second())), nil
+		}
+		return types.FloatValue(float64(t.Second()) + float64(t.Nanosecond())/1e9), nil
+	case "MILLISECONDS":
+		return types.FloatValue(float64(t.Second()*1000) + float64(t.Nanosecond())/1e6), nil
+	case "MICROSECONDS":
+		return types.FloatValue(float64(t.Second()*1e6) + float64(t.Nanosecond())/1e3), nil
+	case "DOW":
+		return types.IntValue(int64(t.Weekday())), nil
+	case "ISODOW":
+		d := int64(t.Weekday())
+		if d == 0 {
+			d = 7
+		}
+		return types.IntValue(d), nil
+	case "DOY":
+		return types.IntValue(int64(t.YearDay())), nil
+	case "WEEK":
+		_, w := t.ISOWeek()
+		return types.IntValue(int64(w)), nil
+	case "QUARTER":
+		return types.IntValue(int64((int(t.Month())-1)/3 + 1)), nil
+	case "EPOCH":
+		if t.Nanosecond() == 0 {
+			return types.IntValue(t.Unix()), nil
+		}
+		return types.FloatValue(float64(t.Unix()) + float64(t.Nanosecond())/1e9), nil
+	case "TIMEZONE":
+		_, off := t.Zone()
+		return types.IntValue(int64(off)), nil
+	case "TIMEZONE_HOUR":
+		_, off := t.Zone()
+		return types.IntValue(int64(off / 3600)), nil
+	case "TIMEZONE_MINUTE":
+		_, off := t.Zone()
+		return types.IntValue(int64((off % 3600) / 60)), nil
+	default:
+		return types.NullValue(), fmt.Errorf("unsupported EXTRACT field %q", x.Field)
+	}
+}
+
+func evalDateTrunc(args []types.Value, ctx *ExecCtx) (types.Value, error) {
+	if len(args) < 2 || len(args) > 3 {
+		return types.NullValue(), fmt.Errorf("DATE_TRUNC expects 2 or 3 arguments (unit, timestamp [, timezone])")
+	}
+	if args[0].IsNull() || args[1].IsNull() {
+		return types.NullValue(), nil
+	}
+	unit := strings.ToLower(strings.TrimSpace(args[0].String()))
+	loc := ctx.Loc()
+	hasExplicitTZArg := false
+	if len(args) == 3 {
+		if args[2].IsNull() {
+			return types.NullValue(), nil
+		}
+		var err error
+		loc, err = types.LoadTimezone(args[2].String())
+		if err != nil {
+			return types.NullValue(), err
+		}
+		hasExplicitTZArg = true
+	}
+
+	v := args[1]
+	isTZ := v.Type == types.TypeTimestamptz || hasExplicitTZArg
+	var t time.Time
+	switch v.Type {
+	case types.TypeTimestamptz:
+		if hasExplicitTZArg {
+			t = time.Unix(0, v.Int).In(loc)
+		} else {
+			t = v.AsTimeInLoc(loc)
+		}
+	case types.TypeTimestamp:
+		t = time.Unix(0, v.Int).UTC()
+		if hasExplicitTZArg {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+		} else {
+			loc = time.UTC
+		}
+	case types.TypeText:
+		parsed, err := types.ParseTimestampInZone(v.Str, loc)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		t = parsed.In(loc)
+		isTZ = true
+	default:
+		return types.NullValue(), fmt.Errorf("DATE_TRUNC requires TIMESTAMP or TIMESTAMPTZ, got %s", v.Type)
+	}
+
+	var trunc time.Time
+	switch unit {
+	case "year":
+		trunc = time.Date(t.Year(), time.January, 1, 0, 0, 0, 0, t.Location())
+	case "quarter":
+		qMonth := time.Month(((int(t.Month())-1)/3)*3 + 1)
+		trunc = time.Date(t.Year(), qMonth, 1, 0, 0, 0, 0, t.Location())
+	case "month":
+		trunc = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	case "week":
+		// ISO week starts on Monday
+		offset := (int(t.Weekday()) + 6) % 7
+		monday := t.AddDate(0, 0, -offset)
+		trunc = time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, t.Location())
+	case "day":
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	case "hour":
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
+	case "minute":
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, t.Location())
+	case "second":
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, t.Location())
+	default:
+		return types.NullValue(), fmt.Errorf("unsupported DATE_TRUNC unit %q", args[0].String())
+	}
+
+	if isTZ {
+		dispTZ := ""
+		sessLoc := ctx.Loc()
+		if sessLoc != nil && sessLoc != time.UTC {
+			dispTZ = sessLoc.String()
+		}
+		return types.TimestamptzValue(trunc.UTC(), dispTZ), nil
+	}
+	return types.TimestampValue(trunc.UTC()), nil
 }
 
 // matchLike implements SQL LIKE / ILIKE matching (% = 0+ chars, _ = 1 char) in O(N*M) worst case

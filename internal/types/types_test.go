@@ -166,3 +166,84 @@ func TestTupleEncodeDecodeAndProjection(t *testing.T) {
 		t.Fatalf("expected default_val, got %v", evolvedGot[3])
 	}
 }
+
+func TestTimestamptzKeyTupleAndTimezone(t *testing.T) {
+	// Order-preserving key codec across pre-1970 and post-1970 instants (ASC & DESC)
+	times := []time.Time{
+		time.Date(1969, 7, 20, 20, 17, 40, 0, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 1, 15, 18, 0, 0, 0, time.UTC),
+		time.Date(2026, 7, 15, 17, 0, 0, 500, time.UTC),
+	}
+	var prev []byte
+	for _, tm := range times {
+		v := TimestamptzValue(tm, "")
+		k := AppendKeyValue(nil, v, false)
+		if prev != nil && bytes.Compare(prev, k) >= 0 {
+			t.Fatalf("timestamptz ASC key order broken at %v", tm)
+		}
+		prev = k
+		dec, rem, err := DecodeKeyValue(k, false)
+		if err != nil || len(rem) != 0 || dec.Type != TypeTimestamptz || dec.Int != v.Int {
+			t.Fatalf("timestamptz ASC roundtrip failed: dec=%v err=%v", dec, err)
+		}
+	}
+	prev = nil
+	for i := len(times) - 1; i >= 0; i-- {
+		v := TimestamptzValue(times[i], "")
+		k := AppendKeyValue(nil, v, true)
+		if prev != nil && bytes.Compare(prev, k) >= 0 {
+			t.Fatalf("timestamptz DESC key order broken at %v", times[i])
+		}
+		prev = k
+		dec, rem, err := DecodeKeyValue(k, true)
+		if err != nil || len(rem) != 0 || dec.Type != TypeTimestamptz || dec.Int != v.Int {
+			t.Fatalf("timestamptz DESC roundtrip failed: dec=%v err=%v", dec, err)
+		}
+	}
+
+	// Tuple encode/decode roundtrip
+	row := []Value{IntValue(1), TimestamptzValue(times[3], "America/Chicago")}
+	raw := EncodeTuple(nil, row)
+	got, err := DecodeTuple(raw, []DataType{TypeInt, TypeTimestamptz}, nil, nil)
+	if err != nil || got[1].Type != TypeTimestamptz || got[1].Int != row[1].Int {
+		t.Fatalf("timestamptz tuple roundtrip failed: got=%v err=%v", got, err)
+	}
+
+	// Cross-type HashValue and Compare consistency between TIMESTAMP and TIMESTAMPTZ
+	ts := TimestampValue(times[2])
+	tz := TimestamptzValue(times[2], "America/Chicago")
+	if Compare(ts, tz) != 0 {
+		t.Fatalf("expected TIMESTAMP and TIMESTAMPTZ with same UTC nanos to compare equal")
+	}
+	if HashValue(FNVOffset64, ts) != HashValue(FNVOffset64, tz) {
+		t.Fatalf("expected TIMESTAMP and TIMESTAMPTZ with same UTC nanos to hash identically")
+	}
+
+	// Timezone loading & DST semantics
+	chi, err := LoadTimezone("America/Chicago")
+	if err != nil {
+		t.Fatalf("LoadTimezone America/Chicago: %v", err)
+	}
+	if _, err := LoadTimezone("Not/A_Real_Zone"); err == nil {
+		t.Fatalf("expected error for invalid timezone")
+	}
+	t1, err := ParseTimestampInZone("2026-01-15 12:00:00", chi) // winter CST (-06:00) -> 18:00 UTC
+	if err != nil || !t1.Equal(time.Date(2026, 1, 15, 18, 0, 0, 0, time.UTC)) {
+		t.Fatalf("winter CST parse mismatch: t1=%v err=%v", t1, err)
+	}
+	t2, err := ParseTimestampInZone("2026-07-15 12:00:00", chi) // summer CDT (-05:00) -> 17:00 UTC
+	if err != nil || !t2.Equal(time.Date(2026, 7, 15, 17, 0, 0, 0, time.UTC)) {
+		t.Fatalf("summer CDT parse mismatch: t2=%v err=%v", t2, err)
+	}
+
+	// AT TIME ZONE both directions
+	wall, err := ApplyAtTimeZone(TimestamptzValue(t2, ""), "America/Chicago", time.UTC)
+	if err != nil || wall.Type != TypeTimestamp || wall.AsTime().Hour() != 12 {
+		t.Fatalf("TIMESTAMPTZ AT TIME ZONE failed: %v %v", wall, err)
+	}
+	back, err := ApplyAtTimeZone(wall, "America/Chicago", time.UTC)
+	if err != nil || back.Type != TypeTimestamptz || back.Int != t2.UnixNano() {
+		t.Fatalf("TIMESTAMP AT TIME ZONE failed: %v %v", back, err)
+	}
+}

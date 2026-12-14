@@ -20,6 +20,7 @@ const (
 	TypeText
 	TypeBlob
 	TypeTimestamp
+	TypeTimestamptz
 )
 
 func (t DataType) String() string {
@@ -38,6 +39,8 @@ func (t DataType) String() string {
 		return "BLOB"
 	case TypeTimestamp:
 		return "TIMESTAMP"
+	case TypeTimestamptz:
+		return "TIMESTAMPTZ"
 	default:
 		return "UNKNOWN"
 	}
@@ -56,8 +59,10 @@ func ParseDataType(name string) (DataType, bool) {
 		return TypeBool, true
 	case "BLOB", "BYTEA", "BINARY", "VARBINARY", "BYTES":
 		return TypeBlob, true
-	case "TIMESTAMP", "DATETIME", "DATE", "TIMESTAMPTZ":
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "DATETIME", "DATE":
 		return TypeTimestamp, true
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return TypeTimestamptz, true
 	default:
 		return TypeNull, false
 	}
@@ -169,6 +174,8 @@ func (v Value) ToInterface() any {
 		return []byte(v.Str)
 	case TypeTimestamp:
 		return time.Unix(0, v.Int).UTC()
+	case TypeTimestamptz:
+		return v.AsTimeInLoc(time.UTC)
 	default:
 		return nil
 	}
@@ -213,7 +220,20 @@ func FromInterface(x any) (Value, error) {
 	case []byte:
 		return BlobValue(v), nil
 	case time.Time:
-		return TimestampValue(v), nil
+		tzName := "UTC"
+		if loc := v.Location(); loc != nil && loc != time.UTC {
+			tzName = loc.String()
+			if tzName == "" {
+				_, off := v.Zone()
+				sign := '+'
+				if off < 0 {
+					sign = '-'
+					off = -off
+				}
+				tzName = fmt.Sprintf("%c%02d:%02d", sign, off/3600, (off%3600)/60)
+			}
+		}
+		return TimestamptzValue(v, tzName), nil
 	default:
 		return NullValue(), fmt.Errorf("unsupported Go value type %T", x)
 	}
@@ -239,6 +259,8 @@ func (v Value) String() string {
 		return fmt.Sprintf("\\x%x", []byte(v.Str))
 	case TypeTimestamp:
 		return time.Unix(0, v.Int).UTC().Format(time.RFC3339Nano)
+	case TypeTimestamptz:
+		return v.AsTimeInLoc(time.UTC).Format(time.RFC3339Nano)
 	default:
 		return "NULL"
 	}
@@ -259,7 +281,7 @@ func Compare(a, b Value) int {
 
 	if a.Type == b.Type {
 		switch a.Type {
-		case TypeBool, TypeInt, TypeTimestamp:
+		case TypeBool, TypeInt, TypeTimestamp, TypeTimestamptz:
 			if a.Int < b.Int {
 				return -1
 			}
@@ -317,15 +339,26 @@ func Compare(a, b Value) int {
 		return 0
 	}
 
-	// Cross-type Timestamp <-> Text
-	if a.Type == TypeTimestamp && b.Type == TypeText {
+	// Cross-type Timestamp <-> Timestamptz
+	if (a.Type == TypeTimestamp && b.Type == TypeTimestamptz) || (a.Type == TypeTimestamptz && b.Type == TypeTimestamp) {
+		if a.Int < b.Int {
+			return -1
+		}
+		if a.Int > b.Int {
+			return 1
+		}
+		return 0
+	}
+
+	// Cross-type Timestamp/Timestamptz <-> Text
+	if (a.Type == TypeTimestamp || a.Type == TypeTimestamptz) && b.Type == TypeText {
 		if bt, err := ParseTimestamp(b.Str); err == nil {
-			return Compare(a, TimestampValue(bt))
+			return Compare(a, TimestamptzValue(bt, ""))
 		}
 	}
-	if a.Type == TypeText && b.Type == TypeTimestamp {
+	if a.Type == TypeText && (b.Type == TypeTimestamp || b.Type == TypeTimestamptz) {
 		if at, err := ParseTimestamp(a.Str); err == nil {
-			return Compare(TimestampValue(at), b)
+			return Compare(TimestamptzValue(at, ""), b)
 		}
 	}
 
@@ -341,31 +374,20 @@ func Compare(a, b Value) int {
 	return 1
 }
 
-// ParseTimestamp parses common SQL timestamp/date string formats.
-func ParseTimestamp(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	formats := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range formats {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
+// Cast converts v to target DataType according to SQL casting semantics (default UTC timezone).
+func Cast(v Value, target DataType) (Value, error) {
+	return CastInZone(v, target, time.UTC)
 }
 
-// Cast converts v to target DataType according to SQL casting semantics.
-func Cast(v Value, target DataType) (Value, error) {
+// CastInZone converts v to target DataType using defaultLoc when parsing zone-less TIMESTAMPTZ strings.
+func CastInZone(v Value, target DataType, defaultLoc *time.Location) (Value, error) {
 	if v.Type == TypeNull || target == TypeNull {
 		return NullValue(), nil
 	}
 	if v.Type == target {
+		if target == TypeTimestamptz && v.Str == "" && defaultLoc != nil && defaultLoc != time.UTC {
+			v.Str = defaultLoc.String()
+		}
 		return v, nil
 	}
 
@@ -385,7 +407,7 @@ func Cast(v Value, target DataType) (Value, error) {
 				return IntValue(int64(f)), nil
 			}
 			return NullValue(), fmt.Errorf("cannot cast %q to INTEGER", v.Str)
-		case TypeTimestamp:
+		case TypeTimestamp, TypeTimestamptz:
 			return IntValue(v.Int), nil
 		}
 
@@ -440,12 +462,49 @@ func Cast(v Value, target DataType) (Value, error) {
 		switch v.Type {
 		case TypeInt:
 			return TimestampNanosValue(v.Int), nil
+		case TypeTimestamptz:
+			loc := defaultLoc
+			if v.Str != "" {
+				if l, err := LoadTimezone(v.Str); err == nil {
+					loc = l
+				}
+			}
+			if loc == nil {
+				loc = time.UTC
+			}
+			lt := time.Unix(0, v.Int).In(loc)
+			wall := time.Date(lt.Year(), lt.Month(), lt.Day(), lt.Hour(), lt.Minute(), lt.Second(), lt.Nanosecond(), time.UTC)
+			return TimestampValue(wall), nil
 		case TypeText:
-			t, err := ParseTimestamp(v.Str)
+			t, err := ParseTimestampInZone(v.Str, time.UTC)
 			if err != nil {
 				return NullValue(), err
 			}
 			return TimestampValue(t), nil
+		}
+
+	case TypeTimestamptz:
+		dispTZ := ""
+		if defaultLoc != nil && defaultLoc != time.UTC {
+			dispTZ = defaultLoc.String()
+		}
+		switch v.Type {
+		case TypeInt:
+			return TimestamptzNanosValue(v.Int, dispTZ), nil
+		case TypeTimestamp:
+			loc := defaultLoc
+			if loc == nil {
+				loc = time.UTC
+			}
+			wall := time.Unix(0, v.Int).UTC()
+			zoned := time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), loc)
+			return TimestamptzValue(zoned.UTC(), dispTZ), nil
+		case TypeText:
+			t, err := ParseTimestampInZone(v.Str, defaultLoc)
+			if err != nil {
+				return NullValue(), err
+			}
+			return TimestamptzValue(t, dispTZ), nil
 		}
 	}
 
@@ -471,12 +530,24 @@ func HashValue(h uint64, v Value) uint64 {
 		}
 		return h
 	}
+	if v.Type == TypeTimestamp || v.Type == TypeTimestamptz {
+		// Use canonical TypeTimestamp tag so TIMESTAMP and TIMESTAMPTZ
+		// with identical UTC nanos land in the same HashJoin/GROUP BY bucket.
+		h ^= uint64(TypeTimestamp)
+		h *= prime64
+		u := uint64(v.Int)
+		for i := 0; i < 8; i++ {
+			h ^= uint64(byte(u >> (i * 8)))
+			h *= prime64
+		}
+		return h
+	}
 	h ^= uint64(v.Type)
 	h *= prime64
 	switch v.Type {
 	case TypeNull:
 		return h
-	case TypeBool, TypeTimestamp:
+	case TypeBool:
 		u := uint64(v.Int)
 		for i := 0; i < 8; i++ {
 			h ^= uint64(byte(u >> (i * 8)))

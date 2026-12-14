@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"sandb/internal/catalog"
 	"sandb/internal/planner"
@@ -37,18 +38,27 @@ type StorageBackend interface {
 	ScanIndex(tx *txn.Tx, td *catalog.TableDef, idx *catalog.IndexDef, startKey, endKey []byte, endInclusive, reverse, covering bool, projCols []int, needPK bool) (RowIter, error)
 }
 
-// ExecCtx holds per-execution state (parameters, MVCC transaction, subquery caches, outer rows).
+// ExecCtx holds per-execution state (parameters, MVCC transaction, timezone, subquery caches, outer rows).
 type ExecCtx struct {
 	Ctx       context.Context
 	Tx        *txn.Tx
 	Backend   StorageBackend
 	Params    []types.Value
-	OuterRows []types.Row // index 0 = innermost outer row (OuterDepth=1), etc.
+	Location  *time.Location // active session timezone (defaults to time.UTC)
+	OuterRows []types.Row    // index 0 = innermost outer row (OuterDepth=1), etc.
 
 	// Per-query caches for uncorrelated subqueries (keyed by Bound*.SubID)
 	scalarCache map[int]types.Value
 	existsCache map[int]bool
 	inCache     map[int]*inSubquerySet
+}
+
+// Loc returns the active session timezone, defaulting to UTC.
+func (ec *ExecCtx) Loc() *time.Location {
+	if ec != nil && ec.Location != nil {
+		return ec.Location
+	}
+	return time.UTC
 }
 
 type inSubquerySet struct {
@@ -87,10 +97,11 @@ func NewExecCtx(ctx context.Context, tx *txn.Tx, backend StorageBackend, params 
 		ctx = context.Background()
 	}
 	return &ExecCtx{
-		Ctx:     ctx,
-		Tx:      tx,
-		Backend: backend,
-		Params:  params,
+		Ctx:      ctx,
+		Tx:       tx,
+		Backend:  backend,
+		Params:   params,
+		Location: time.UTC,
 	}
 }
 
@@ -103,6 +114,7 @@ func (ec *ExecCtx) withOuterRow(row types.Row) *ExecCtx {
 		Tx:          ec.Tx,
 		Backend:     ec.Backend,
 		Params:      ec.Params,
+		Location:    ec.Loc(),
 		OuterRows:   outer,
 		scalarCache: ec.scalarCache,
 		existsCache: ec.existsCache,

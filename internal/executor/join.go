@@ -314,7 +314,7 @@ func (o *IndexNestedLoopJoinOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 				targetCol = idx.ColIndices[i]
 				desc = i < len(idx.DescFlags) && idx.DescFlags[i]
 			}
-			cv, err := coerceKeyValue(v, td.Columns[targetCol].Type)
+			cv, err := coerceKeyValue(v, td.Columns[targetCol].Type, ctx.Loc())
 			if err != nil {
 				valid = false
 				break

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"sandb/internal/btree"
 	"sandb/internal/catalog"
@@ -28,7 +29,7 @@ type Result struct {
 
 // --- DDL Execution ---
 
-func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
+func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) (*Result, error) {
 	e.ddlMu.Lock()
 	defer e.ddlMu.Unlock()
 
@@ -48,6 +49,11 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 	var pkCols []int
 	var uniqueAutoIndexes []*catalog.IndexDef
 	var checkConstraints []catalog.CheckConstraint
+	type pendingFK struct {
+		name string
+		spec sql.ForeignKeySpec
+	}
+	var pendingFKs []pendingFK
 	usedConstraintNames := make(map[string]struct{})
 	uniqueCheckName := func(base string) string {
 		cand := base
@@ -78,16 +84,9 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 			Unique:          c.Unique,
 		}
 		if c.DefaultExpr != nil {
-			val, err := evalStaticExpr(c.DefaultExpr)
-			if err != nil {
+			if err := applyColumnDefault(&colDef, c.DefaultExpr, loc); err != nil {
 				return nil, fmt.Errorf("column %s DEFAULT: %w", c.Name, err)
 			}
-			val, err = coerceColVal(val, c.Type, colDef.NotNull)
-			if err != nil {
-				return nil, fmt.Errorf("column %s DEFAULT: %w", c.Name, err)
-			}
-			colDef.HasDefault = true
-			colDef.DefaultVal = val
 		}
 		if c.PrimaryKey {
 			pkCols = append(pkCols, i)
@@ -138,6 +137,20 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 				ExprSQL: chk.ExprSQL,
 			})
 		}
+
+		if c.References != nil {
+			fkName := c.References.Name
+			if fkName == "" {
+				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", stmt.Name, c.Name))
+			} else {
+				lcName := strings.ToLower(fkName)
+				if _, dup := usedConstraintNames[lcName]; dup {
+					return nil, fmt.Errorf("duplicate constraint name %q", fkName)
+				}
+				usedConstraintNames[lcName] = struct{}{}
+			}
+			pendingFKs = append(pendingFKs, pendingFK{name: fkName, spec: *c.References})
+		}
 	}
 
 	for _, tc := range stmt.Constraints {
@@ -159,6 +172,20 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 				Name:    cname,
 				ExprSQL: tc.Check.ExprSQL,
 			})
+			continue
+		}
+		if tc.IsForeignKey {
+			fkName := tc.Name
+			if fkName == "" {
+				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", stmt.Name, strings.Join(tc.ForeignKey.Columns, "_")))
+			} else {
+				lcName := strings.ToLower(fkName)
+				if _, dup := usedConstraintNames[lcName]; dup {
+					return nil, fmt.Errorf("duplicate constraint name %q", fkName)
+				}
+				usedConstraintNames[lcName] = struct{}{}
+			}
+			pendingFKs = append(pendingFKs, pendingFK{name: fkName, spec: tc.ForeignKey})
 			continue
 		}
 
@@ -209,9 +236,13 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 	td.Indexes = uniqueAutoIndexes
 	td.Checks = checkConstraints
 
+	// Initialize runtime colMap so CHECK & self-referencing FOREIGN KEY validation can inspect td.
+	if len(td.Checks) > 0 || len(pendingFKs) > 0 {
+		td.InitRuntime()
+	}
+
 	// Validate all CHECK expressions against table columns before persisting table!
 	if len(td.Checks) > 0 {
-		td.InitRuntime()
 		pl := planner.New(e.cat)
 		for _, chk := range td.Checks {
 			astExpr, err := sql.ParseExpr(chk.ExprSQL)
@@ -222,6 +253,19 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", chk.Name, err)
 			}
 		}
+	}
+
+	// Validate and resolve all FOREIGN KEY constraints (including self-referencing FKs)!
+	if len(pendingFKs) > 0 {
+		fkDefs := make([]catalog.ForeignKeyDef, 0, len(pendingFKs))
+		for _, pfk := range pendingFKs {
+			fkDef, err := e.buildAndValidateFK(td, pfk.spec, pfk.name)
+			if err != nil {
+				return nil, err
+			}
+			fkDefs = append(fkDefs, fkDef)
+		}
+		td.ForeignKeys = fkDefs
 	}
 
 	// Create in catalog first to obtain deterministic IDs, then WAL-log durably!
@@ -253,11 +297,11 @@ func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
 		return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.Name)
 	}
 
-	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropTable, TableName: stmt.Name})
+	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropTable, TableName: stmt.Name, Cascade: stmt.Cascade})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 		e.ckptMu.RLock()
 		defer e.ckptMu.RUnlock()
-		_, err := e.cat.DropTable(stmt.Name)
+		_, err := e.cat.DropTable(stmt.Name, stmt.Cascade)
 		if err == nil {
 			e.txMgr.SetFloorTS(lsn)
 		}
@@ -399,7 +443,7 @@ func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
 	return &Result{Message: fmt.Sprintf("DROP INDEX %s", stmt.Name)}, nil
 }
 
-func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
+func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt, loc *time.Location) (*Result, error) {
 	e.ddlMu.Lock()
 	defer e.ddlMu.Unlock()
 
@@ -416,26 +460,27 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 			NotNull: c.NotNull,
 		}
 		if c.DefaultExpr != nil {
-			v, err := evalStaticExpr(c.DefaultExpr)
-			if err != nil {
+			if err := applyColumnDefault(&colDef, c.DefaultExpr, loc); err != nil {
 				return nil, err
 			}
-			v, err = coerceColVal(v, c.Type, c.NotNull)
-			if err != nil {
-				return nil, err
+		}
+
+		// Build probe TableDef with the new column for CHECK & FOREIGN KEY validation
+		var probeTD *catalog.TableDef
+		if len(c.Checks) > 0 || c.References != nil {
+			probeTD = &catalog.TableDef{
+				Name:             td.Name,
+				Columns:          append(append([]catalog.ColumnDef(nil), td.Columns...), colDef),
+				PKCols:           td.PKCols,
+				HasImplicitRowID: td.HasImplicitRowID,
+				Indexes:          td.Indexes,
 			}
-			colDef.HasDefault = true
-			colDef.DefaultVal = v
+			probeTD.InitRuntime()
 		}
 
 		// Build & validate any inline CHECK constraints on the added column!
 		var newChecks []catalog.CheckConstraint
 		if len(c.Checks) > 0 {
-			probeTD := &catalog.TableDef{
-				Name:    td.Name,
-				Columns: append(append([]catalog.ColumnDef(nil), td.Columns...), colDef),
-			}
-			probeTD.InitRuntime()
 			pl := planner.New(e.cat)
 			for i, chk := range c.Checks {
 				if exprContainsSubquery(chk.Expr) {
@@ -457,23 +502,41 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 				if err != nil {
 					return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
 				}
-				if err := e.validateCheckAgainstExistingRows(td, probeTD, cname, bound); err != nil {
+				if err := e.validateCheckAgainstExistingRows(td, probeTD, cname, bound, loc); err != nil {
 					return nil, err
 				}
 				newChecks = append(newChecks, catalog.CheckConstraint{Name: cname, ExprSQL: chk.ExprSQL})
 			}
 		}
 
+		// Build & validate any inline FOREIGN KEY constraint on the added column!
+		var newFKs []catalog.ForeignKeyDef
+		if c.References != nil {
+			fkName := c.References.Name
+			if fkName == "" {
+				fkName = fmt.Sprintf("%s_%s_fkey", td.Name, c.Name)
+			}
+			fkDef, err := e.buildAndValidateFK(probeTD, *c.References, fkName)
+			if err != nil {
+				return nil, err
+			}
+			if err := e.validateFKAgainstExistingRows(td, probeTD, fkDef, loc); err != nil {
+				return nil, err
+			}
+			newFKs = append(newFKs, fkDef)
+		}
+
 		payload, _ := json.Marshal(&ddlWALPayload{
-			Kind:      ddlAddColumn,
-			TableName: stmt.TableName,
-			Column:    &colDef,
-			Checks:    newChecks,
+			Kind:        ddlAddColumn,
+			TableName:   stmt.TableName,
+			Column:      &colDef,
+			Checks:      newChecks,
+			ForeignKeys: newFKs,
 		})
 		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 			e.ckptMu.RLock()
 			defer e.ckptMu.RUnlock()
-			if err := e.cat.AddColumn(stmt.TableName, colDef, newChecks); err != nil {
+			if err := e.cat.AddColumn(stmt.TableName, colDef, newChecks, newFKs); err != nil {
 				return err
 			}
 			e.txMgr.SetFloorTS(lsn)
@@ -521,7 +584,7 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
 			}
 			// PostgreSQL semantics: verify all existing rows satisfy the new CHECK constraint!
-			if err := e.validateCheckAgainstExistingRows(td, td, cname, bound); err != nil {
+			if err := e.validateCheckAgainstExistingRows(td, td, cname, bound, loc); err != nil {
 				return nil, err
 			}
 			chk := catalog.CheckConstraint{Name: cname, ExprSQL: tc.Check.ExprSQL}
@@ -530,6 +593,34 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 				e.ckptMu.RLock()
 				defer e.ckptMu.RUnlock()
 				if err := e.cat.AddCheckConstraint(td.Name, chk); err != nil {
+					return err
+				}
+				e.txMgr.SetFloorTS(lsn)
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &Result{Message: "ALTER TABLE"}, nil
+		}
+		if tc.IsForeignKey {
+			fkName := tc.Name
+			if fkName == "" {
+				fkName = fmt.Sprintf("%s_%s_fkey", td.Name, strings.Join(tc.ForeignKey.Columns, "_"))
+			}
+			fkDef, err := e.buildAndValidateFK(td, tc.ForeignKey, fkName)
+			if err != nil {
+				return nil, err
+			}
+			// Verify all existing rows satisfy the new FOREIGN KEY constraint!
+			if err := e.validateFKAgainstExistingRows(td, td, fkDef, loc); err != nil {
+				return nil, err
+			}
+			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddForeignKey, TableName: td.Name, ForeignKey: &fkDef})
+			_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+				e.ckptMu.RLock()
+				defer e.ckptMu.RUnlock()
+				if err := e.cat.AddForeignKey(td.Name, fkDef); err != nil {
 					return err
 				}
 				e.txMgr.SetFloorTS(lsn)
@@ -559,7 +650,7 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 			}
 			return &Result{Message: "ALTER TABLE"}, nil
 		}
-		return nil, fmt.Errorf("ALTER TABLE ADD CONSTRAINT supports CHECK and UNIQUE")
+		return nil, fmt.Errorf("ALTER TABLE ADD CONSTRAINT supports CHECK, UNIQUE, and FOREIGN KEY")
 
 	case sql.AlterDropConstraint:
 		payload, _ := json.Marshal(&ddlWALPayload{
@@ -603,7 +694,7 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 
 // --- DML Execution (INSERT / UPDATE / DELETE) ---
 
-func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStmt, params []types.Value) (*Result, error) {
+func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStmt, params []types.Value, loc *time.Location) (*Result, error) {
 	td, ok := e.cat.GetTable(stmt.TableName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.TableName)
@@ -631,6 +722,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 	var inputRows [][]types.Value
 	var isDefaultMask [][]bool
 	execCtx := executor.NewExecCtx(ctx, tx, e, params)
+	execCtx.Location = loc
 
 	if stmt.Select != nil {
 		pl := planner.New(e.cat)
@@ -705,6 +797,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 	}
 
 	res := &Result{Columns: retCols}
+	var insertedRows []types.Row
 	for ri, inVals := range inputRows {
 		fullRow := make([]types.Value, len(td.Columns))
 		provided := make([]bool, len(td.Columns))
@@ -733,13 +826,9 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 					lastID = id
 					continue
 				}
-				if col.HasDefault {
-					fullRow[i] = col.DefaultVal
-				} else {
-					fullRow[i] = types.NullValue()
-				}
+				fullRow[i] = evalColumnDefault(col, loc)
 			}
-			cv, err := coerceColVal(fullRow[i], col.Type, col.NotNull)
+			cv, err := coerceColVal(fullRow[i], col.Type, col.NotNull, loc)
 			if err != nil {
 				return nil, fmt.Errorf("column %s: %w", col.Name, err)
 			}
@@ -752,7 +841,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 
 		// Enforce PostgreSQL-style CHECK constraints (TRUE or NULL passes; FALSE fails)
 		if len(td.Checks) > 0 {
-			if err := e.validateChecks(td, fullRow); err != nil {
+			if err := e.validateChecks(td, fullRow, loc); err != nil {
 				return nil, err
 			}
 		}
@@ -768,6 +857,9 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 		if err := e.insertRowIntoTx(tx, td, fullRow, implicitRowID); err != nil {
 			return nil, err
 		}
+		if len(td.ForeignKeys) > 0 {
+			insertedRows = append(insertedRows, fullRow)
+		}
 		res.RowsAffected++
 		res.LastInsertID = lastID
 
@@ -779,10 +871,21 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 			res.Rows = append(res.Rows, rr)
 		}
 	}
+
+	// Enforce FOREIGN KEY constraints across all rows inserted by this statement
+	// (deferred to end of statement so multi-row self-referencing INSERTs work regardless of order).
+	for _, fullRow := range insertedRows {
+		if err := e.checkForeignKeysOnRow(tx, td, fullRow, loc); err != nil {
+			return nil, err
+		}
+	}
+	if len(res.Rows) > 0 {
+		stampRowsTimezone(res.Rows, loc)
+	}
 	return res, nil
 }
 
-func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStmt, params []types.Value) (*Result, error) {
+func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStmt, params []types.Value, loc *time.Location) (*Result, error) {
 	pl := planner.New(e.cat)
 	scanPlan, td, err := pl.PlanTableTarget(stmt.TableName, stmt.Alias, stmt.Where)
 	if err != nil {
@@ -828,6 +931,7 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 	}
 
 	execCtx := executor.NewExecCtx(ctx, tx, e, params)
+	execCtx.Location = loc
 	op, err := executor.BuildOperator(scanPlan)
 	if err != nil {
 		return nil, err
@@ -856,6 +960,13 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 		}
 	}
 
+	type updatedPair struct {
+		newPK  []byte
+		oldRow types.Row
+		newRow types.Row
+	}
+	var updatedPairs []updatedPair
+
 	res := &Result{Columns: retCols}
 	for _, tgt := range targets {
 		newRow := make(types.Row, len(tgt.row))
@@ -866,10 +977,8 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 			if a.isDefault {
 				if col.AutoIncrement {
 					v = types.IntValue(td.AllocRowID())
-				} else if col.HasDefault {
-					v = col.DefaultVal
 				} else {
-					v = types.NullValue()
+					v = evalColumnDefault(col, loc)
 				}
 			} else {
 				var err error
@@ -878,7 +987,7 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 					return nil, err
 				}
 			}
-			cv, err := coerceColVal(v, col.Type, col.NotNull)
+			cv, err := coerceColVal(v, col.Type, col.NotNull, loc)
 			if err != nil {
 				return nil, fmt.Errorf("column %s: %w", col.Name, err)
 			}
@@ -890,7 +999,7 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 
 		// Enforce PostgreSQL-style CHECK constraints on updated row
 		if len(td.Checks) > 0 {
-			if err := e.validateChecks(td, newRow); err != nil {
+			if err := e.validateChecks(td, newRow, loc); err != nil {
 				return nil, err
 			}
 		}
@@ -898,6 +1007,11 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 		if err := e.updateRowInTx(tx, td, tgt.pk, tgt.row, newRow); err != nil {
 			return nil, err
 		}
+		newPK := tgt.pk
+		if !td.HasImplicitRowID {
+			newPK = td.EncodePK(nil, newRow, 0)
+		}
+		updatedPairs = append(updatedPairs, updatedPair{newPK: newPK, oldRow: tgt.row, newRow: newRow})
 		res.RowsAffected++
 		if len(retExprs) > 0 {
 			rr, err := evalReturning(retExprs, newRow, execCtx)
@@ -907,10 +1021,40 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 			res.Rows = append(res.Rows, rr)
 		}
 	}
+
+	// 1. Enforce incoming referential actions (ON UPDATE) first so self-referencing
+	//    ON UPDATE CASCADE updates the row before outgoing FK validation.
+	for _, pair := range updatedPairs {
+		if err := e.enforceReferencingFKsOnUpdate(tx, td, pair.oldRow, pair.newRow, loc, 0); err != nil {
+			return nil, err
+		}
+	}
+	// 2. Enforce outgoing FOREIGN KEYs on the latest live version of each updated row.
+	if len(td.ForeignKeys) > 0 {
+		allCols := make([]int, len(td.Columns))
+		for i := range allCols {
+			allCols[i] = i
+		}
+		for _, pair := range updatedPairs {
+			curRow, live, err := e.GetRowByPK(tx, td, pair.newPK, allCols)
+			if err != nil {
+				return nil, err
+			}
+			if !live {
+				continue
+			}
+			if err := e.checkForeignKeysOnRow(tx, td, curRow, loc); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(res.Rows) > 0 {
+		stampRowsTimezone(res.Rows, loc)
+	}
 	return res, nil
 }
 
-func (e *Engine) execDelete(ctx context.Context, tx *txn.Tx, stmt *sql.DeleteStmt, params []types.Value) (*Result, error) {
+func (e *Engine) execDelete(ctx context.Context, tx *txn.Tx, stmt *sql.DeleteStmt, params []types.Value, loc *time.Location) (*Result, error) {
 	pl := planner.New(e.cat)
 	scanPlan, td, err := pl.PlanTableTarget(stmt.TableName, stmt.Alias, stmt.Where)
 	if err != nil {
@@ -931,6 +1075,7 @@ func (e *Engine) execDelete(ctx context.Context, tx *txn.Tx, stmt *sql.DeleteStm
 	}
 
 	execCtx := executor.NewExecCtx(ctx, tx, e, params)
+	execCtx.Location = loc
 	op, err := executor.BuildOperator(scanPlan)
 	if err != nil {
 		return nil, err
@@ -971,6 +1116,16 @@ func (e *Engine) execDelete(ctx context.Context, tx *txn.Tx, stmt *sql.DeleteStm
 			}
 			res.Rows = append(res.Rows, rr)
 		}
+	}
+	// Enforce referential actions (RESTRICT/NO ACTION/CASCADE/SET NULL/SET DEFAULT)
+	// after all target rows in this DELETE statement have been removed.
+	for _, tgt := range targets {
+		if err := e.enforceReferencingFKsOnDelete(tx, td, tgt.row, loc, 0); err != nil {
+			return nil, err
+		}
+	}
+	if len(res.Rows) > 0 {
+		stampRowsTimezone(res.Rows, loc)
 	}
 	return res, nil
 }
@@ -1297,7 +1452,7 @@ func evalReturning(exprs []planner.BoundExpr, row types.Row, ctx *executor.ExecC
 	return out, nil
 }
 
-func coerceColVal(v types.Value, target types.DataType, notNull bool) (types.Value, error) {
+func coerceColVal(v types.Value, target types.DataType, notNull bool, loc *time.Location) (types.Value, error) {
 	if v.IsNull() {
 		if notNull {
 			return types.NullValue(), fmt.Errorf("NOT NULL constraint violation")
@@ -1307,15 +1462,37 @@ func coerceColVal(v types.Value, target types.DataType, notNull bool) (types.Val
 	if v.Type == target {
 		return v, nil
 	}
-	return types.Cast(v, target)
+	return types.CastInZone(v, target, loc)
 }
 
-func evalStaticExpr(e sql.Expr) (types.Value, error) {
+func applyColumnDefault(colDef *catalog.ColumnDef, expr sql.Expr, loc *time.Location) error {
+	if call, ok := expr.(*sql.CallExpr); ok && len(call.Args) == 0 && (call.Name == "CURRENT_TIMESTAMP" || call.Name == "NOW") {
+		if colDef.Type != types.TypeTimestamp && colDef.Type != types.TypeTimestamptz && colDef.Type != types.TypeText {
+			return fmt.Errorf("%s cannot be used as DEFAULT for column of type %s", call.Name, colDef.Type)
+		}
+		colDef.HasDefault = true
+		colDef.DefaultExprSQL = "CURRENT_TIMESTAMP"
+		return nil
+	}
+	val, err := evalStaticExpr(expr, loc)
+	if err != nil {
+		return err
+	}
+	val, err = coerceColVal(val, colDef.Type, colDef.NotNull, loc)
+	if err != nil {
+		return err
+	}
+	colDef.HasDefault = true
+	colDef.DefaultVal = val
+	return nil
+}
+
+func evalStaticExpr(e sql.Expr, loc *time.Location) (types.Value, error) {
 	switch x := e.(type) {
 	case *sql.LiteralExpr:
 		return x.Val, nil
 	case *sql.UnaryExpr:
-		v, err := evalStaticExpr(x.Expr)
+		v, err := evalStaticExpr(x.Expr, loc)
 		if err != nil {
 			return types.NullValue(), err
 		}
@@ -1328,8 +1505,27 @@ func evalStaticExpr(e sql.Expr) (types.Value, error) {
 			}
 		}
 		return v, nil
+	case *sql.CastExpr:
+		v, err := evalStaticExpr(x.Expr, loc)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		return types.CastInZone(v, x.Target, loc)
+	case *sql.AtTimeZoneExpr:
+		v, err := evalStaticExpr(x.Expr, loc)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		zv, err := evalStaticExpr(x.Zone, loc)
+		if err != nil {
+			return types.NullValue(), err
+		}
+		if v.IsNull() || zv.IsNull() {
+			return types.NullValue(), nil
+		}
+		return types.ApplyAtTimeZone(v, zv.String(), loc)
 	default:
-		return types.NullValue(), fmt.Errorf("DEFAULT expression must be a constant literal")
+		return types.NullValue(), fmt.Errorf("DEFAULT expression must be a constant literal or CURRENT_TIMESTAMP")
 	}
 }
 
@@ -1369,7 +1565,7 @@ func (e *Engine) getCompiledChecks(td *catalog.TableDef) ([]compiledCheck, error
 
 // validateChecks enforces PostgreSQL CHECK semantics:
 // TRUE or NULL (UNKNOWN) passes; explicit FALSE fails.
-func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row) error {
+func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row, loc *time.Location) error {
 	checks, err := e.getCompiledChecks(td)
 	if err != nil {
 		return err
@@ -1378,6 +1574,7 @@ func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row) error {
 		return nil
 	}
 	evalCtx := executor.NewExecCtx(context.Background(), nil, e, nil)
+	evalCtx.Location = loc
 	for _, cc := range checks {
 		if err := evalSingleCheck(td.Name, cc.name, cc.expr, row, evalCtx); err != nil {
 			return err
@@ -1410,7 +1607,7 @@ func evalSingleCheck(tableName, checkName string, expr planner.BoundExpr, row ty
 	return nil
 }
 
-func (e *Engine) validateCheckAgainstExistingRows(scanTD, evalTD *catalog.TableDef, checkName string, bound planner.BoundExpr) error {
+func (e *Engine) validateCheckAgainstExistingRows(scanTD, evalTD *catalog.TableDef, checkName string, bound planner.BoundExpr, loc *time.Location) error {
 	allCols := make([]int, len(evalTD.Columns))
 	for i := range allCols {
 		allCols[i] = i
@@ -1436,6 +1633,7 @@ func (e *Engine) validateCheckAgainstExistingRows(scanTD, evalTD *catalog.TableD
 	defer it.Close()
 
 	evalCtx := executor.NewExecCtx(context.Background(), tx, e, nil)
+	evalCtx.Location = loc
 	var entries []executor.ScanEntry
 	for {
 		entries, err = it.NextBatch(entries, 256)
@@ -1451,11 +1649,7 @@ func (e *Engine) validateCheckAgainstExistingRows(scanTD, evalTD *catalog.TableD
 				ext := make(types.Row, len(evalTD.Columns))
 				copy(ext, row)
 				for i := len(scanTD.Columns); i < len(evalTD.Columns); i++ {
-					if evalTD.Columns[i].HasDefault {
-						ext[i] = evalTD.Columns[i].DefaultVal
-					} else {
-						ext[i] = types.NullValue()
-					}
+					ext[i] = evalColumnDefault(evalTD.Columns[i], loc)
 				}
 				row = ext
 			}
@@ -1494,6 +1688,10 @@ func exprContainsSubquery(e sql.Expr) bool {
 	case *sql.LikeExpr:
 		return exprContainsSubquery(x.Expr) || exprContainsSubquery(x.Pattern)
 	case *sql.CastExpr:
+		return exprContainsSubquery(x.Expr)
+	case *sql.AtTimeZoneExpr:
+		return exprContainsSubquery(x.Expr) || exprContainsSubquery(x.Zone)
+	case *sql.ExtractExpr:
 		return exprContainsSubquery(x.Expr)
 	case *sql.CaseExpr:
 		if exprContainsSubquery(x.Operand) || exprContainsSubquery(x.Else) {

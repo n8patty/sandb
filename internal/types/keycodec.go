@@ -7,13 +7,14 @@ import (
 )
 
 const (
-	keyTagNull      byte = 0x00
-	keyTagBool      byte = 0x01
-	keyTagInt       byte = 0x02
-	keyTagFloat     byte = 0x03
-	keyTagText      byte = 0x04
-	keyTagBlob      byte = 0x05
-	keyTagTimestamp byte = 0x06
+	keyTagNull        byte = 0x00
+	keyTagBool        byte = 0x01
+	keyTagInt         byte = 0x02
+	keyTagFloat       byte = 0x03
+	keyTagText        byte = 0x04
+	keyTagBlob        byte = 0x05
+	keyTagTimestamp   byte = 0x06
+	keyTagTimestamptz byte = 0x07
 )
 
 // AppendKeyValue appends an order-preserving, self-delimiting encoding of v to dst.
@@ -58,6 +59,11 @@ func AppendKeyValue(dst []byte, v Value, desc bool) []byte {
 	case TypeTimestamp:
 		var buf [9]byte
 		buf[0] = keyTagTimestamp
+		binary.BigEndian.PutUint64(buf[1:], uint64(v.Int)^(1<<63))
+		dst = append(dst, buf[:]...)
+	case TypeTimestamptz:
+		var buf [9]byte
+		buf[0] = keyTagTimestamptz
 		binary.BigEndian.PutUint64(buf[1:], uint64(v.Int)^(1<<63))
 		dst = append(dst, buf[:]...)
 	default:
@@ -184,6 +190,16 @@ func DecodeKeyValue(src []byte, desc bool) (Value, []byte, error) {
 		}
 		u := binary.BigEndian.Uint64(b[:]) ^ (1 << 63)
 		return TimestampNanosValue(int64(u)), src[8:], nil
+	case keyTagTimestamptz:
+		if len(src) < 8 {
+			return NullValue(), nil, fmt.Errorf("truncated timestamptz key")
+		}
+		var b [8]byte
+		for i := 0; i < 8; i++ {
+			b[i] = getByte(src[i])
+		}
+		u := binary.BigEndian.Uint64(b[:]) ^ (1 << 63)
+		return TimestamptzNanosValue(int64(u), ""), src[8:], nil
 	default:
 		return NullValue(), nil, fmt.Errorf("unknown key tag 0x%02x", tag)
 	}

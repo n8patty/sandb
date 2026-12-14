@@ -172,6 +172,7 @@ const (
 	ddlAddColumn      ddlWALKind = "add_column"
 	ddlRenameTable    ddlWALKind = "rename_table"
 	ddlAddCheck       ddlWALKind = "add_check"
+	ddlAddForeignKey  ddlWALKind = "add_foreign_key"
 	ddlDropConstraint ddlWALKind = "drop_constraint"
 )
 
@@ -185,8 +186,11 @@ type ddlWALPayload struct {
 	Column         *catalog.ColumnDef        `json:"column,omitempty"`
 	Checks         []catalog.CheckConstraint `json:"checks,omitempty"`
 	Check          *catalog.CheckConstraint  `json:"check,omitempty"`
+	ForeignKeys    []catalog.ForeignKeyDef   `json:"foreign_keys,omitempty"`
+	ForeignKey     *catalog.ForeignKeyDef    `json:"foreign_key,omitempty"`
 	ConstraintName string                    `json:"constraint_name,omitempty"`
 	IfExists       bool                      `json:"if_exists,omitempty"`
+	Cascade        bool                      `json:"cascade,omitempty"`
 }
 
 func (e *Engine) recoverFromWAL(walPath string, checkpointLSN uint64) (uint64, error) {
@@ -226,7 +230,7 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 			return err
 		}
 	case ddlDropTable:
-		_, err := e.cat.DropTable(p.TableName)
+		_, err := e.cat.DropTable(p.TableName, p.Cascade)
 		if err != nil && err != catalog.ErrTableNotFound {
 			// Ignore idempotent drop of already-dropped table
 			return nil
@@ -246,13 +250,17 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 		_ = e.cat.DropIndex(p.IndexName)
 	case ddlAddColumn:
 		if p.Column != nil {
-			_ = e.cat.AddColumn(p.TableName, *p.Column, p.Checks)
+			_ = e.cat.AddColumn(p.TableName, *p.Column, p.Checks, p.ForeignKeys)
 		}
 	case ddlRenameTable:
 		_ = e.cat.RenameTable(p.TableName, p.NewName)
 	case ddlAddCheck:
 		if p.Check != nil {
 			_ = e.cat.AddCheckConstraint(p.TableName, *p.Check)
+		}
+	case ddlAddForeignKey:
+		if p.ForeignKey != nil {
+			_ = e.cat.AddForeignKey(p.TableName, *p.ForeignKey)
 		}
 	case ddlDropConstraint:
 		_ = e.cat.DropConstraint(p.TableName, p.ConstraintName, true)

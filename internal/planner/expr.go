@@ -186,6 +186,26 @@ func (e *BoundCast) String() string {
 	return fmt.Sprintf("CAST(%s AS %s)", e.Expr, e.Target)
 }
 
+type BoundAtTimeZone struct {
+	Expr BoundExpr
+	Zone BoundExpr
+}
+
+func (*BoundAtTimeZone) boundExprNode() {}
+func (e *BoundAtTimeZone) String() string {
+	return fmt.Sprintf("(%s AT TIME ZONE %s)", e.Expr, e.Zone)
+}
+
+type BoundExtract struct {
+	Field string
+	Expr  BoundExpr
+}
+
+func (*BoundExtract) boundExprNode() {}
+func (e *BoundExtract) String() string {
+	return fmt.Sprintf("EXTRACT(%s FROM %s)", e.Field, e.Expr)
+}
+
 type BoundCall struct {
 	Name     string
 	Args     []BoundExpr
@@ -335,6 +355,10 @@ func containsOuterRef(e BoundExpr) bool {
 			}
 		}
 	case *BoundCast:
+		return containsOuterRef(x.Expr)
+	case *BoundAtTimeZone:
+		return containsOuterRef(x.Expr) || containsOuterRef(x.Zone)
+	case *BoundExtract:
 		return containsOuterRef(x.Expr)
 	case *BoundCall:
 		for _, a := range x.Args {

@@ -1436,6 +1436,22 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 				return nil, err
 			}
 			return &BoundCast{Expr: inner, Target: x.Target}, nil
+		case *sql.AtTimeZoneExpr:
+			ex, err := rewriteForAgg(x.Expr)
+			if err != nil {
+				return nil, err
+			}
+			zn, err := rewriteForAgg(x.Zone)
+			if err != nil {
+				return nil, err
+			}
+			return &BoundAtTimeZone{Expr: ex, Zone: zn}, nil
+		case *sql.ExtractExpr:
+			inner, err := rewriteForAgg(x.Expr)
+			if err != nil {
+				return nil, err
+			}
+			return &BoundExtract{Field: x.Field, Expr: inner}, nil
 		case *sql.CaseExpr:
 			var op BoundExpr
 			var err error
@@ -1774,6 +1790,22 @@ func (p *Planner) bindExpr(e sql.Expr, sc *scope) (BoundExpr, error) {
 			return nil, err
 		}
 		return &BoundCast{Expr: inner, Target: x.Target}, nil
+	case *sql.AtTimeZoneExpr:
+		ex, err := p.bindExpr(x.Expr, sc)
+		if err != nil {
+			return nil, err
+		}
+		zn, err := p.bindExpr(x.Zone, sc)
+		if err != nil {
+			return nil, err
+		}
+		return &BoundAtTimeZone{Expr: ex, Zone: zn}, nil
+	case *sql.ExtractExpr:
+		inner, err := p.bindExpr(x.Expr, sc)
+		if err != nil {
+			return nil, err
+		}
+		return &BoundExtract{Field: x.Field, Expr: inner}, nil
 	case *sql.CallExpr:
 		args := make([]BoundExpr, len(x.Args))
 		for i, a := range x.Args {
@@ -1849,11 +1881,18 @@ func foldConstants(e BoundExpr) BoundExpr {
 	case *BoundCast:
 		inner := foldConstants(x.Expr)
 		if lit, ok := inner.(*BoundLiteral); ok {
-			if cv, err := types.Cast(lit.Val, x.Target); err == nil {
-				return &BoundLiteral{Val: cv}
+			// Skip plan-time folding for TIMESTAMPTZ casts so cached plans respect live SET TIME ZONE.
+			if x.Target != types.TypeTimestamptz && lit.Val.Type != types.TypeTimestamptz {
+				if cv, err := types.Cast(lit.Val, x.Target); err == nil {
+					return &BoundLiteral{Val: cv}
+				}
 			}
 		}
 		return &BoundCast{Expr: inner, Target: x.Target}
+	case *BoundAtTimeZone:
+		return &BoundAtTimeZone{Expr: foldConstants(x.Expr), Zone: foldConstants(x.Zone)}
+	case *BoundExtract:
+		return &BoundExtract{Field: x.Field, Expr: foldConstants(x.Expr)}
 	}
 	return e
 }
@@ -1950,6 +1989,10 @@ func hasLocalColRef(e BoundExpr) bool {
 	case *BoundIsNull:
 		return hasLocalColRef(x.Expr)
 	case *BoundCast:
+		return hasLocalColRef(x.Expr)
+	case *BoundAtTimeZone:
+		return hasLocalColRef(x.Expr) || hasLocalColRef(x.Zone)
+	case *BoundExtract:
 		return hasLocalColRef(x.Expr)
 	case *BoundCall:
 		for _, a := range x.Args {
@@ -2084,6 +2127,10 @@ func exprHasAggregate(e sql.Expr) bool {
 		return exprHasAggregate(x.Expr)
 	case *sql.CastExpr:
 		return exprHasAggregate(x.Expr)
+	case *sql.AtTimeZoneExpr:
+		return exprHasAggregate(x.Expr) || exprHasAggregate(x.Zone)
+	case *sql.ExtractExpr:
+		return exprHasAggregate(x.Expr)
 	case *sql.CaseExpr:
 		if exprHasAggregate(x.Operand) || exprHasAggregate(x.Else) {
 			return true
@@ -2134,6 +2181,11 @@ func collectReferencedCols(stmt *sql.SelectStmt) map[string]struct{} {
 			walkExpr(x.Expr)
 			walkExpr(x.Pattern)
 		case *sql.CastExpr:
+			walkExpr(x.Expr)
+		case *sql.AtTimeZoneExpr:
+			walkExpr(x.Expr)
+			walkExpr(x.Zone)
+		case *sql.ExtractExpr:
 			walkExpr(x.Expr)
 		case *sql.CaseExpr:
 			walkExpr(x.Operand)
@@ -2232,6 +2284,11 @@ func findTableColIndices(e sql.Expr, td *catalog.TableDef) []int {
 			walk(x.Pattern)
 		case *sql.CastExpr:
 			walk(x.Expr)
+		case *sql.AtTimeZoneExpr:
+			walk(x.Expr)
+			walk(x.Zone)
+		case *sql.ExtractExpr:
+			walk(x.Expr)
 		case *sql.CaseExpr:
 			walk(x.Operand)
 			walk(x.Else)
@@ -2292,6 +2349,11 @@ func exprBelongsToTable(e sql.Expr, td *catalog.TableDef, aliases map[string]str
 			walk(x.Pattern)
 		case *sql.CastExpr:
 			walk(x.Expr)
+		case *sql.AtTimeZoneExpr:
+			walk(x.Expr)
+			walk(x.Zone)
+		case *sql.ExtractExpr:
+			walk(x.Expr)
 		case *sql.CaseExpr:
 			walk(x.Operand)
 			walk(x.Else)
@@ -2325,6 +2387,10 @@ func exprHasSubquery(e sql.Expr) bool {
 	case *sql.IsNullExpr:
 		return exprHasSubquery(x.Expr)
 	case *sql.CastExpr:
+		return exprHasSubquery(x.Expr)
+	case *sql.AtTimeZoneExpr:
+		return exprHasSubquery(x.Expr) || exprHasSubquery(x.Zone)
+	case *sql.ExtractExpr:
 		return exprHasSubquery(x.Expr)
 	case *sql.CaseExpr:
 		if exprHasSubquery(x.Operand) || exprHasSubquery(x.Else) {
@@ -2402,6 +2468,11 @@ func exprReferencedTables(e sql.Expr) map[string]struct{} {
 			walk(x.Pattern)
 		case *sql.CastExpr:
 			walk(x.Expr)
+		case *sql.AtTimeZoneExpr:
+			walk(x.Expr)
+			walk(x.Zone)
+		case *sql.ExtractExpr:
+			walk(x.Expr)
 		case *sql.CaseExpr:
 			walk(x.Operand)
 			walk(x.Else)
@@ -2446,6 +2517,11 @@ func exprUnqualifiedCols(e sql.Expr) []string {
 			walk(x.Expr)
 			walk(x.Pattern)
 		case *sql.CastExpr:
+			walk(x.Expr)
+		case *sql.AtTimeZoneExpr:
+			walk(x.Expr)
+			walk(x.Zone)
+		case *sql.ExtractExpr:
 			walk(x.Expr)
 		case *sql.CallExpr:
 			for _, a := range x.Args {
@@ -2521,6 +2597,10 @@ func deriveSelectColName(item sql.SelectItem, idx int) string {
 		return x.Name
 	case *sql.CallExpr:
 		return strings.ToLower(x.Name)
+	case *sql.AtTimeZoneExpr:
+		return "timezone"
+	case *sql.ExtractExpr:
+		return "extract"
 	default:
 		return fmt.Sprintf("col%d", idx+1)
 	}
@@ -2534,6 +2614,13 @@ func inferExprType(e BoundExpr) types.DataType {
 		return x.Type
 	case *BoundCast:
 		return x.Target
+	case *BoundAtTimeZone:
+		if inferExprType(x.Expr) == types.TypeTimestamptz {
+			return types.TypeTimestamp
+		}
+		return types.TypeTimestamptz
+	case *BoundExtract:
+		return types.TypeFloat
 	case *BoundIsNull, *BoundInList, *BoundInSubquery, *BoundBetween, *BoundLike, *BoundExists:
 		return types.TypeBool
 	case *BoundBinary:

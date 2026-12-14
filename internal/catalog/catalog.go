@@ -14,20 +14,67 @@ import (
 )
 
 var (
-	ErrTableExists        = errors.New("table already exists")
-	ErrTableNotFound      = errors.New("table not found")
-	ErrIndexExists        = errors.New("index already exists")
-	ErrIndexNotFound      = errors.New("index not found")
-	ErrColumnExists       = errors.New("column already exists")
-	ErrColumnNotFound     = errors.New("column not found")
-	ErrConstraintExists   = errors.New("constraint already exists")
-	ErrConstraintNotFound = errors.New("constraint not found")
+	ErrTableExists          = errors.New("table already exists")
+	ErrTableNotFound        = errors.New("table not found")
+	ErrIndexExists          = errors.New("index already exists")
+	ErrIndexNotFound        = errors.New("index not found")
+	ErrColumnExists         = errors.New("column already exists")
+	ErrColumnNotFound       = errors.New("column not found")
+	ErrConstraintExists     = errors.New("constraint already exists")
+	ErrConstraintNotFound   = errors.New("constraint not found")
+	ErrForeignKeyDependency = errors.New("foreign key dependency")
 )
 
 // CheckConstraint describes a persisted PostgreSQL-style CHECK constraint on a table.
 type CheckConstraint struct {
 	Name    string `json:"name"`
 	ExprSQL string `json:"expr_sql"`
+}
+
+// FKAction specifies the referential action on parent DELETE or UPDATE.
+type FKAction uint8
+
+const (
+	FKNoAction FKAction = iota
+	FKRestrict
+	FKCascade
+	FKSetNull
+	FKSetDefault
+)
+
+func (a FKAction) String() string {
+	switch a {
+	case FKNoAction:
+		return "NO ACTION"
+	case FKRestrict:
+		return "RESTRICT"
+	case FKCascade:
+		return "CASCADE"
+	case FKSetNull:
+		return "SET NULL"
+	case FKSetDefault:
+		return "SET DEFAULT"
+	default:
+		return "NO ACTION"
+	}
+}
+
+// ForeignKeyDef describes a persisted FOREIGN KEY constraint on a table.
+type ForeignKeyDef struct {
+	Name          string   `json:"name"`
+	Columns       []string `json:"columns"`
+	ColIndices    []int    `json:"col_indices"`
+	RefTable      string   `json:"ref_table"`
+	RefColumns    []string `json:"ref_columns"`
+	RefColIndices []int    `json:"ref_col_indices"`
+	OnDelete      FKAction `json:"on_delete,omitempty"`
+	OnUpdate      FKAction `json:"on_update,omitempty"`
+}
+
+// ReferencingFK pairs a child TableDef with a ForeignKeyDef that references a parent table.
+type ReferencingFK struct {
+	ChildTable *TableDef
+	FK         ForeignKeyDef
 }
 
 // ColumnDef describes a single column in a table schema.
@@ -41,6 +88,7 @@ type ColumnDef struct {
 	Unique          bool           `json:"unique,omitempty"`
 	HasDefault      bool           `json:"has_default,omitempty"`
 	DefaultVal      types.Value    `json:"default_val,omitempty"`
+	DefaultExprSQL  string         `json:"default_expr_sql,omitempty"`
 }
 
 // ColumnStats holds basic statistics populated by ANALYZE for cost-based optimization.
@@ -82,6 +130,7 @@ type TableDef struct {
 	RootPageID       storage.PageID    `json:"root_page_id"`
 	Indexes          []*IndexDef       `json:"indexes,omitempty"`
 	Checks           []CheckConstraint `json:"checks,omitempty"`
+	ForeignKeys      []ForeignKeyDef   `json:"foreign_keys,omitempty"`
 	Stats            TableStats        `json:"stats"`
 
 	// Runtime cached fields (not serialized)
@@ -464,8 +513,27 @@ func (c *Catalog) CreateTable(td *TableDef, forcedID uint32) (*TableDef, error) 
 	return td, nil
 }
 
+// ReferencingForeignKeys returns all foreign key constraints (across all tables, including
+// self-references) that reference parentTable.
+func (c *Catalog) ReferencingForeignKeys(parentTable string) []ReferencingFK {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var refs []ReferencingFK
+	for _, td := range c.tables {
+		for _, fk := range td.ForeignKeys {
+			if strings.EqualFold(fk.RefTable, parentTable) {
+				refs = append(refs, ReferencingFK{ChildTable: td, FK: fk})
+			}
+		}
+	}
+	return refs
+}
+
 // DropTable removes a table and frees its primary and secondary index B+Trees.
-func (c *Catalog) DropTable(name string) (*TableDef, error) {
+// If cascade is false and another table holds a FOREIGN KEY referencing this table,
+// DropTable fails with ErrForeignKeyDependency. If cascade is true, dependent foreign
+// key constraints on child tables are dropped (PostgreSQL semantics).
+func (c *Catalog) DropTable(name string, cascade bool) (*TableDef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -473,6 +541,32 @@ func (c *Catalog) DropTable(name string) (*TableDef, error) {
 	td, ok := c.tables[lname]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrTableNotFound, name)
+	}
+
+	// Check for foreign key dependencies from other tables (self-referencing FKs are allowed to drop).
+	for _, other := range c.tables {
+		if other.ID == td.ID {
+			continue
+		}
+		var kept []ForeignKeyDef
+		removed := false
+		for _, fk := range other.ForeignKeys {
+			if strings.EqualFold(fk.RefTable, td.Name) {
+				if !cascade {
+					return nil, fmt.Errorf("%w: cannot drop table %q because foreign key %q on table %q depends on it",
+						ErrForeignKeyDependency, td.Name, fk.Name, other.Name)
+				}
+				removed = true
+				continue
+			}
+			kept = append(kept, fk)
+		}
+		if removed {
+			other.ForeignKeys = kept
+			if err := c.persistTableLocked(other); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	for _, idx := range td.Indexes {
@@ -563,6 +657,11 @@ func (c *Catalog) DropIndex(name string) error {
 		return fmt.Errorf("%w: %s", ErrIndexNotFound, name)
 	}
 	if td, ok := c.tablesByID[idx.TableID]; ok {
+		if idx.Unique {
+			if err := c.checkUniqueIndexNotReferencedByFKLocked(td, idx); err != nil {
+				return err
+			}
+		}
 		kept := td.Indexes[:0]
 		for _, cur := range td.Indexes {
 			if cur.ID != idx.ID {
@@ -582,9 +681,9 @@ func (c *Catalog) DropIndex(name string) error {
 	return nil
 }
 
-// AddColumn appends a column (and any inline CHECK constraints) to an existing table
+// AddColumn appends a column (and any inline CHECK / FOREIGN KEY constraints) to an existing table
 // in O(1) without rewriting stored tuples.
-func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConstraint) error {
+func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConstraint, fks []ForeignKeyDef) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -596,14 +695,18 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConst
 		return fmt.Errorf("%w: %s", ErrColumnExists, col.Name)
 	}
 	for _, chk := range checks {
-		for _, existing := range td.Checks {
-			if strings.EqualFold(existing.Name, chk.Name) {
-				return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
-			}
+		if c.hasConstraintNameLocked(td, chk.Name) {
+			return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
+		}
+	}
+	for _, fk := range fks {
+		if c.hasConstraintNameLocked(td, fk.Name) {
+			return fmt.Errorf("%w: %s", ErrConstraintExists, fk.Name)
 		}
 	}
 	td.Columns = append(td.Columns, col)
 	td.Checks = append(td.Checks, checks...)
+	td.ForeignKeys = append(td.ForeignKeys, fks...)
 	td.NextRowIDVal = td.nextRowID.Load()
 	td.Stats.RowCount = td.rowCount.Load()
 	td.refreshColumnCaches()
@@ -612,6 +715,25 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConst
 	}
 	c.schemaVersion.Add(1)
 	return nil
+}
+
+func (c *Catalog) hasConstraintNameLocked(td *TableDef, name string) bool {
+	for _, existing := range td.Checks {
+		if strings.EqualFold(existing.Name, name) {
+			return true
+		}
+	}
+	for _, existing := range td.ForeignKeys {
+		if strings.EqualFold(existing.Name, name) {
+			return true
+		}
+	}
+	for _, idx := range td.Indexes {
+		if idx.Unique && strings.EqualFold(idx.Name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // AddCheckConstraint adds a named CHECK constraint to tableName and persists it.
@@ -623,10 +745,8 @@ func (c *Catalog) AddCheckConstraint(tableName string, chk CheckConstraint) erro
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
-	for _, existing := range td.Checks {
-		if strings.EqualFold(existing.Name, chk.Name) {
-			return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
-		}
+	if c.hasConstraintNameLocked(td, chk.Name) {
+		return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
 	}
 	td.Checks = append(td.Checks, chk)
 	if err := c.persistTableLocked(td); err != nil {
@@ -636,7 +756,27 @@ func (c *Catalog) AddCheckConstraint(tableName string, chk CheckConstraint) erro
 	return nil
 }
 
-// DropConstraint drops a named CHECK constraint or UNIQUE constraint/index from tableName.
+// AddForeignKey adds a named FOREIGN KEY constraint to tableName and persists it.
+func (c *Catalog) AddForeignKey(tableName string, fk ForeignKeyDef) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	if c.hasConstraintNameLocked(td, fk.Name) {
+		return fmt.Errorf("%w: %s", ErrConstraintExists, fk.Name)
+	}
+	td.ForeignKeys = append(td.ForeignKeys, fk)
+	if err := c.persistTableLocked(td); err != nil {
+		return err
+	}
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// DropConstraint drops a named CHECK, FOREIGN KEY, or UNIQUE constraint from tableName.
 func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -658,9 +798,24 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 		}
 	}
 
-	// 2. Check UNIQUE constraints backed by secondary indexes on this table
+	// 2. Check FOREIGN KEY constraints
+	for i, fk := range td.ForeignKeys {
+		if strings.EqualFold(fk.Name, constraintName) {
+			td.ForeignKeys = append(td.ForeignKeys[:i], td.ForeignKeys[i+1:]...)
+			if err := c.persistTableLocked(td); err != nil {
+				return err
+			}
+			c.schemaVersion.Add(1)
+			return nil
+		}
+	}
+
+	// 3. Check UNIQUE constraints backed by secondary indexes on this table
 	for i, idx := range td.Indexes {
 		if idx.Unique && strings.EqualFold(idx.Name, constraintName) {
+			if err := c.checkUniqueIndexNotReferencedByFKLocked(td, idx); err != nil {
+				return err
+			}
 			td.Indexes = append(td.Indexes[:i], td.Indexes[i+1:]...)
 			if it, ok := c.indexTrees[idx.ID]; ok {
 				_ = it.Drop()
@@ -680,6 +835,47 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 		return nil
 	}
 	return fmt.Errorf("%w: %s on table %s", ErrConstraintNotFound, constraintName, td.Name)
+}
+
+func (c *Catalog) checkUniqueIndexNotReferencedByFKLocked(parentTD *TableDef, droppingIdx *IndexDef) error {
+	sameSet := func(a, b []int) bool {
+		if len(a) != len(b) || len(a) == 0 {
+			return false
+		}
+		for _, x := range a {
+			found := false
+			for _, y := range b {
+				if x == y {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+
+	// If PK or another UNIQUE index on parentTD still covers the same columns, dropping is safe.
+	if !parentTD.HasImplicitRowID && sameSet(parentTD.PKCols, droppingIdx.ColIndices) {
+		return nil
+	}
+	for _, other := range parentTD.Indexes {
+		if other.ID != droppingIdx.ID && other.Unique && sameSet(other.ColIndices, droppingIdx.ColIndices) {
+			return nil
+		}
+	}
+
+	for _, tbl := range c.tables {
+		for _, fk := range tbl.ForeignKeys {
+			if strings.EqualFold(fk.RefTable, parentTD.Name) && sameSet(fk.RefColIndices, droppingIdx.ColIndices) {
+				return fmt.Errorf("%w: cannot drop unique index/constraint %q on table %q because foreign key %q on table %q depends on it",
+					ErrForeignKeyDependency, droppingIdx.Name, parentTD.Name, fk.Name, tbl.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // RenameTable renames a table in the catalog.
@@ -703,6 +899,21 @@ func (c *Catalog) RenameTable(oldName, newName string) error {
 		idx.TableName = newName
 	}
 	c.tables[lNew] = td
+	// Update any foreign keys (including self-references) pointing at oldName.
+	for _, other := range c.tables {
+		updated := false
+		for i := range other.ForeignKeys {
+			if strings.EqualFold(other.ForeignKeys[i].RefTable, oldName) {
+				other.ForeignKeys[i].RefTable = newName
+				updated = true
+			}
+		}
+		if updated && other.ID != td.ID {
+			if err := c.persistTableLocked(other); err != nil {
+				return err
+			}
+		}
+	}
 	if err := c.persistTableLocked(td); err != nil {
 		return err
 	}

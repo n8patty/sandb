@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sandb/internal/btree"
@@ -71,6 +72,8 @@ type Engine struct {
 
 	checkCacheMu sync.RWMutex
 	checkCache   map[uint32]cachedChecks
+
+	defaultLoc atomic.Pointer[time.Location]
 
 	meta   storage.MetaState
 	metaMu sync.Mutex
@@ -143,6 +146,7 @@ func Open(opts Options) (*Engine, error) {
 		checkCache: make(map[uint32]cachedChecks),
 		meta:       meta,
 	}
+	eng.defaultLoc.Store(time.UTC)
 
 	// Phase 2 Recovery: replay committed WAL records with LSN > CheckpointLSN!
 	startLSN := meta.CheckpointLSN
@@ -300,9 +304,10 @@ func (e *Engine) effectiveReadTS(tx *txn.Tx) uint64 {
 
 // --- SQL Compilation & Execution ---
 
-// Session holds connection-scoped transaction state (for explicit BEGIN/COMMIT/ROLLBACK).
+// Session holds connection-scoped transaction and timezone state.
 type Session struct {
-	tx *txn.Tx
+	tx       *txn.Tx
+	location *time.Location
 }
 
 func NewSession() *Session {
@@ -311,6 +316,31 @@ func NewSession() *Session {
 
 func (s *Session) InTx() bool {
 	return s != nil && s.tx != nil && s.tx.State == txn.TxActive
+}
+
+// effectiveLocation returns the session's timezone, falling back to the engine default (UTC).
+func (e *Engine) effectiveLocation(sess *Session) *time.Location {
+	if sess != nil && sess.location != nil {
+		return sess.location
+	}
+	if loc := e.defaultLoc.Load(); loc != nil {
+		return loc
+	}
+	return time.UTC
+}
+
+func stampRowsTimezone(rows []types.Row, loc *time.Location) {
+	if loc == nil || loc == time.UTC {
+		return
+	}
+	tzName := loc.String()
+	for _, r := range rows {
+		for ci := range r {
+			if r[ci].Type == types.TypeTimestamptz && r[ci].Str == "" {
+				r[ci].Str = tzName
+			}
+		}
+	}
 }
 
 // Close rolls back any uncommitted session transaction.
@@ -416,9 +446,10 @@ func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params [
 		return e.execStmt(ctx, sess, stmt, plan, params)
 	}
 
-	// Multiple semicolon-separated statements (provide a scoped Session so BEGIN/COMMIT works in scripts)
+	// Multiple semicolon-separated statements (provide a scoped Session so BEGIN/COMMIT & SET TIME ZONE work in scripts)
 	if sess == nil {
 		sess = NewSession()
+		sess.location = e.effectiveLocation(nil)
 		defer sess.Close(e)
 	}
 	var lastRes *Result
@@ -465,7 +496,7 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		return &Result{Message: "ROLLBACK"}, nil
 
 	case *sql.CreateTableStmt:
-		return e.execCreateTable(s)
+		return e.execCreateTable(s, e.effectiveLocation(sess))
 	case *sql.DropTableStmt:
 		return e.execDropTable(s)
 	case *sql.CreateIndexStmt:
@@ -473,7 +504,26 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 	case *sql.DropIndexStmt:
 		return e.execDropIndex(s)
 	case *sql.AlterTableStmt:
-		return e.execAlterTable(s)
+		return e.execAlterTable(s, e.effectiveLocation(sess))
+
+	case *sql.SetTimeZoneStmt:
+		loc, err := types.LoadTimezone(s.Zone)
+		if err != nil {
+			return nil, err
+		}
+		if sess != nil {
+			sess.location = loc
+		} else {
+			e.defaultLoc.Store(loc)
+		}
+		return &Result{Message: fmt.Sprintf("SET TIME ZONE %s", loc.String())}, nil
+
+	case *sql.ShowTimeZoneStmt:
+		loc := e.effectiveLocation(sess)
+		return &Result{
+			Columns: []string{"TimeZone"},
+			Rows:    []types.Row{{types.TextValue(loc.String())}},
+		}, nil
 
 	case *sql.SelectStmt:
 		plan := cachedPlan
@@ -487,18 +537,21 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		return e.execSelectPlan(ctx, sess, plan, params)
 
 	case *sql.InsertStmt:
+		loc := e.effectiveLocation(sess)
 		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
-			return e.execInsert(ctx, tx, s, params)
+			return e.execInsert(ctx, tx, s, params, loc)
 		})
 
 	case *sql.UpdateStmt:
+		loc := e.effectiveLocation(sess)
 		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
-			return e.execUpdate(ctx, tx, s, params)
+			return e.execUpdate(ctx, tx, s, params, loc)
 		})
 
 	case *sql.DeleteStmt:
+		loc := e.effectiveLocation(sess)
 		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
-			return e.execDelete(ctx, tx, s, params)
+			return e.execDelete(ctx, tx, s, params, loc)
 		})
 
 	case *sql.ExplainStmt:
@@ -542,7 +595,9 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		rows := make([]types.Row, len(td.Columns))
 		for i, c := range td.Columns {
 			defStr := ""
-			if c.HasDefault {
+			if c.DefaultExprSQL != "" {
+				defStr = c.DefaultExprSQL
+			} else if c.HasDefault {
 				defStr = c.DefaultVal.String()
 			}
 			rows[i] = types.Row{
@@ -617,6 +672,21 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 					types.TextValue("(" + chk.ExprSQL + ")"),
 				})
 			}
+			for _, fk := range td.ForeignKeys {
+				def := fmt.Sprintf("(%s) REFERENCES %s(%s) ON DELETE %s ON UPDATE %s",
+					strings.Join(fk.Columns, ", "),
+					fk.RefTable,
+					strings.Join(fk.RefColumns, ", "),
+					fk.OnDelete.String(),
+					fk.OnUpdate.String(),
+				)
+				rows = append(rows, types.Row{
+					types.TextValue(fk.Name),
+					types.TextValue(td.Name),
+					types.TextValue("FOREIGN KEY"),
+					types.TextValue(def),
+				})
+			}
 		}
 		return &Result{Columns: []string{"constraint_name", "table_name", "type", "definition"}, Rows: rows}, nil
 
@@ -641,17 +711,26 @@ func (e *Engine) execSelectPlan(ctx context.Context, sess *Session, plan planner
 		defer e.txMgr.Finish(tx, true)
 	}
 
+	loc := e.effectiveLocation(sess)
 	execCtx := executor.NewExecCtx(ctx, tx, e, params)
+	execCtx.Location = loc
 	cols, rows, err := executor.ExecutePlan(execCtx, plan)
 	if err != nil {
 		return nil, err
 	}
+	stampRowsTimezone(rows, loc)
 	return &Result{Columns: cols, Rows: rows}, nil
 }
 
 func (e *Engine) runWriteTx(sess *Session, fn func(tx *txn.Tx) (*Result, error)) (*Result, error) {
 	if sess != nil && sess.InTx() {
-		return fn(sess.tx)
+		snap := sess.tx.SnapshotWrites()
+		res, err := fn(sess.tx)
+		if err != nil {
+			sess.tx.RestoreWrites(snap)
+			return nil, err
+		}
+		return res, nil
 	}
 	tx := e.BeginTx(false)
 	res, err := fn(tx)

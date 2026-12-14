@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"time"
 
 	"sandb/internal/catalog"
 	"sandb/internal/planner"
@@ -130,7 +131,7 @@ func (o *PKLookupOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 			}
 			// Coerce lookup value to the PK column's exact DataType so key bytes match!
 			targetType := td.Columns[td.PKCols[i]].Type
-			cv, err := coerceKeyValue(v, targetType)
+			cv, err := coerceKeyValue(v, targetType, ctx.Loc())
 			if err != nil {
 				valid = false
 				break
@@ -360,7 +361,7 @@ func (o *IndexScanOp) nextKeySetsBatch(ctx *ExecCtx) (*Batch, error) {
 					break
 				}
 				ci := o.plan.Index.ColIndices[i]
-				cv, err := coerceKeyValue(v, o.plan.Table.Columns[ci].Type)
+				cv, err := coerceKeyValue(v, o.plan.Table.Columns[ci].Type, ctx.Loc())
 				if err != nil {
 					valid = false
 					break
@@ -532,7 +533,7 @@ func evalKeyBounds(
 				// SQL comparisons with NULL never match!
 				return nil, nil, false, true, nil
 			}
-			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type)
+			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type, ctx.Loc())
 			if e != nil {
 				return nil, nil, false, true, nil
 			}
@@ -560,7 +561,7 @@ func evalKeyBounds(
 			if v.IsNull() {
 				return nil, nil, false, true, nil
 			}
-			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type)
+			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type, ctx.Loc())
 			if e != nil {
 				return nil, nil, false, true, nil
 			}
@@ -584,14 +585,14 @@ func evalKeyBounds(
 	return startKey, endKey, endInc, false, nil
 }
 
-func coerceKeyValue(v types.Value, target types.DataType) (types.Value, error) {
+func coerceKeyValue(v types.Value, target types.DataType, loc *time.Location) (types.Value, error) {
 	if v.Type == target {
 		return v, nil
 	}
 	if v.Type == types.TypeFloat && target == types.TypeInt {
 		// Exact integer check for float->int equality/range? Let Cast handle it;
 		// note residual filter re-checks exact SQL comparison!
-		return types.Cast(v, target)
+		return types.CastInZone(v, target, loc)
 	}
-	return types.Cast(v, target)
+	return types.CastInZone(v, target, loc)
 }
