@@ -1,0 +1,854 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"sandb/internal/btree"
+	"sandb/internal/catalog"
+	"sandb/internal/executor"
+	"sandb/internal/planner"
+	"sandb/internal/sql"
+	"sandb/internal/storage"
+	"sandb/internal/txn"
+	"sandb/internal/types"
+)
+
+// Options configures a sandb Engine instance.
+type Options struct {
+	// Path is the database file path, or ":memory:" / "" for an in-memory database.
+	Path string
+	// BufferPoolPages sets the page cache size in 8KB pages (default: 8192 = 64MB).
+	BufferPoolPages int
+	// SyncMode controls WAL fsync policy (SyncFull, SyncNormal, SyncOff).
+	SyncMode storage.SyncMode
+	// WALCheckpointBytes triggers an automatic checkpoint when WAL exceeds this size (default: 16MB).
+	WALCheckpointBytes int64
+	// PlanCacheSize sets max cached SQL parse/plan entries (default: 1024).
+	PlanCacheSize int
+}
+
+// DefaultOptions returns production-oriented defaults.
+func DefaultOptions(path string) Options {
+	syncMode := storage.SyncFull
+	if path == "" || path == ":memory:" {
+		syncMode = storage.SyncOff
+	}
+	return Options{
+		Path:               path,
+		BufferPoolPages:    storage.DefaultBufferPoolPages,
+		SyncMode:           syncMode,
+		WALCheckpointBytes: 16 * 1024 * 1024,
+		PlanCacheSize:      1024,
+	}
+}
+
+// Engine is the core relational database engine integrating Storage, BufferPool, WAL,
+// B+Trees, MVCC Transactions, System Catalog, Query Optimizer, and Batch Executor.
+type Engine struct {
+	opts      Options
+	store     storage.PageStore
+	bp        *storage.BufferPool
+	wal       *storage.WAL
+	cat       *catalog.Catalog
+	txMgr     *txn.Manager
+	planCache *planner.PlanCache
+
+	meta   storage.MetaState
+	metaMu sync.Mutex
+	ddlMu  sync.Mutex
+	ckptMu sync.RWMutex // RLock during Apply, Lock during Checkpoint
+	closed bool
+}
+
+// Open creates or opens a database according to opts, running crash recovery automatically.
+func Open(opts Options) (*Engine, error) {
+	if opts.BufferPoolPages <= 0 {
+		opts.BufferPoolPages = storage.DefaultBufferPoolPages
+	}
+	if opts.WALCheckpointBytes <= 0 {
+		opts.WALCheckpointBytes = 16 * 1024 * 1024
+	}
+	if opts.PlanCacheSize <= 0 {
+		opts.PlanCacheSize = 1024
+	}
+
+	var store storage.PageStore
+	var err error
+	inMemory := opts.Path == "" || opts.Path == ":memory:"
+	if inMemory {
+		store = storage.NewMemStore()
+		opts.SyncMode = storage.SyncOff
+	} else {
+		store, err = storage.OpenFileStore(opts.Path)
+		if err != nil {
+			return nil, fmt.Errorf("open db file: %w", err)
+		}
+		// Phase 1 Recovery: finish or discard any interrupted doublewrite checkpoint file!
+		if err := storage.RecoverCheckpointFile(store); err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("recover checkpoint: %w", err)
+		}
+	}
+
+	// Load alternating MetaPages (Page 0 & Page 1), picking highest valid Generation.
+	meta, isNew, err := loadMetaState(store)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+
+	bp := storage.NewBufferPool(store, opts.BufferPoolPages, meta.TotalPages)
+	if !isNew && meta.FreeListHead != storage.InvalidPageID {
+		if err := bp.LoadFreeList(meta.FreeListHead); err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("load freelist: %w", err)
+		}
+	}
+
+	cat, err := catalog.OpenCatalog(bp, meta.CatalogRoot, meta.NextTableID, meta.NextIndexID)
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("open catalog: %w", err)
+	}
+	meta.CatalogRoot = cat.RootPageID()
+
+	txMgr := txn.NewManager(max(meta.NextTxID, meta.CheckpointLSN))
+
+	eng := &Engine{
+		opts:      opts,
+		store:     store,
+		bp:        bp,
+		cat:       cat,
+		txMgr:     txMgr,
+		planCache: planner.NewPlanCache(opts.PlanCacheSize),
+		meta:      meta,
+	}
+
+	// Phase 2 Recovery: replay committed WAL records with LSN > CheckpointLSN!
+	startLSN := meta.CheckpointLSN
+	if !inMemory {
+		walPath := opts.Path + ".wal"
+		maxLSN, err := eng.recoverFromWAL(walPath, meta.CheckpointLSN)
+		if err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("wal recovery: %w", err)
+		}
+		if maxLSN > startLSN {
+			startLSN = maxLSN
+		}
+		eng.wal, err = storage.OpenWAL(walPath, opts.SyncMode, startLSN)
+		if err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("open wal: %w", err)
+		}
+	} else {
+		eng.wal, err = storage.OpenWAL("", storage.SyncOff, startLSN)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Persist initial MetaPage for brand new disk databases.
+	if isNew && !inMemory {
+		if err := eng.Checkpoint(); err != nil {
+			_ = eng.Close()
+			return nil, fmt.Errorf("initial checkpoint: %w", err)
+		}
+	}
+
+	return eng, nil
+}
+
+func loadMetaState(store storage.PageStore) (storage.MetaState, bool, error) {
+	pages, err := store.SizePages()
+	if err != nil {
+		return storage.MetaState{}, false, err
+	}
+	if pages == 0 {
+		return storage.MetaState{
+			Generation:  0,
+			TotalPages:  2,
+			NextTableID: 1,
+			NextIndexID: 1,
+		}, true, nil
+	}
+
+	var p0, p1 storage.Page
+	var m0, m1 storage.MetaState
+	ok0 := store.ReadPage(0, &p0) == nil
+	if ok0 {
+		if m, err := storage.DecodeMeta(&p0); err == nil {
+			m0 = m
+		} else {
+			ok0 = false
+		}
+	}
+	ok1 := store.ReadPage(1, &p1) == nil
+	if ok1 {
+		if m, err := storage.DecodeMeta(&p1); err == nil {
+			m1 = m
+		} else {
+			ok1 = false
+		}
+	}
+	if !ok0 && !ok1 {
+		return storage.MetaState{}, false, storage.ErrCorruptMeta
+	}
+	if ok0 && (!ok1 || m0.Generation >= m1.Generation) {
+		return m0, false, nil
+	}
+	return m1, false, nil
+}
+
+// Close flushes a clean checkpoint, closes the WAL, and closes the database file.
+func (e *Engine) Close() error {
+	e.metaMu.Lock()
+	if e.closed {
+		e.metaMu.Unlock()
+		return nil
+	}
+	e.closed = true
+	e.metaMu.Unlock()
+
+	if !e.store.IsMemory() {
+		_ = e.Checkpoint()
+	}
+	if e.wal != nil {
+		_ = e.wal.Close()
+	}
+	return e.store.Close()
+}
+
+// --- Transaction Lifecycle ---
+
+func (e *Engine) BeginTx(readOnly bool) *txn.Tx {
+	return e.txMgr.Begin(readOnly)
+}
+
+func (e *Engine) CommitTx(tx *txn.Tx) error {
+	if tx == nil || tx.State != txn.TxActive {
+		return fmt.Errorf("transaction is not active")
+	}
+	if !tx.HasWrites() {
+		e.txMgr.Finish(tx, true)
+		return nil
+	}
+
+	// Build WAL payload + collect ops for ordered Group Commit apply!
+	payload, tblOps, idxOps := encodeTxnWAL(tx)
+
+	commitLSN, err := e.wal.AppendAndApply(storage.WALRecordTxnCommit, payload, func(lsn uint64) error {
+		e.ckptMu.RLock()
+		err := e.applyOpsAtTS(tblOps, idxOps, lsn, true)
+		if err == nil {
+			e.txMgr.SetFloorTS(lsn)
+		}
+		e.ckptMu.RUnlock()
+		return err
+	})
+	if err != nil {
+		e.txMgr.Finish(tx, false)
+		return err
+	}
+
+	tx.CommitTS = commitLSN
+	e.txMgr.Finish(tx, true)
+
+	// Trigger automatic checkpoint if buffer pool dirty ratio or WAL size exceeds threshold.
+	if !e.store.IsMemory() && (e.bp.NeedsCheckpoint() || e.wal.SizeBytes() >= e.opts.WALCheckpointBytes) {
+		_ = e.Checkpoint()
+	}
+	return nil
+}
+
+func (e *Engine) RollbackTx(tx *txn.Tx) error {
+	if tx == nil || tx.State != txn.TxActive {
+		return nil
+	}
+	tx.TableWrites = nil
+	tx.IndexWrites = nil
+	e.txMgr.Finish(tx, false)
+	return nil
+}
+
+func (e *Engine) effectiveReadTS(tx *txn.Tx) uint64 {
+	if tx != nil {
+		return tx.ReadTS
+	}
+	return e.txMgr.VisibleTS()
+}
+
+// --- SQL Compilation & Execution ---
+
+// Session holds connection-scoped transaction state (for explicit BEGIN/COMMIT/ROLLBACK).
+type Session struct {
+	tx *txn.Tx
+}
+
+func NewSession() *Session {
+	return &Session{}
+}
+
+func (s *Session) InTx() bool {
+	return s != nil && s.tx != nil && s.tx.State == txn.TxActive
+}
+
+// Close rolls back any uncommitted session transaction.
+func (s *Session) Close(e *Engine) {
+	if s.InTx() {
+		_ = e.RollbackTx(s.tx)
+		s.tx = nil
+	}
+}
+
+// PreparedStmt holds a pre-parsed, pre-planned query ready for repeated parameterized execution.
+type PreparedStmt struct {
+	query     string
+	schemaVer uint64
+	stmt      sql.Stmt
+	plan      planner.PlanNode
+}
+
+// Prepare parses and compiles a SQL query into a reusable PreparedStmt.
+func (e *Engine) Prepare(query string) (*PreparedStmt, error) {
+	ver := e.cat.SchemaVersion()
+	if cached, ok := e.planCache.Get(query, ver); ok {
+		return &PreparedStmt{
+			query:     query,
+			schemaVer: ver,
+			stmt:      cached.Stmt,
+			plan:      cached.Plan,
+		}, nil
+	}
+
+	stmt, err := sql.Parse(query)
+	if err != nil {
+		return nil, err
+	}
+	var plan planner.PlanNode
+	if sel, ok := stmt.(*sql.SelectStmt); ok {
+		pl := planner.New(e.cat)
+		plan, err = pl.PlanSelect(sel)
+		if err != nil {
+			return nil, err
+		}
+		e.planCache.Put(query, &planner.CachedEntry{
+			SchemaVer: ver,
+			Stmt:      stmt,
+			Plan:      plan,
+		})
+	} else {
+		e.planCache.Put(query, &planner.CachedEntry{
+			SchemaVer: ver,
+			Stmt:      stmt,
+		})
+	}
+	return &PreparedStmt{
+		query:     query,
+		schemaVer: ver,
+		stmt:      stmt,
+		plan:      plan,
+	}, nil
+}
+
+// ExecPrepared executes a PreparedStmt with parameter values.
+func (e *Engine) ExecPrepared(ctx context.Context, sess *Session, ps *PreparedStmt, params []types.Value) (*Result, error) {
+	// Re-compile transparently if DDL changed schema since Prepare!
+	if ps.schemaVer != e.cat.SchemaVersion() {
+		fresh, err := e.Prepare(ps.query)
+		if err != nil {
+			return nil, err
+		}
+		ps = fresh
+	}
+	return e.execStmt(ctx, sess, ps.stmt, ps.plan, params)
+}
+
+// Exec executes a SQL string (using the parse/plan cache automatically for zero-overhead OLTP!).
+func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params []types.Value) (*Result, error) {
+	ver := e.cat.SchemaVersion()
+	if cached, ok := e.planCache.Get(query, ver); ok {
+		return e.execStmt(ctx, sess, cached.Stmt, cached.Plan, params)
+	}
+
+	stmts, err := sql.ParseMulti(query)
+	if err != nil {
+		return nil, err
+	}
+	if len(stmts) == 0 {
+		return &Result{Message: "OK"}, nil
+	}
+	if len(stmts) == 1 {
+		stmt := stmts[0]
+		var plan planner.PlanNode
+		if sel, ok := stmt.(*sql.SelectStmt); ok {
+			pl := planner.New(e.cat)
+			plan, err = pl.PlanSelect(sel)
+			if err != nil {
+				return nil, err
+			}
+		}
+		e.planCache.Put(query, &planner.CachedEntry{
+			SchemaVer: ver,
+			Stmt:      stmt,
+			Plan:      plan,
+		})
+		return e.execStmt(ctx, sess, stmt, plan, params)
+	}
+
+	// Multiple semicolon-separated statements
+	var lastRes *Result
+	for _, st := range stmts {
+		r, err := e.execStmt(ctx, sess, st, nil, params)
+		if err != nil {
+			return nil, err
+		}
+		lastRes = r
+	}
+	return lastRes, nil
+}
+
+func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cachedPlan planner.PlanNode, params []types.Value) (*Result, error) {
+	switch s := stmt.(type) {
+	case *sql.BeginStmt:
+		if sess == nil {
+			return nil, fmt.Errorf("BEGIN requires an active session")
+		}
+		if sess.InTx() {
+			return nil, fmt.Errorf("transaction already active")
+		}
+		sess.tx = e.BeginTx(false)
+		return &Result{Message: "BEGIN"}, nil
+
+	case *sql.CommitStmt:
+		if sess == nil || !sess.InTx() {
+			return nil, fmt.Errorf("no active transaction")
+		}
+		tx := sess.tx
+		sess.tx = nil
+		if err := e.CommitTx(tx); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "COMMIT"}, nil
+
+	case *sql.RollbackStmt:
+		if sess == nil || !sess.InTx() {
+			return nil, fmt.Errorf("no active transaction")
+		}
+		tx := sess.tx
+		sess.tx = nil
+		_ = e.RollbackTx(tx)
+		return &Result{Message: "ROLLBACK"}, nil
+
+	case *sql.CreateTableStmt:
+		return e.execCreateTable(s)
+	case *sql.DropTableStmt:
+		return e.execDropTable(s)
+	case *sql.CreateIndexStmt:
+		return e.execCreateIndex(s)
+	case *sql.DropIndexStmt:
+		return e.execDropIndex(s)
+	case *sql.AlterTableStmt:
+		return e.execAlterTable(s)
+
+	case *sql.SelectStmt:
+		plan := cachedPlan
+		if plan == nil {
+			var err error
+			plan, err = planner.New(e.cat).PlanSelect(s)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return e.execSelectPlan(ctx, sess, plan, params)
+
+	case *sql.InsertStmt:
+		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
+			return e.execInsert(ctx, tx, s, params)
+		})
+
+	case *sql.UpdateStmt:
+		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
+			return e.execUpdate(ctx, tx, s, params)
+		})
+
+	case *sql.DeleteStmt:
+		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
+			return e.execDelete(ctx, tx, s, params)
+		})
+
+	case *sql.ExplainStmt:
+		return e.execExplain(ctx, sess, s, params)
+
+	case *sql.AnalyzeStmt:
+		return e.execAnalyze(s.TableName)
+
+	case *sql.VacuumStmt:
+		pruned, err := e.Vacuum()
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Message: fmt.Sprintf("VACUUM (reclaimed %d obsolete versions)", pruned)}, nil
+
+	case *sql.CheckpointStmt:
+		if err := e.Checkpoint(); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "CHECKPOINT"}, nil
+
+	case *sql.ShowTablesStmt:
+		tables := e.cat.ListTables()
+		sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
+		rows := make([]types.Row, len(tables))
+		for i, td := range tables {
+			rows[i] = types.Row{
+				types.TextValue(td.Name),
+				types.IntValue(int64(len(td.Columns))),
+				types.IntValue(int64(len(td.Indexes))),
+				types.IntValue(td.EstimatedRows()),
+			}
+		}
+		return &Result{Columns: []string{"table_name", "columns", "indexes", "est_rows"}, Rows: rows}, nil
+
+	case *sql.DescribeStmt:
+		td, ok := e.cat.GetTable(s.TableName)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, s.TableName)
+		}
+		rows := make([]types.Row, len(td.Columns))
+		for i, c := range td.Columns {
+			defStr := ""
+			if c.HasDefault {
+				defStr = c.DefaultVal.String()
+			}
+			rows[i] = types.Row{
+				types.TextValue(c.Name),
+				types.TextValue(c.Type.String()),
+				types.BoolValue(!c.NotNull),
+				types.BoolValue(c.PrimaryKey),
+				types.BoolValue(c.Unique),
+				types.TextValue(defStr),
+			}
+		}
+		return &Result{
+			Columns: []string{"column", "type", "nullable", "primary_key", "unique", "default"},
+			Rows:    rows,
+		}, nil
+
+	case *sql.ShowIndexesStmt:
+		var rows []types.Row
+		tables := e.cat.ListTables()
+		sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
+		for _, td := range tables {
+			if s.TableName != "" && !strings.EqualFold(td.Name, s.TableName) {
+				continue
+			}
+			for _, idx := range td.Indexes {
+				rows = append(rows, types.Row{
+					types.TextValue(idx.Name),
+					types.TextValue(td.Name),
+					types.TextValue(strings.Join(idx.Columns, ", ")),
+					types.BoolValue(idx.Unique),
+				})
+			}
+		}
+		return &Result{Columns: []string{"index_name", "table_name", "columns", "unique"}, Rows: rows}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported statement %T", stmt)
+	}
+}
+
+func (e *Engine) execSelectPlan(ctx context.Context, sess *Session, plan planner.PlanNode, params []types.Value) (*Result, error) {
+	var tx *txn.Tx
+	owned := false
+	if sess != nil && sess.InTx() {
+		tx = sess.tx
+	} else {
+		tx = e.BeginTx(true)
+		owned = true
+	}
+	if owned {
+		defer e.txMgr.Finish(tx, true)
+	}
+
+	execCtx := executor.NewExecCtx(ctx, tx, e, params)
+	cols, rows, err := executor.ExecutePlan(execCtx, plan)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Columns: cols, Rows: rows}, nil
+}
+
+func (e *Engine) runWriteTx(sess *Session, fn func(tx *txn.Tx) (*Result, error)) (*Result, error) {
+	if sess != nil && sess.InTx() {
+		return fn(sess.tx)
+	}
+	tx := e.BeginTx(false)
+	res, err := fn(tx)
+	if err != nil {
+		_ = e.RollbackTx(tx)
+		return nil, err
+	}
+	if err := e.CommitTx(tx); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (e *Engine) execExplain(ctx context.Context, sess *Session, stmt *sql.ExplainStmt, params []types.Value) (*Result, error) {
+	var plan planner.PlanNode
+	var err error
+	pl := planner.New(e.cat)
+	switch inner := stmt.Stmt.(type) {
+	case *sql.SelectStmt:
+		plan, err = pl.PlanSelect(inner)
+	case *sql.UpdateStmt:
+		plan, _, err = pl.PlanTableTarget(inner.TableName, inner.Alias, inner.Where)
+	case *sql.DeleteStmt:
+		plan, _, err = pl.PlanTableTarget(inner.TableName, inner.Alias, inner.Where)
+	default:
+		return &Result{
+			Columns: []string{"QUERY PLAN"},
+			Rows:    []types.Row{{types.TextValue(fmt.Sprintf("%T", inner))}},
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	text := planner.Explain(plan)
+	if stmt.Analyze {
+		start := time.Now()
+		res, err := e.execSelectPlan(ctx, sess, plan, params)
+		if err != nil {
+			return nil, err
+		}
+		elapsed := time.Since(start)
+		text += fmt.Sprintf("\nExecution Time: %v (actual_rows=%d)", elapsed, len(res.Rows))
+	}
+	lines := strings.Split(text, "\n")
+	rows := make([]types.Row, len(lines))
+	for i, l := range lines {
+		rows[i] = types.Row{types.TextValue(l)}
+	}
+	return &Result{Columns: []string{"QUERY PLAN"}, Rows: rows}, nil
+}
+
+// --- Maintenance: ANALYZE, VACUUM, CHECKPOINT, Stats ---
+
+func (e *Engine) execAnalyze(tableName string) (*Result, error) {
+	var tables []*catalog.TableDef
+	if tableName != "" {
+		td, ok := e.cat.GetTable(tableName)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, tableName)
+		}
+		tables = []*catalog.TableDef{td}
+	} else {
+		tables = e.cat.ListTables()
+	}
+
+	tx := e.BeginTx(true)
+	defer e.txMgr.Finish(tx, true)
+
+	for _, td := range tables {
+		allCols := make([]int, len(td.Columns))
+		for i := range allCols {
+			allCols[i] = i
+		}
+		it, err := e.ScanTable(tx, td, nil, nil, false, false, allCols, false)
+		if err != nil {
+			return nil, err
+		}
+		colStats := make([]catalog.ColumnStats, len(td.Columns))
+		distinctSets := make([]map[uint64]struct{}, len(td.Columns))
+		for i := range distinctSets {
+			distinctSets[i] = make(map[uint64]struct{})
+		}
+
+		var rowCount int64
+		var entries []executor.ScanEntry
+		for {
+			entries, err = it.NextBatch(entries, 256)
+			if err != nil {
+				_ = it.Close()
+				return nil, err
+			}
+			if len(entries) == 0 {
+				break
+			}
+			for _, ent := range entries {
+				rowCount++
+				for ci, v := range ent.Row {
+					if v.IsNull() {
+						colStats[ci].NullCount++
+						continue
+					}
+					h := types.HashValue(types.FNVOffset64, v)
+					if len(distinctSets[ci]) < 100000 {
+						distinctSets[ci][h] = struct{}{}
+					}
+					if colStats[ci].MinVal.IsNull() || types.Compare(v, colStats[ci].MinVal) < 0 {
+						colStats[ci].MinVal = v
+					}
+					if colStats[ci].MaxVal.IsNull() || types.Compare(v, colStats[ci].MaxVal) > 0 {
+						colStats[ci].MaxVal = v
+					}
+				}
+			}
+		}
+		_ = it.Close()
+
+		for ci := range colStats {
+			colStats[ci].NDV = int64(len(distinctSets[ci]))
+		}
+		if err := e.cat.UpdateStats(td.Name, catalog.TableStats{
+			RowCount: rowCount,
+			ColStats: colStats,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	e.planCache.Clear()
+	return &Result{Message: fmt.Sprintf("ANALYZE (%d tables)", len(tables))}, nil
+}
+
+// Vacuum garbage-collects all dead MVCC versions and obsolete tombstones below MinActiveReadTS.
+func (e *Engine) Vacuum() (int64, error) {
+	gcWatermark := e.txMgr.MinActiveReadTS()
+	var pruned int64
+
+	cleanTree := func(tree *btree.BTree) error {
+		cur := tree.NewCursor(false)
+		if err := cur.SeekFirst(); err != nil {
+			return err
+		}
+		var batch []btree.KV
+		var curLogical []byte
+		var seenVisibleAtOrBelowWatermark bool
+		var toDelete [][]byte
+
+		for cur.Valid() {
+			var err error
+			batch, err = cur.NextBatch(batch, 256, nil, false)
+			if err != nil {
+				return err
+			}
+			for _, kv := range batch {
+				if len(kv.Key) < 8 {
+					continue
+				}
+				logical, ts := types.SplitVersionedKey(kv.Key)
+				if curLogical == nil || !bytes.Equal(logical, curLogical) {
+					curLogical = append(curLogical[:0], logical...)
+					seenVisibleAtOrBelowWatermark = false
+					if ts <= gcWatermark {
+						seenVisibleAtOrBelowWatermark = true
+						// If the very newest version of this key is a tombstone <= gcWatermark,
+						// nobody can ever see this key again -> reclaim the tombstone too!
+						if len(kv.Val) == 0 || kv.Val[0] == mvccTombstone {
+							toDelete = append(toDelete, append([]byte(nil), kv.Key...))
+						}
+					}
+					continue
+				}
+				if seenVisibleAtOrBelowWatermark {
+					toDelete = append(toDelete, append([]byte(nil), kv.Key...))
+				} else if ts <= gcWatermark {
+					seenVisibleAtOrBelowWatermark = true
+				}
+			}
+		}
+		for _, k := range toDelete {
+			if ok, err := tree.Delete(k); err == nil && ok {
+				pruned++
+			}
+		}
+		return nil
+	}
+
+	e.ckptMu.RLock()
+	defer e.ckptMu.RUnlock()
+	for _, td := range e.cat.ListTables() {
+		if tt, ok := e.cat.GetTableTree(td.ID); ok {
+			if err := cleanTree(tt); err != nil {
+				return pruned, err
+			}
+		}
+		for _, idx := range td.Indexes {
+			if it, ok := e.cat.GetIndexTree(idx.ID); ok {
+				if err := cleanTree(it); err != nil {
+					return pruned, err
+				}
+			}
+		}
+	}
+	return pruned, nil
+}
+
+// Checkpoint atomically flushes all dirty pages, updates catalog roots & alternating MetaPage,
+// and truncates the WAL using the crash-safe doublewrite checkpoint file protocol.
+func (e *Engine) Checkpoint() error {
+	e.ckptMu.Lock()
+	defer e.ckptMu.Unlock()
+
+	if err := e.cat.FlushMetadata(); err != nil {
+		return err
+	}
+
+	e.metaMu.Lock()
+	meta := e.meta
+	e.metaMu.Unlock()
+
+	nextTID, nextIID := e.cat.NextIDs()
+	meta.CatalogRoot = e.cat.RootPageID()
+	meta.NextTableID = nextTID
+	meta.NextIndexID = nextIID
+	meta.NextTxID = e.txMgr.NextTxID()
+	meta.CheckpointLSN = e.wal.CurrentLSN()
+
+	newMeta, err := e.bp.Checkpoint(meta, func() error {
+		return e.wal.Truncate()
+	})
+	if err != nil {
+		return err
+	}
+
+	e.metaMu.Lock()
+	e.meta = newMeta
+	e.metaMu.Unlock()
+	return nil
+}
+
+// EngineStats summarizes live runtime metrics for observability.
+type EngineStats struct {
+	CacheHits    uint64
+	CacheMisses  uint64
+	CachedPages  int
+	DirtyPages   int64
+	TotalPages   uint32
+	WALSizeBytes int64
+	VisibleTS    uint64
+	Tables       int
+}
+
+func (e *Engine) Stats() EngineStats {
+	hits, misses, frames, dirty := e.bp.Stats()
+	return EngineStats{
+		CacheHits:    hits,
+		CacheMisses:  misses,
+		CachedPages:  frames,
+		DirtyPages:   dirty,
+		TotalPages:   e.bp.TotalPages(),
+		WALSizeBytes: e.wal.SizeBytes(),
+		VisibleTS:    e.txMgr.VisibleTS(),
+		Tables:       len(e.cat.ListTables()),
+	}
+}

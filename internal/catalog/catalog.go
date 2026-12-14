@@ -1,0 +1,634 @@
+package catalog
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"sandb/internal/btree"
+	"sandb/internal/storage"
+	"sandb/internal/types"
+)
+
+var (
+	ErrTableExists    = errors.New("table already exists")
+	ErrTableNotFound  = errors.New("table not found")
+	ErrIndexExists    = errors.New("index already exists")
+	ErrIndexNotFound  = errors.New("index not found")
+	ErrColumnExists   = errors.New("column already exists")
+	ErrColumnNotFound = errors.New("column not found")
+)
+
+// ColumnDef describes a single column in a table schema.
+type ColumnDef struct {
+	Name          string         `json:"name"`
+	Type          types.DataType `json:"type"`
+	NotNull       bool           `json:"not_null,omitempty"`
+	PrimaryKey    bool           `json:"primary_key,omitempty"`
+	AutoIncrement bool           `json:"auto_increment,omitempty"`
+	Unique        bool           `json:"unique,omitempty"`
+	HasDefault    bool           `json:"has_default,omitempty"`
+	DefaultVal    types.Value    `json:"default_val,omitempty"`
+}
+
+// ColumnStats holds basic statistics populated by ANALYZE for cost-based optimization.
+type ColumnStats struct {
+	NDV       int64       `json:"ndv"`
+	NullCount int64       `json:"null_count"`
+	MinVal    types.Value `json:"min_val"`
+	MaxVal    types.Value `json:"max_val"`
+}
+
+// TableStats stores table-level and column-level cardinality estimates.
+type TableStats struct {
+	RowCount int64         `json:"row_count"`
+	ColStats []ColumnStats `json:"col_stats,omitempty"`
+}
+
+// IndexDef describes a secondary B+Tree index on a table.
+type IndexDef struct {
+	ID         uint32         `json:"id"`
+	Name       string         `json:"name"`
+	TableID    uint32         `json:"table_id"`
+	TableName  string         `json:"table_name"`
+	Columns    []string       `json:"columns"`
+	ColIndices []int          `json:"col_indices"`
+	DescFlags  []bool         `json:"desc_flags"`
+	Unique     bool           `json:"unique,omitempty"`
+	RootPageID storage.PageID `json:"root_page_id"`
+}
+
+// TableDef describes a relational table's schema, storage roots, indexes, and statistics.
+type TableDef struct {
+	ID               uint32         `json:"id"`
+	Name             string         `json:"name"`
+	Columns          []ColumnDef    `json:"columns"`
+	PKCols           []int          `json:"pk_cols"`
+	HasImplicitRowID bool           `json:"has_implicit_rowid"`
+	AutoIncCol       int            `json:"auto_inc_col"`
+	NextRowIDVal     int64          `json:"next_rowid"`
+	RootPageID       storage.PageID `json:"root_page_id"`
+	Indexes          []*IndexDef    `json:"indexes,omitempty"`
+	Stats            TableStats     `json:"stats"`
+
+	// Runtime cached fields (not serialized)
+	nextRowID atomic.Int64
+	rowCount  atomic.Int64
+	statsPtr  atomic.Pointer[TableStats]
+	colMap    map[string]int
+	colTypes  []types.DataType
+	defaults  []types.Value
+}
+
+// InitRuntime populates runtime lookup caches on TableDef.
+func (td *TableDef) InitRuntime() {
+	td.nextRowID.Store(td.NextRowIDVal)
+	td.rowCount.Store(td.Stats.RowCount)
+	stCopy := td.Stats
+	td.statsPtr.Store(&stCopy)
+	td.colMap = make(map[string]int, len(td.Columns))
+	td.colTypes = make([]types.DataType, len(td.Columns))
+	td.defaults = make([]types.Value, len(td.Columns))
+	for i, c := range td.Columns {
+		td.colMap[strings.ToLower(c.Name)] = i
+		td.colTypes[i] = c.Type
+		if c.HasDefault {
+			td.defaults[i] = c.DefaultVal
+		} else {
+			td.defaults[i] = types.NullValue()
+		}
+	}
+}
+
+// EstimatedRows returns the approximate row count thread-safely.
+func (td *TableDef) EstimatedRows() int64 {
+	return td.rowCount.Load()
+}
+
+// AddRowCount adjusts the approximate row count atomically.
+func (td *TableDef) AddRowCount(delta int64) {
+	for {
+		cur := td.rowCount.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if td.rowCount.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// LoadStats returns a snapshot pointer to column/table statistics thread-safely.
+func (td *TableDef) LoadStats() *TableStats {
+	return td.statsPtr.Load()
+}
+
+// ColIndex returns the 0-based index of column name (case-insensitive) or -1.
+func (td *TableDef) ColIndex(name string) int {
+	if idx, ok := td.colMap[strings.ToLower(name)]; ok {
+		return idx
+	}
+	return -1
+}
+
+// ColTypes returns the cached DataType slice for fast tuple decoding.
+func (td *TableDef) ColTypes() []types.DataType {
+	return td.colTypes
+}
+
+// Defaults returns the cached default Value slice for fast tuple decoding.
+func (td *TableDef) Defaults() []types.Value {
+	return td.defaults
+}
+
+// AllocRowID allocates the next auto-increment / implicit rowid value atomically.
+func (td *TableDef) AllocRowID() int64 {
+	return td.nextRowID.Add(1)
+}
+
+// BumpRowID ensures nextRowID is at least val (when an explicit PK value is inserted).
+func (td *TableDef) BumpRowID(val int64) {
+	for {
+		cur := td.nextRowID.Load()
+		if val <= cur || td.nextRowID.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+// CurrentRowID returns the current auto-increment watermark.
+func (td *TableDef) CurrentRowID() int64 {
+	return td.nextRowID.Load()
+}
+
+// EncodePK builds the logical primary key bytes for a row (or implicit rowid).
+func (td *TableDef) EncodePK(dst []byte, row []types.Value, implicitRowID int64) []byte {
+	if td.HasImplicitRowID {
+		return types.AppendKeyValue(dst, types.IntValue(implicitRowID), false)
+	}
+	for _, ci := range td.PKCols {
+		dst = types.AppendKeyValue(dst, row[ci], false)
+	}
+	return dst
+}
+
+// EncodeIndexPrefix builds encoded(indexCols...) for a row.
+// Also reports whether any indexed column is NULL (relevant for UNIQUE enforcement).
+func (idx *IndexDef) EncodeIndexPrefix(dst []byte, row []types.Value) ([]byte, bool) {
+	hasNull := false
+	for i, ci := range idx.ColIndices {
+		v := row[ci]
+		if v.IsNull() {
+			hasNull = true
+		}
+		desc := false
+		if i < len(idx.DescFlags) {
+			desc = idx.DescFlags[i]
+		}
+		dst = types.AppendKeyValue(dst, v, desc)
+	}
+	return dst, hasNull
+}
+
+// EncodeIndexKey builds logical secondary index key: encoded(indexCols...) || encoded(pkKey).
+func (idx *IndexDef) EncodeIndexKey(dst []byte, row []types.Value, pkLogicalKey []byte) ([]byte, bool) {
+	dst, hasNull := idx.EncodeIndexPrefix(dst, row)
+	dst = append(dst, pkLogicalKey...)
+	return dst, hasNull
+}
+
+// Catalog manages all table & index metadata and their live B+Tree handles.
+type Catalog struct {
+	mu            sync.RWMutex
+	bp            *storage.BufferPool
+	catTree       *btree.BTree
+	tables        map[string]*TableDef
+	tablesByID    map[uint32]*TableDef
+	indexes       map[string]*IndexDef
+	indexesByID   map[uint32]*IndexDef
+	tableTrees    map[uint32]*btree.BTree
+	indexTrees    map[uint32]*btree.BTree
+	nextTableID   uint32
+	nextIndexID   uint32
+	schemaVersion atomic.Uint64
+}
+
+// OpenCatalog initializes or reloads the system catalog from catRoot in bp.
+func OpenCatalog(bp *storage.BufferPool, catRoot storage.PageID, nextTableID, nextIndexID uint32) (*Catalog, error) {
+	var catTree *btree.BTree
+	var err error
+	if catRoot == storage.InvalidPageID {
+		catTree, err = btree.Create(bp)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		catTree = btree.Open(bp, catRoot)
+	}
+	if nextTableID == 0 {
+		nextTableID = 1
+	}
+	if nextIndexID == 0 {
+		nextIndexID = 1
+	}
+	c := &Catalog{
+		bp:          bp,
+		catTree:     catTree,
+		tables:      make(map[string]*TableDef),
+		tablesByID:  make(map[uint32]*TableDef),
+		indexes:     make(map[string]*IndexDef),
+		indexesByID: make(map[uint32]*IndexDef),
+		tableTrees:  make(map[uint32]*btree.BTree),
+		indexTrees:  make(map[uint32]*btree.BTree),
+		nextTableID: nextTableID,
+		nextIndexID: nextIndexID,
+	}
+	if err := c.loadFromTree(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Catalog) loadFromTree() error {
+	cur := c.catTree.NewCursor(false)
+	if err := cur.SeekFirst(); err != nil {
+		return err
+	}
+	var batch []btree.KV
+	var err error
+	for cur.Valid() {
+		batch, err = cur.NextBatch(batch, 64, nil, false)
+		if err != nil {
+			return err
+		}
+		for _, kv := range batch {
+			if len(kv.Key) < 2 || kv.Key[0] != 'T' || kv.Key[1] != ':' {
+				continue
+			}
+			var td TableDef
+			if err := json.Unmarshal(kv.Val, &td); err != nil {
+				return fmt.Errorf("corrupt catalog entry %q: %w", string(kv.Key), err)
+			}
+			td.InitRuntime()
+			lname := strings.ToLower(td.Name)
+			c.tables[lname] = &td
+			c.tablesByID[td.ID] = &td
+			c.tableTrees[td.ID] = btree.Open(c.bp, td.RootPageID)
+			if td.ID >= c.nextTableID {
+				c.nextTableID = td.ID + 1
+			}
+			for _, idx := range td.Indexes {
+				c.indexes[strings.ToLower(idx.Name)] = idx
+				c.indexesByID[idx.ID] = idx
+				c.indexTrees[idx.ID] = btree.Open(c.bp, idx.RootPageID)
+				if idx.ID >= c.nextIndexID {
+					c.nextIndexID = idx.ID + 1
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// RootPageID returns the current root page ID of the system catalog B+Tree.
+func (c *Catalog) RootPageID() storage.PageID {
+	return c.catTree.RootPageID()
+}
+
+// NextIDs returns (nextTableID, nextIndexID) for MetaPage persistence.
+func (c *Catalog) NextIDs() (uint32, uint32) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.nextTableID, c.nextIndexID
+}
+
+// SchemaVersion returns a monotonically increasing version bumped on every DDL change.
+func (c *Catalog) SchemaVersion() uint64 {
+	return c.schemaVersion.Load()
+}
+
+// FlushMetadata syncs latest B+Tree RootPageIDs & NextRowIDs into the persistent catalog tree.
+func (c *Catalog) FlushMetadata() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, td := range c.tablesByID {
+		if t, ok := c.tableTrees[td.ID]; ok {
+			td.RootPageID = t.RootPageID()
+		}
+		td.NextRowIDVal = td.nextRowID.Load()
+		td.Stats.RowCount = td.rowCount.Load()
+		for _, idx := range td.Indexes {
+			if it, ok := c.indexTrees[idx.ID]; ok {
+				idx.RootPageID = it.RootPageID()
+			}
+		}
+		if err := c.persistTableLocked(td); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) persistTableLocked(td *TableDef) error {
+	raw, err := json.Marshal(td)
+	if err != nil {
+		return err
+	}
+	key := []byte("T:" + strings.ToLower(td.Name))
+	return c.catTree.Put(key, raw)
+}
+
+func (c *Catalog) GetTable(name string) (*TableDef, bool) {
+	c.mu.RLock()
+	td, ok := c.tables[strings.ToLower(name)]
+	c.mu.RUnlock()
+	return td, ok
+}
+
+func (c *Catalog) GetTableByID(id uint32) (*TableDef, bool) {
+	c.mu.RLock()
+	td, ok := c.tablesByID[id]
+	c.mu.RUnlock()
+	return td, ok
+}
+
+func (c *Catalog) GetTableTree(tableID uint32) (*btree.BTree, bool) {
+	c.mu.RLock()
+	t, ok := c.tableTrees[tableID]
+	c.mu.RUnlock()
+	return t, ok
+}
+
+func (c *Catalog) GetIndexTree(indexID uint32) (*btree.BTree, bool) {
+	c.mu.RLock()
+	t, ok := c.indexTrees[indexID]
+	c.mu.RUnlock()
+	return t, ok
+}
+
+func (c *Catalog) GetIndex(name string) (*IndexDef, bool) {
+	c.mu.RLock()
+	idx, ok := c.indexes[strings.ToLower(name)]
+	c.mu.RUnlock()
+	return idx, ok
+}
+
+func (c *Catalog) ListTables() []*TableDef {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*TableDef, 0, len(c.tables))
+	for _, td := range c.tables {
+		out = append(out, td)
+	}
+	return out
+}
+
+// CreateTable creates a new table, allocates its primary B+Tree (and any UNIQUE column indexes),
+// and persists it into the catalog. If forcedID > 0 (WAL replay), uses that ID idempotently.
+func (c *Catalog) CreateTable(td *TableDef, forcedID uint32) (*TableDef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lname := strings.ToLower(td.Name)
+	if existing, exists := c.tables[lname]; exists {
+		if forcedID > 0 && existing.ID == forcedID {
+			return existing, nil // Idempotent WAL replay!
+		}
+		return nil, fmt.Errorf("%w: %s", ErrTableExists, td.Name)
+	}
+
+	if forcedID > 0 {
+		td.ID = forcedID
+		if forcedID >= c.nextTableID {
+			c.nextTableID = forcedID + 1
+		}
+	} else {
+		td.ID = c.nextTableID
+		c.nextTableID++
+	}
+
+	// Create primary clustered B+Tree.
+	tree, err := btree.Create(c.bp)
+	if err != nil {
+		return nil, err
+	}
+	td.RootPageID = tree.RootPageID()
+
+	// Create B+Trees for any initial UNIQUE constraints/indexes defined in CREATE TABLE.
+	for _, idx := range td.Indexes {
+		if idx.ID == 0 {
+			idx.ID = c.nextIndexID
+			c.nextIndexID++
+		} else if idx.ID >= c.nextIndexID {
+			c.nextIndexID = idx.ID + 1
+		}
+		idx.TableID = td.ID
+		idx.TableName = td.Name
+		itree, err := btree.Create(c.bp)
+		if err != nil {
+			return nil, err
+		}
+		idx.RootPageID = itree.RootPageID()
+		c.indexes[strings.ToLower(idx.Name)] = idx
+		c.indexesByID[idx.ID] = idx
+		c.indexTrees[idx.ID] = itree
+	}
+
+	td.InitRuntime()
+	c.tables[lname] = td
+	c.tablesByID[td.ID] = td
+	c.tableTrees[td.ID] = tree
+
+	if err := c.persistTableLocked(td); err != nil {
+		return nil, err
+	}
+	c.schemaVersion.Add(1)
+	return td, nil
+}
+
+// DropTable removes a table and frees its primary and secondary index B+Trees.
+func (c *Catalog) DropTable(name string) (*TableDef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lname := strings.ToLower(name)
+	td, ok := c.tables[lname]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrTableNotFound, name)
+	}
+
+	for _, idx := range td.Indexes {
+		if it, ok := c.indexTrees[idx.ID]; ok {
+			_ = it.Drop()
+			delete(c.indexTrees, idx.ID)
+		}
+		delete(c.indexes, strings.ToLower(idx.Name))
+		delete(c.indexesByID, idx.ID)
+	}
+	if tt, ok := c.tableTrees[td.ID]; ok {
+		_ = tt.Drop()
+		delete(c.tableTrees, td.ID)
+	}
+	delete(c.tables, lname)
+	delete(c.tablesByID, td.ID)
+	_, _ = c.catTree.Delete([]byte("T:" + lname))
+	c.schemaVersion.Add(1)
+	return td, nil
+}
+
+// CreateIndex registers a new secondary index on tableName and allocates its B+Tree.
+// Caller is responsible for backfilling existing table rows into the returned B+Tree.
+func (c *Catalog) CreateIndex(idx *IndexDef, forcedID uint32) (*IndexDef, *btree.BTree, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lidxName := strings.ToLower(idx.Name)
+	if existing, ok := c.indexes[lidxName]; ok {
+		if forcedID > 0 && existing.ID == forcedID {
+			return existing, c.indexTrees[existing.ID], nil
+		}
+		return nil, nil, fmt.Errorf("%w: %s", ErrIndexExists, idx.Name)
+	}
+	td, ok := c.tables[strings.ToLower(idx.TableName)]
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s", ErrTableNotFound, idx.TableName)
+	}
+
+	colIndices := make([]int, len(idx.Columns))
+	for i, colName := range idx.Columns {
+		ci := td.ColIndex(colName)
+		if ci < 0 {
+			return nil, nil, fmt.Errorf("%w: %s on table %s", ErrColumnNotFound, colName, td.Name)
+		}
+		colIndices[i] = ci
+	}
+	idx.ColIndices = colIndices
+	idx.TableID = td.ID
+	idx.TableName = td.Name
+
+	if forcedID > 0 {
+		idx.ID = forcedID
+		if forcedID >= c.nextIndexID {
+			c.nextIndexID = forcedID + 1
+		}
+	} else {
+		idx.ID = c.nextIndexID
+		c.nextIndexID++
+	}
+
+	itree, err := btree.Create(c.bp)
+	if err != nil {
+		return nil, nil, err
+	}
+	idx.RootPageID = itree.RootPageID()
+
+	td.Indexes = append(td.Indexes, idx)
+	c.indexes[lidxName] = idx
+	c.indexesByID[idx.ID] = idx
+	c.indexTrees[idx.ID] = itree
+
+	if err := c.persistTableLocked(td); err != nil {
+		return nil, nil, err
+	}
+	c.schemaVersion.Add(1)
+	return idx, itree, nil
+}
+
+// DropIndex removes a secondary index and frees its B+Tree.
+func (c *Catalog) DropIndex(name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lidxName := strings.ToLower(name)
+	idx, ok := c.indexes[lidxName]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrIndexNotFound, name)
+	}
+	if td, ok := c.tablesByID[idx.TableID]; ok {
+		kept := td.Indexes[:0]
+		for _, cur := range td.Indexes {
+			if cur.ID != idx.ID {
+				kept = append(kept, cur)
+			}
+		}
+		td.Indexes = kept
+		_ = c.persistTableLocked(td)
+	}
+	if it, ok := c.indexTrees[idx.ID]; ok {
+		_ = it.Drop()
+		delete(c.indexTrees, idx.ID)
+	}
+	delete(c.indexes, lidxName)
+	delete(c.indexesByID, idx.ID)
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// AddColumn appends a column to an existing table in O(1) without rewriting stored tuples.
+func (c *Catalog) AddColumn(tableName string, col ColumnDef) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	if td.ColIndex(col.Name) >= 0 {
+		return fmt.Errorf("%w: %s", ErrColumnExists, col.Name)
+	}
+	td.Columns = append(td.Columns, col)
+	td.InitRuntime()
+	if err := c.persistTableLocked(td); err != nil {
+		return err
+	}
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// RenameTable renames a table in the catalog.
+func (c *Catalog) RenameTable(oldName, newName string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lOld := strings.ToLower(oldName)
+	lNew := strings.ToLower(newName)
+	td, ok := c.tables[lOld]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, oldName)
+	}
+	if _, dup := c.tables[lNew]; dup {
+		return fmt.Errorf("%w: %s", ErrTableExists, newName)
+	}
+	_, _ = c.catTree.Delete([]byte("T:" + lOld))
+	delete(c.tables, lOld)
+	td.Name = newName
+	for _, idx := range td.Indexes {
+		idx.TableName = newName
+	}
+	c.tables[lNew] = td
+	if err := c.persistTableLocked(td); err != nil {
+		return err
+	}
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// UpdateStats updates table cardinality & column statistics after ANALYZE.
+func (c *Catalog) UpdateStats(tableName string, stats TableStats) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	td.Stats = stats
+	td.rowCount.Store(stats.RowCount)
+	stCopy := stats
+	td.statsPtr.Store(&stCopy)
+	return c.persistTableLocked(td)
+}

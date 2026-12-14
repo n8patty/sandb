@@ -1,0 +1,17 @@
+# Compiled binaries & test artifacts
+/sandb
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Database runtime files
+*.sdb
+*.sdb.wal
+*.sdb.ckpt
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp

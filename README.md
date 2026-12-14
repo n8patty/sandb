@@ -1,0 +1,105 @@
+# sandb
+
+A high-performance, ACID-compliant relational database written in pure Go (**Go 1.22**, zero external module dependencies).
+
+## Key Features & Architecture
+
+- **Storage Engine (`internal/storage`)**
+  - **8 KB Slotted Pages** with hardware-accelerated **CRC32C (Castagnoli)** checksums, in-page compaction, and overflow chains for arbitrarily large `TEXT`/`BLOB` values.
+  - **Alternating Superblock MetaPages** (Page 0 / Page 1) with monotonic generation numbers for atomic durable root updates.
+  - **Sharded Buffer Pool** (64 shards) with lock-reduced cache hits, per-frame RWMutex latches, Clock-Sweep clean-page eviction, and crash-safe **Doublewrite Checkpointing** (`.ckpt`).
+  - **Write-Ahead Log (WAL) with Group Commit** coalescing concurrent committing goroutines into single `write` + `fsync` syscalls, plus torn-tail crash recovery.
+  - Supports both persistent disk-backed databases and pure in-memory (`:memory:`) databases.
+
+- **B+Tree Engine (`internal/btree`)**
+  - Order-preserving, self-delimiting composite key encoding (`ASC`/`DESC` per column, `NULL`, `BOOLEAN`, `INTEGER`, `FLOAT`, `TEXT`, `BLOB`, `TIMESTAMP`).
+  - Doubly-linked leaf pages for fast forward and reverse range scans.
+  - Optimistic write-generation cursors so long scans never starve concurrent writers.
+  - Automatic empty-leaf unlinking and internal root collapse on deletion.
+
+- **MVCC Transactions & Concurrency (`internal/txn`, `internal/engine`)**
+  - **Snapshot Isolation**: Readers never block writers; writers never block readers.
+  - **First-Committer-Wins** write-write conflict detection with sharded row-level write locks.
+  - Per-transaction ordered write buffers for instant read-your-own-writes and O(1) rollback with zero B+Tree pollution.
+  - Inline eager MVCC garbage collection plus explicit `VACUUM` reclamation.
+
+- **SQL Frontend & Cost-Based Optimizer (`internal/sql`, `internal/planner`, `internal/executor`)**
+  - Hand-written SQL lexer and recursive-descent + Pratt expression parser.
+  - Full DDL (`CREATE/DROP TABLE`, `CREATE/DROP [UNIQUE] INDEX`, `ALTER TABLE ADD COLUMN / RENAME TO`), DML (`INSERT ... VALUES/SELECT/RETURNING`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`), and DQL (`WITH` CTEs, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, correlated `EXISTS`/`IN`/scalar subqueries, `CASE`, `CAST`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`).
+  - **Cost-Based Optimizer**: Constant folding, predicate pushdown, column projection pushdown (late materialization), Primary Key point lookups & range scans, Secondary & **Covering Index** scans, index-ordered `ORDER BY` sort elimination, **Hash Join** (automatic build-side selection), **Index Nested Loop Join**, **Top-N Heap Sort** (`O(N log K)`), and thread-safe immutable query plan caching.
+  - **Batched Pull Executor** (256-row batches) with compact 32-byte unboxed `Value` representation and zero-map integer-indexed column evaluation.
+
+- **Access Interfaces (`pkg/sandb`, `cmd/sandb`)**
+  - Direct embedded Go API (`sandb.Open`, `Exec`, `Query`, `Prepare`, `Begin`).
+  - Standard Go `database/sql/driver` (`import _ "sandb/pkg/sandb"`).
+  - **PostgreSQL v3 Wire Protocol** TCP server (`-listen :5432`, compatible with `psql` and standard PG clients).
+  - Interactive SQL REPL CLI and built-in benchmark runner.
+
+## Quick Start
+
+### Build (Go 1.22+, zero external dependencies)
+```bash
+go build -o sandb ./cmd/sandb
+```
+
+### Interactive SQL Shell
+```bash
+./sandb -db myapp.sdb
+```
+```sql
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    department TEXT NOT NULL,
+    salary DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX idx_dept_salary ON users (department, salary DESC);
+
+INSERT INTO users (email, department, salary)
+VALUES ('alice@corp.io', 'eng', 185000), ('bob@corp.io', 'eng', 165000)
+RETURNING id, email;
+
+EXPLAIN SELECT id, salary FROM users WHERE department = 'eng' ORDER BY salary DESC LIMIT 10;
+```
+
+### PostgreSQL Wire Server Mode
+```bash
+./sandb -db myapp.sdb -listen :5432
+```
+
+### Built-in Performance Benchmark
+```bash
+./sandb -bench
+```
+
+### Embedded Go Usage
+```go
+db, err := sandb.Open("myapp.sdb")
+if err != nil {
+    log.Fatal(err)
+}
+defer db.Close()
+
+_, err = db.Exec(`CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)`)
+stmt, _ := db.Prepare(`INSERT INTO kv VALUES ($1, $2)`)
+_, _ = stmt.Exec(1, "hello")
+
+res, _ := db.Query(`SELECT v FROM kv WHERE k = $1`, 1)
+fmt.Println(res.Rows[0][0].AsText())
+```
+
+### Standard `database/sql` Driver Usage
+```go
+import (
+    "database/sql"
+    _ "sandb/pkg/sandb"
+)
+
+db, err := sql.Open("sandb", "myapp.sdb?sync=full")
+```
+
+## Running Tests & Benchmarks
+```bash
+go test -race ./...
+go test -bench=. -benchmem ./pkg/sandb
+```

@@ -1,0 +1,379 @@
+package sql
+
+import "sandb/internal/types"
+
+// Stmt is the marker interface for all top-level SQL statements.
+type Stmt interface {
+	stmtNode()
+}
+
+// Expr is the marker interface for all SQL expressions.
+type Expr interface {
+	exprNode()
+}
+
+// --- DDL Statements ---
+
+type ColumnSpec struct {
+	Name          string
+	Type          types.DataType
+	NotNull       bool
+	PrimaryKey    bool
+	AutoIncrement bool
+	Unique        bool
+	DefaultExpr   Expr
+}
+
+type TableConstraint struct {
+	IsPrimaryKey bool
+	IsUnique     bool
+	Name         string
+	Columns      []string
+}
+
+type CreateTableStmt struct {
+	Name        string
+	IfNotExists bool
+	Columns     []ColumnSpec
+	Constraints []TableConstraint
+}
+
+func (*CreateTableStmt) stmtNode() {}
+
+type DropTableStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (*DropTableStmt) stmtNode() {}
+
+type IndexColumnSpec struct {
+	Name string
+	Desc bool
+}
+
+type CreateIndexStmt struct {
+	Name        string
+	TableName   string
+	Unique      bool
+	IfNotExists bool
+	Columns     []IndexColumnSpec
+}
+
+func (*CreateIndexStmt) stmtNode() {}
+
+type DropIndexStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (*DropIndexStmt) stmtNode() {}
+
+type AlterTableAction uint8
+
+const (
+	AlterAddColumn AlterTableAction = iota
+	AlterRenameTable
+)
+
+type AlterTableStmt struct {
+	TableName string
+	Action    AlterTableAction
+	NewColumn ColumnSpec
+	NewName   string
+}
+
+func (*AlterTableStmt) stmtNode() {}
+
+// --- DML Statements ---
+
+type InsertStmt struct {
+	TableName string
+	Columns   []string
+	Values    [][]Expr    // non-nil for INSERT ... VALUES
+	Select    *SelectStmt // non-nil for INSERT ... SELECT
+	Returning []SelectItem
+}
+
+func (*InsertStmt) stmtNode() {}
+
+type UpdateAssign struct {
+	Column string
+	Value  Expr
+}
+
+type UpdateStmt struct {
+	TableName   string
+	Alias       string
+	Assignments []UpdateAssign
+	Where       Expr
+	Returning   []SelectItem
+}
+
+func (*UpdateStmt) stmtNode() {}
+
+type DeleteStmt struct {
+	TableName string
+	Alias     string
+	Where     Expr
+	Returning []SelectItem
+}
+
+func (*DeleteStmt) stmtNode() {}
+
+// --- DQL (SELECT) Statements ---
+
+type CTE struct {
+	Name  string
+	Query *SelectStmt
+}
+
+type SelectItem struct {
+	Expr      Expr
+	Alias     string
+	Star      bool   // true for * or table.*
+	StarTable string // non-empty for table.*
+}
+
+type TableRef interface {
+	tableRefNode()
+}
+
+type TableNameRef struct {
+	Name  string
+	Alias string
+}
+
+func (*TableNameRef) tableRefNode() {}
+
+type SubqueryTableRef struct {
+	Query *SelectStmt
+	Alias string
+}
+
+func (*SubqueryTableRef) tableRefNode() {}
+
+type JoinType uint8
+
+const (
+	JoinInner JoinType = iota
+	JoinLeft
+	JoinRight
+	JoinFull
+	JoinCross
+)
+
+func (j JoinType) String() string {
+	switch j {
+	case JoinInner:
+		return "INNER"
+	case JoinLeft:
+		return "LEFT"
+	case JoinRight:
+		return "RIGHT"
+	case JoinFull:
+		return "FULL"
+	case JoinCross:
+		return "CROSS"
+	default:
+		return "INNER"
+	}
+}
+
+type JoinTableRef struct {
+	Left     TableRef
+	Right    TableRef
+	JoinType JoinType
+	On       Expr
+	Using    []string
+}
+
+func (*JoinTableRef) tableRefNode() {}
+
+type OrderByItem struct {
+	Expr       Expr
+	Desc       bool
+	NullsFirst *bool // nil means default (ASC -> NULLS FIRST, DESC -> NULLS LAST)
+}
+
+type SetOpType uint8
+
+const (
+	SetOpNone SetOpType = iota
+	SetOpUnion
+	SetOpUnionAll
+	SetOpIntersect
+	SetOpExcept
+)
+
+type SelectStmt struct {
+	CTEs     []CTE
+	Distinct bool
+	Columns  []SelectItem
+	From     TableRef
+	Where    Expr
+	GroupBy  []Expr
+	Having   Expr
+	OrderBy  []OrderByItem
+	Limit    Expr
+	Offset   Expr
+
+	// Optional set operation chain (UNION / INTERSECT / EXCEPT)
+	SetOp    SetOpType
+	SetRight *SelectStmt
+}
+
+func (*SelectStmt) stmtNode() {}
+
+// --- Transaction & Utility Statements ---
+
+type BeginStmt struct{}
+type CommitStmt struct{}
+type RollbackStmt struct{}
+
+func (*BeginStmt) stmtNode()    {}
+func (*CommitStmt) stmtNode()   {}
+func (*RollbackStmt) stmtNode() {}
+
+type ExplainStmt struct {
+	Analyze bool
+	Stmt    Stmt
+}
+
+func (*ExplainStmt) stmtNode() {}
+
+type AnalyzeStmt struct {
+	TableName string // empty means all tables
+}
+
+func (*AnalyzeStmt) stmtNode() {}
+
+type VacuumStmt struct{}
+type CheckpointStmt struct{}
+type ShowTablesStmt struct{}
+
+type DescribeStmt struct {
+	TableName string
+}
+
+type ShowIndexesStmt struct {
+	TableName string
+}
+
+func (*VacuumStmt) stmtNode()      {}
+func (*CheckpointStmt) stmtNode()  {}
+func (*ShowTablesStmt) stmtNode()  {}
+func (*DescribeStmt) stmtNode()    {}
+func (*ShowIndexesStmt) stmtNode() {}
+
+// --- Expressions ---
+
+type LiteralExpr struct {
+	Val types.Value
+}
+
+func (*LiteralExpr) exprNode() {}
+
+type ParamExpr struct {
+	Index int // 1-based parameter index ($1, $2, ...)
+}
+
+func (*ParamExpr) exprNode() {}
+
+type IdentExpr struct {
+	Table string // optional qualifier
+	Name  string
+}
+
+func (*IdentExpr) exprNode() {}
+
+type UnaryExpr struct {
+	Op   TokenKind // TokMinus, TokPlus, KwNOT
+	Expr Expr
+}
+
+func (*UnaryExpr) exprNode() {}
+
+type BinaryExpr struct {
+	Op    TokenKind // +, -, *, /, %, ||, =, !=, <, <=, >, >=, AND, OR
+	Left  Expr
+	Right Expr
+}
+
+func (*BinaryExpr) exprNode() {}
+
+type IsNullExpr struct {
+	Expr Expr
+	Not  bool
+}
+
+func (*IsNullExpr) exprNode() {}
+
+type InExpr struct {
+	Expr     Expr
+	Not      bool
+	List     []Expr
+	Subquery *SelectStmt
+}
+
+func (*InExpr) exprNode() {}
+
+type BetweenExpr struct {
+	Expr Expr
+	Not  bool
+	Low  Expr
+	High Expr
+}
+
+func (*BetweenExpr) exprNode() {}
+
+type LikeExpr struct {
+	Expr            Expr
+	Pattern         Expr
+	Not             bool
+	CaseInsensitive bool
+}
+
+func (*LikeExpr) exprNode() {}
+
+type CaseWhen struct {
+	When Expr
+	Then Expr
+}
+
+type CaseExpr struct {
+	Operand Expr // optional: CASE operand WHEN ...
+	Whens   []CaseWhen
+	Else    Expr // optional
+}
+
+func (*CaseExpr) exprNode() {}
+
+type CastExpr struct {
+	Expr   Expr
+	Target types.DataType
+}
+
+func (*CastExpr) exprNode() {}
+
+type CallExpr struct {
+	Name     string // normalized uppercase
+	Args     []Expr
+	Star     bool // COUNT(*)
+	Distinct bool // COUNT(DISTINCT x)
+}
+
+func (*CallExpr) exprNode() {}
+
+type SubqueryExpr struct {
+	Query *SelectStmt
+}
+
+func (*SubqueryExpr) exprNode() {}
+
+type ExistsExpr struct {
+	Query *SelectStmt
+	Not   bool
+}
+
+func (*ExistsExpr) exprNode() {}
