@@ -402,7 +402,11 @@ func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params [
 		return e.execStmt(ctx, sess, stmt, plan, params)
 	}
 
-	// Multiple semicolon-separated statements
+	// Multiple semicolon-separated statements (provide a scoped Session so BEGIN/COMMIT works in scripts)
+	if sess == nil {
+		sess = NewSession()
+		defer sess.Close(e)
+	}
 	var lastRes *Result
 	for _, st := range stmts {
 		r, err := e.execStmt(ctx, sess, st, nil, params)

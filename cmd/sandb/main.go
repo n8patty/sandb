@@ -67,7 +67,9 @@ func main() {
 	}
 
 	if *execSQL != "" {
-		runAndPrint(db, nil, *execSQL)
+		if !runAndPrint(db, nil, *execSQL) {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -77,7 +79,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed to read script: %v\n", err)
 			os.Exit(1)
 		}
-		runAndPrint(db, nil, string(data))
+		if !runAndPrint(db, nil, string(data)) {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -219,7 +223,7 @@ func runREPL(db *sandb.DB, dbPath string) {
 	}
 }
 
-func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) {
+func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) bool {
 	start := time.Now()
 	var res *sandb.Result
 	var err error
@@ -230,8 +234,8 @@ func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) {
 	}
 	elapsed := time.Since(start)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return false
 	}
 	if len(res.Columns) > 0 {
 		printTable(res.Columns, res.Rows)
@@ -241,6 +245,7 @@ func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) {
 	} else {
 		fmt.Printf("OK (%d rows affected, %v)\n", res.RowsAffected, elapsed.Round(time.Microsecond))
 	}
+	return true
 }
 
 func printTable(cols []string, rows []sandb.Row) {
