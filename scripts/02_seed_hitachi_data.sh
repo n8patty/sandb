@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # 02_seed_hitachi_data.sh
 # Seeds the Hitachi Enterprise Storage Operations schema in a sandb database
-# with realistic dual-datacenter inventory across Hitachi VSP (RAIDCOM/HORCM),
-# Cisco MDS SAN Fabrics, Hitachi NAS (HNAS), and Hitachi Content Platform (HCP) Classic,
-# then prints cross-datacenter verification reports.
+# with realistic dual-datacenter inventory across:
+#   - Replication Policies (VSP GAD/HUR/HTI, HNAS File/Object, HCP Classic Links)
+#   - Hitachi VSP / RAIDCOM (Arrays, Pools, LDEVs, HTI/VMware V-VOLs, Ports,
+#     Host Groups, Host HBA WWPNs, LUN Mappings, Replication Pairs)
+#   - Cisco MDS SAN Fabrics (Switches, VSANs, FC Ports/Optics, Smart Zones)
+#   - Hitachi NAS / HNAS (Clusters, EVSs, Filesystems, Virtual Volumes/ViVols,
+#     Quotas, CIFS/SMB Shares, NFS Exports)
+#   - Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
+#   - Operations Audit Log
+# Then executes cross-DC operational verification queries.
 #
 # Usage:
 #   ./scripts/02_seed_hitachi_data.sh [db_path]
@@ -32,11 +39,29 @@ BEGIN TRANSACTION;
 -- 1. Data Centers (2 Active/DR Peer Sites)
 -- =============================================================================
 INSERT INTO datacenters (dc_id, dc_code, name, city, state, tier_level, replication_role, ntp_server, created_at) VALUES
-    (1, 'DC1-EAST', 'Ashburn Primary Data Center', 'Ashburn', 'VA', 'TIER-4', 'PRIMARY', '10.10.0.10', '2024-01-15T00:00:00Z'),
+    (1, 'DC1-EAST', 'Ashburn Primary Data Center',     'Ashburn', 'VA', 'TIER-4', 'PRIMARY', '10.10.0.10', '2024-01-15T00:00:00Z'),
     (2, 'DC2-WEST', 'Phoenix DR & Active Peer Center', 'Phoenix', 'AZ', 'TIER-4', 'DR_PEER', '10.20.0.10', '2024-01-15T00:00:00Z');
 
 -- =============================================================================
--- 2. Hitachi VSP Arrays, HDP Pools, LDEVs, FC Ports, Host Groups, LUNs & Replication
+-- 2. Unified Cross-DC Replication Policies
+-- =============================================================================
+INSERT INTO replication_policies (
+    policy_id, policy_name, platform, source_dc_id, target_dc_id,
+    source_asset, target_asset, replication_mode, schedule_cron_or_interval,
+    rpo_target_seconds, rto_target_seconds, retention_days, bandwidth_limit_mbps,
+    compression_enabled, encryption_in_transit, failover_mode, last_run_status, last_run_at
+) VALUES
+    (10, 'POL_VSP_GAD_METRO_ZERO_RPO',   'VSP_GAD',        1, 2, 'VSP5600-DC1-01',    'VSP5600-DC2-01',    'SYNC_ACTIVE_ACTIVE', 'CONTINUOUS',  0,    60,    0,  0,     FALSE, TRUE, 'AUTOMATIC_QUORUM', 'HEALTHY', '2026-12-14T16:15:00Z'),
+    (11, 'POL_VSP_HUR_TIER1_ERP_DR',     'VSP_HUR',        1, 2, 'VSP5600-DC1-01',    'VSP5600-DC2-01',    'ASYNC_CONTINUOUS',   'CONTINUOUS',  30,   900,   0,  10000, TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:14:48Z'),
+    (12, 'POL_VSP_HUR_K8S_DR',           'VSP_HUR',        1, 2, 'VSPE1090-DC1-02',   'VSPE1090-DC2-02',   'ASYNC_CONTINUOUS',   'CONTINUOUS',  60,   1800,  0,  4000,  TRUE,  TRUE, 'MANUAL_DR',        'SYNCING', '2026-12-14T16:14:15Z'),
+    (13, 'POL_VSP_HTI_ORA_HOURLY_SNAP',  'VSP_HTI',        1, 1, 'VSP5600-DC1-01',    'VSP5600-DC1-01',    'SCHEDULED_SNAPSHOT', '0 * * * *',   3600, 300,   7,  0,     FALSE, FALSE,'LOCAL_RESTORE',    'HEALTHY', '2026-12-14T16:00:00Z'),
+    (14, 'POL_HNAS_CORP_SMB_REPL_15M',   'HNAS_FILE_REPL', 1, 2, 'HNAS5300-DC1-CL01', 'HNAS5300-DC2-CL01', 'SCHEDULED_SNAPSHOT', 'EVERY_15M',   900,  1800, 14,  5000,  TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:15:00Z'),
+    (15, 'POL_HNAS_ENG_NFS_REPL_1H',     'HNAS_FILE_REPL', 1, 2, 'HNAS5300-DC1-CL01', 'HNAS5300-DC2-CL01', 'SCHEDULED_SNAPSHOT', '0 * * * *',   3600, 3600,  7,  4000,  TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:00:00Z'),
+    (16, 'POL_HCP_COMPLIANCE_BIDIR',     'HCP_LINK_REPL',  1, 2, 'HCP-DC1-PROD01',    'HCP-DC2-PROD01',    'BI_DIRECTIONAL',     'CONTINUOUS',  60,   300, 2555, 10000, TRUE,  TRUE, 'ACTIVE_ACTIVE',    'HEALTHY', '2026-12-14T16:14:55Z'),
+    (17, 'POL_HCP_ENTERPRISE_BIDIR',     'HCP_LINK_REPL',  1, 2, 'HCP-DC1-PROD01',    'HCP-DC2-PROD01',    'BI_DIRECTIONAL',     'CONTINUOUS',  300,  600,  365, 8000,  TRUE,  TRUE, 'ACTIVE_ACTIVE',    'HEALTHY', '2026-12-14T16:14:50Z');
+
+-- =============================================================================
+-- 3. Hitachi VSP Arrays, Pools, LDEVs, V-VOLs, FC Ports, Host Groups, WWPNs, LUNs & Pairs
 -- =============================================================================
 INSERT INTO vsp_arrays (array_id, dc_id, array_name, model, serial_number, microcode_version, horcm_inst, cmd_dev_ldev, mgmt_ip, total_raw_tb, usable_tb, status) VALUES
     (101, 1, 'VSP5600-DC1-01',  'VSP 5600H', 531201, '90-09-21-00/00', 100, '00:00:FF', '10.10.20.11', 1200.0, 860.0, 'ONLINE'),
@@ -47,9 +72,11 @@ INSERT INTO vsp_arrays (array_id, dc_id, array_name, model, serial_number, micro
 INSERT INTO vsp_pools (pool_id, array_id, raidcom_pool_id, pool_name, pool_type, raid_level, drive_type, total_gb, used_gb, subscribed_gb, dedup_comp_ratio, warning_pct, depletion_pct, status) VALUES
     (1001, 101, 0, 'DC1_NVME_TIER0_HDP', 'HDP', 'RAID6-6D+2P',  'NVMe-SSD-15.3TB', 409600.0, 238400.0, 520000.0, 2.45, 70, 80, 'NORMAL'),
     (1002, 101, 1, 'DC1_HNAS_SD_HDP',    'HDP', 'RAID6-14D+2P', 'NVMe-SSD-15.3TB', 327680.0, 212992.0, 310000.0, 1.85, 75, 85, 'NORMAL'),
+    (1004, 101, 2, 'DC1_HTI_SNAP_POOL',  'HTI', 'RAID6-6D+2P',  'NVMe-SSD-7.6TB',   65536.0,  18420.0, 140000.0, 1.00, 70, 85, 'NORMAL'),
     (1003, 102, 0, 'DC1_E1090_APP_HDP',  'HDP', 'RAID6-6D+2P',  'NVMe-SSD-7.6TB',  245760.0, 151200.0, 290000.0, 2.10, 70, 80, 'NORMAL'),
     (2001, 201, 0, 'DC2_NVME_TIER0_HDP', 'HDP', 'RAID6-6D+2P',  'NVMe-SSD-15.3TB', 409600.0, 241100.0, 520000.0, 2.42, 70, 80, 'NORMAL'),
     (2002, 201, 1, 'DC2_HNAS_SD_HDP',    'HDP', 'RAID6-14D+2P', 'NVMe-SSD-15.3TB', 327680.0, 208500.0, 310000.0, 1.82, 75, 85, 'NORMAL'),
+    (2004, 201, 2, 'DC2_HTI_SNAP_POOL',  'HTI', 'RAID6-6D+2P',  'NVMe-SSD-7.6TB',   65536.0,  16100.0, 140000.0, 1.00, 70, 85, 'NORMAL'),
     (2003, 202, 0, 'DC2_E1090_DR_HDP',   'HDP', 'RAID6-6D+2P',  'NVMe-SSD-7.6TB',  245760.0, 148800.0, 290000.0, 2.08, 70, 80, 'NORMAL');
 
 INSERT INTO vsp_ldevs (ldev_id, array_id, pool_id, ldev_hex, ldev_dec, ldev_label, capacity_gb, used_gb, emulation, provisioning_type, dedup_compression, vsm_serial, vsm_ldev_hex, status) VALUES
@@ -62,10 +89,11 @@ INSERT INTO vsp_ldevs (ldev_id, array_id, pool_id, ldev_hex, ldev_dec, ldev_labe
     (10006, 101, 1002, '00:40:00', 16384,'HNAS_DC1_SPAN01_SD0', 65536.0, 48200.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (10007, 101, 1002, '00:40:01', 16385,'HNAS_DC1_SPAN01_SD1', 65536.0, 47900.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (10008, 101, NULL, '00:00:FF',  255, 'RAIDCOM_CMD_DEV_DC1',     0.05,    0.05,'OPEN-V', 'CMD-DEV', 'DISABLED',       NULL,   NULL,       'NORMAL'),
-    -- DC1 VSPE1090-DC1-02 LDEVs (includes GAD Quorum disk + App volumes)
+    (10009, 101, NULL, '00:60:00', 24576,'VMW_VVOL_PE_DC1',         0.01,    0.01,'OPEN-V', 'ALU-PE',  'DISABLED',       NULL,   NULL,       'NORMAL'),
+    -- DC1 VSPE1090-DC1-02 LDEVs
     (10101, 102, 1003, '00:50:00', 20480,'GAD_QUORUM_DISK_00',     12.0,    12.0, 'OPEN-V', 'QUORUM',  'DISABLED',       NULL,   NULL,       'NORMAL'),
     (10102, 102, 1003, '00:51:00', 20736,'K8S_PROD_CSI_01',      8192.0,  4900.0, 'OPEN-V', 'DP-VOL',  'DEDUP_AND_COMP', NULL,   NULL,       'NORMAL'),
-    -- DC2 VSP5600-DC2-01 LDEVs (GAD S-VOLs, HUR S-VOLs, HNAS SDs)
+    -- DC2 VSP5600-DC2-01 LDEVs
     (20001, 201, 2001, '00:10:00', 4096, 'VMW_PROD_DS01_GAD',   16384.0, 11420.0, 'OPEN-V', 'DP-VOL',  'DEDUP_AND_COMP', 539999, '00:10:00', 'NORMAL'),
     (20002, 201, 2001, '00:10:01', 4097, 'VMW_PROD_DS02_GAD',   16384.0, 10890.0, 'OPEN-V', 'DP-VOL',  'DEDUP_AND_COMP', 539999, '00:10:01', 'NORMAL'),
     (20003, 201, 2001, '00:20:00', 8192, 'ORA_ERP_DATA01_DR',   32768.0, 24500.0, 'OPEN-V', 'DP-VOL',  'COMPRESSION',    NULL,   NULL,       'NORMAL'),
@@ -74,8 +102,23 @@ INSERT INTO vsp_ldevs (ldev_id, array_id, pool_id, ldev_hex, ldev_dec, ldev_labe
     (20006, 201, 2002, '00:40:00', 16384,'HNAS_DC2_SPAN01_SD0', 65536.0, 47100.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (20007, 201, 2002, '00:40:01', 16385,'HNAS_DC2_SPAN01_SD1', 65536.0, 46950.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (20008, 201, NULL, '00:00:FF',  255, 'RAIDCOM_CMD_DEV_DC2',     0.05,    0.05,'OPEN-V', 'CMD-DEV', 'DISABLED',       NULL,   NULL,       'NORMAL'),
+    (20009, 201, NULL, '00:60:00', 24576,'VMW_VVOL_PE_DC2',         0.01,    0.01,'OPEN-V', 'ALU-PE',  'DISABLED',       NULL,   NULL,       'NORMAL'),
     -- DC2 VSPE1090-DC2-02 LDEVs
     (20101, 202, 2003, '00:51:00', 20736,'K8S_DR_CSI_01',        8192.0,  4900.0, 'OPEN-V', 'DP-VOL',  'DEDUP_AND_COMP', NULL,   NULL,       'NORMAL');
+
+-- VSP V-VOLs: HTI Snapshot V-VOLs (pool-less virtual volumes mapped to HTI pool) & VMware vVols
+INSERT INTO vsp_vvols (
+    vvol_id, array_id, ldev_hex, vvol_name, vvol_type, parent_ldev_id, hti_pool_id,
+    snapshot_group_name, mu_number, storage_container_name, protocol_endpoint_ldev,
+    policy_id, capacity_gb, used_delta_gb, retention_hours, pair_status, created_at
+) VALUES
+    (15001, 101, '00:70:00', 'VVOL_HTI_ORA_DATA_H00', 'HTI_SNAPSHOT',      10003, 1004, 'SG_ORA_ERP_HOURLY', 0, NULL,               NULL,      13, 32768.0, 412.5, 168, 'PSUS', '2026-12-14T15:00:00Z'),
+    (15002, 101, '00:70:01', 'VVOL_HTI_ORA_DATA_H01', 'HTI_SNAPSHOT',      10003, 1004, 'SG_ORA_ERP_HOURLY', 1, NULL,               NULL,      13, 32768.0, 198.2, 168, 'PAIR', '2026-12-14T16:00:00Z'),
+    (15003, 101, '00:70:02', 'VVOL_HTI_ORA_FRA_H01',  'HTI_SNAPSHOT',      10004, 1004, 'SG_ORA_ERP_HOURLY', 0, NULL,               NULL,      13, 16384.0, 104.8, 168, 'PAIR', '2026-12-14T16:00:00Z'),
+    (15004, 101, '00:80:01', 'vvol_sqlprod01_cfg',    'VMWARE_VVOL_CONFIG', NULL, 1001, NULL,               NULL,'SC_VSP5600_DC1', '00:60:00', 10,     4.0,   0.4,   0, 'PAIR', '2026-08-20T10:15:00Z'),
+    (15005, 101, '00:80:02', 'vvol_sqlprod01_data',   'VMWARE_VVOL_DATA',   NULL, 1001, NULL,               NULL,'SC_VSP5600_DC1', '00:60:00', 10,  4096.0, 2810.0,  0, 'PAIR', '2026-08-20T10:15:05Z'),
+    (15006, 201, '00:70:00', 'VVOL_HTI_ORA_DR_TEST',  'HTI_SNAPSHOT',      20003, 2004, 'SG_ORA_DR_VERIFY',  0, NULL,               NULL,      13, 32768.0, 620.0,  72, 'PSUS', '2026-12-14T12:00:00Z'),
+    (15007, 201, '00:80:02', 'vvol_sqlprod01_data_dr','VMWARE_VVOL_DATA',   NULL, 2001, NULL,               NULL,'SC_VSP5600_DC2', '00:60:00', 10,  4096.0, 2810.0,  0, 'PAIR', '2026-08-20T10:15:10Z');
 
 INSERT INTO vsp_ports (port_id, array_id, port_name, wwpn, port_attribute, speed_gbps, fabric_side, security_enabled, status) VALUES
     (1101, 101, 'CL1-A', '50:06:0e:80:08:1a:2b:00', 'TAR', 32, 'FABRIC-A', TRUE, 'ONLINE'),
@@ -105,33 +148,43 @@ INSERT INTO vsp_host_groups (hg_id, array_id, port_id, gid, host_group_name, hos
     (3007, 201, 2101, 20, 'ORA_ERP_RAC_DC2',   'LINUX/IRIX', '2,13,22',   'Oracle 19c ERP DR Standby'),
     (3008, 201, 2103, 30, 'HNAS5300_DC2_CL01', 'LINUX/IRIX', '2,54',      'Hitachi NAS DC2 Backend');
 
-INSERT INTO vsp_lun_mappings (mapping_id, array_id, hg_id, ldev_id, lun_id, mapped_at) VALUES
-    (4001, 101, 3001, 10001, 0, '2025-03-10T14:00:00Z'),
-    (4002, 101, 3001, 10002, 1, '2025-03-10T14:02:00Z'),
-    (4003, 101, 3002, 10001, 0, '2025-03-10T14:05:00Z'),
-    (4004, 101, 3002, 10002, 1, '2025-03-10T14:06:00Z'),
-    (4005, 101, 3003, 10003, 0, '2025-04-02T09:15:00Z'),
-    (4006, 101, 3003, 10004, 1, '2025-04-02T09:16:00Z'),
-    (4007, 101, 3004, 10006, 0, '2025-02-18T11:30:00Z'),
-    (4008, 101, 3004, 10007, 1, '2025-02-18T11:32:00Z'),
-    (4009, 201, 3005, 20001, 0, '2025-03-10T14:10:00Z'),
-    (4010, 201, 3005, 20002, 1, '2025-03-10T14:12:00Z'),
-    (4011, 201, 3006, 20001, 0, '2025-03-10T14:15:00Z'),
-    (4012, 201, 3006, 20002, 1, '2025-03-10T14:16:00Z'),
-    (4013, 201, 3007, 20003, 0, '2025-04-02T09:20:00Z'),
-    (4014, 201, 3007, 20004, 1, '2025-04-02T09:22:00Z'),
-    (4015, 201, 3008, 20006, 0, '2025-02-18T11:45:00Z'),
-    (4016, 201, 3008, 20007, 1, '2025-02-18T11:47:00Z');
+INSERT INTO vsp_host_wwpns (host_wwpn_id, array_id, hg_id, hba_wwpn, wwn_nickname, host_fqdn) VALUES
+    (3501, 101, 3001, '21:00:00:24:ff:11:aa:01', 'ESX01_DC1_HBA0',   'esx01.dc1.corp.local'),
+    (3502, 101, 3002, '21:00:00:24:ff:11:aa:02', 'ESX01_DC1_HBA1',   'esx01.dc1.corp.local'),
+    (3503, 101, 3003, '21:00:00:24:ff:11:bb:01', 'ORA01_DC1_HBA0',   'ora01.dc1.corp.local'),
+    (3504, 101, 3004, '50:01:43:80:09:cc:01:00', 'HNAS5300_DC1_FC0', 'hnas5300-n1.dc1.corp.local'),
+    (3505, 201, 3005, '21:00:00:24:ff:22:aa:01', 'ESX01_DC2_HBA0',   'esx01.dc2.corp.local'),
+    (3506, 201, 3008, '50:01:43:80:09:dd:01:00', 'HNAS5300_DC2_FC0', 'hnas5300-n1.dc2.corp.local');
 
-INSERT INTO vsp_replication_pairs (pair_id, pair_type, copy_group_name, pair_name, pvol_array_id, pvol_ldev_id, svol_array_id, svol_ldev_id, quorum_id, journal_id, fence_level, pair_status, rpo_seconds, last_sync_at) VALUES
-    (5001, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds01', 101, 10001, 201, 20001, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
-    (5002, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds02', 101, 10002, 201, 20002, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
-    (5003, 'HUR', 'CG_ORA_ERP_HUR',  'ora_dat1', 101, 10003, 201, 20003, NULL, 1,    'ASYNC', 'PAIR', 12, '2026-12-14T16:14:48Z'),
-    (5004, 'HUR', 'CG_ORA_ERP_HUR',  'ora_fra1', 101, 10004, 201, 20004, NULL, 1,    'ASYNC', 'PAIR', 14, '2026-12-14T16:14:46Z'),
-    (5005, 'HUR', 'CG_K8S_DR_HUR',   'k8s_vol1', 102, 10102, 202, 20101, NULL, 2,    'ASYNC', 'COPY', 45, '2026-12-14T16:14:15Z');
+INSERT INTO vsp_lun_mappings (mapping_id, array_id, hg_id, ldev_id, lun_id, mapped_at) VALUES
+    (4001, 101, 3001, 10001, 0,   '2025-03-10T14:00:00Z'),
+    (4002, 101, 3001, 10002, 1,   '2025-03-10T14:02:00Z'),
+    (4003, 101, 3001, 10009, 250, '2026-08-20T10:00:00Z'),
+    (4004, 101, 3002, 10001, 0,   '2025-03-10T14:05:00Z'),
+    (4005, 101, 3002, 10002, 1,   '2025-03-10T14:06:00Z'),
+    (4006, 101, 3003, 10003, 0,   '2025-04-02T09:15:00Z'),
+    (4007, 101, 3003, 10004, 1,   '2025-04-02T09:16:00Z'),
+    (4008, 101, 3004, 10006, 0,   '2025-02-18T11:30:00Z'),
+    (4009, 101, 3004, 10007, 1,   '2025-02-18T11:32:00Z'),
+    (4010, 201, 3005, 20001, 0,   '2025-03-10T14:10:00Z'),
+    (4011, 201, 3005, 20002, 1,   '2025-03-10T14:12:00Z'),
+    (4012, 201, 3005, 20009, 250, '2026-08-20T10:05:00Z'),
+    (4013, 201, 3006, 20001, 0,   '2025-03-10T14:15:00Z'),
+    (4014, 201, 3006, 20002, 1,   '2025-03-10T14:16:00Z'),
+    (4015, 201, 3007, 20003, 0,   '2025-04-02T09:20:00Z'),
+    (4016, 201, 3007, 20004, 1,   '2025-04-02T09:22:00Z'),
+    (4017, 201, 3008, 20006, 0,   '2025-02-18T11:45:00Z'),
+    (4018, 201, 3008, 20007, 1,   '2025-02-18T11:47:00Z');
+
+INSERT INTO vsp_replication_pairs (pair_id, policy_id, pair_type, copy_group_name, pair_name, pvol_array_id, pvol_ldev_id, svol_array_id, svol_ldev_id, quorum_id, journal_id, fence_level, pair_status, rpo_seconds, last_sync_at) VALUES
+    (5001, 10, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds01', 101, 10001, 201, 20001, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
+    (5002, 10, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds02', 101, 10002, 201, 20002, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
+    (5003, 11, 'HUR', 'CG_ORA_ERP_HUR',  'ora_dat1', 101, 10003, 201, 20003, NULL, 1,    'ASYNC', 'PAIR', 12, '2026-12-14T16:14:48Z'),
+    (5004, 11, 'HUR', 'CG_ORA_ERP_HUR',  'ora_fra1', 101, 10004, 201, 20004, NULL, 1,    'ASYNC', 'PAIR', 14, '2026-12-14T16:14:46Z'),
+    (5005, 12, 'HUR', 'CG_K8S_DR_HUR',   'k8s_vol1', 102, 10102, 202, 20101, NULL, 2,    'ASYNC', 'COPY', 45, '2026-12-14T16:14:15Z');
 
 -- =============================================================================
--- 3. Cisco MDS SAN Switches, VSANs, FC Interfaces/Optics & Smart Zones
+-- 4. Cisco MDS SAN Switches, VSANs, FC Interfaces/Optics & Smart Zones
 -- =============================================================================
 INSERT INTO mds_switches (switch_id, dc_id, switch_name, model, serial_number, nxos_version, fabric_side, mgmt_ip, domain_id, principal_switch, isl_peer_switch, status) VALUES
     (601, 1, 'MDS9710-DC1-FAB-A', 'MDS 9710', 'JAE24120A01', '9.4(2a)', 'FABRIC-A', '10.10.30.11', 11, TRUE,  'MDS9710-DC2-FAB-A', 'ONLINE'),
@@ -176,61 +229,113 @@ INSERT INTO mds_zones (zone_id, switch_id, vsan_id, zoneset_name, zone_name, zon
     (6306, 603, 201, 'ZS_DC2_VSAN201_202612', 'SZ_ESX_PROD_DC2_VSP5600_A', 'SMART_ZONE', 'ESX01_DC2_HBA0',   '21:00:00:24:ff:22:aa:01', 'VSP5600_DC2_CL1A', '50:06:0e:80:08:2c:3d:00', TRUE);
 
 -- =============================================================================
--- 4. Hitachi NAS (HNAS Clusters, EVSs, Spans & Filesystems)
+-- 5. Hitachi NAS (Clusters, EVSs, Filesystems, ViVols, Quotas, CIFS & NFS Shares)
 -- =============================================================================
 INSERT INTO hnas_clusters (cluster_id, dc_id, cluster_name, model, node_count, firmware_version, smu_ip, admin_ip, backing_vsp_array_id, status) VALUES
     (701, 1, 'HNAS5300-DC1-CL01', 'HNAS 5300', 2, '14.8.7824.02', '10.10.40.10', '10.10.40.11', 101, 'ONLINE'),
     (702, 2, 'HNAS5300-DC2-CL01', 'HNAS 5300', 2, '14.8.7824.02', '10.20.40.10', '10.20.40.11', 201, 'ONLINE');
 
 INSERT INTO hnas_evs (evs_id, cluster_id, evs_number, evs_name, service_ip, vlan_id, ad_domain, protocols, status) VALUES
-    (7101, 701, 1, 'EVS_CORP_SMB_DC1',  '10.10.41.20', 410, 'CORP.LOCAL', 'SMB3',       'ONLINE'),
-    (7102, 701, 2, 'EVS_ENG_NFS_DC1',   '10.10.42.20', 420, NULL,         'NFSv3,NFSv4','ONLINE'),
-    (7103, 702, 1, 'EVS_CORP_SMB_DC2',  '10.20.41.20', 410, 'CORP.LOCAL', 'SMB3',       'ONLINE'),
-    (7104, 702, 2, 'EVS_ENG_NFS_DC2',   '10.20.42.20', 420, NULL,         'NFSv3,NFSv4','ONLINE');
+    (7101, 701, 1, 'EVS_CORP_SMB_DC1', '10.10.41.20', 410, 'CORP.LOCAL', 'SMB3',       'ONLINE'),
+    (7102, 701, 2, 'EVS_ENG_NFS_DC1',  '10.10.42.20', 420, NULL,         'NFSv3,NFSv4','ONLINE'),
+    (7103, 702, 1, 'EVS_CORP_SMB_DC2', '10.20.41.20', 410, 'CORP.LOCAL', 'SMB3',       'ONLINE'),
+    (7104, 702, 2, 'EVS_ENG_NFS_DC2',  '10.20.42.20', 420, NULL,         'NFSv3,NFSv4','ONLINE');
 
-INSERT INTO hnas_spans_filesystems (fs_id, cluster_id, evs_id, span_name, fs_name, capacity_tb, used_tb, dedup_enabled, snapshot_reserve_pct, replication_policy, dr_peer_fs_name, nfs_export_count, smb_share_count, status) VALUES
-    (7201, 701, 7101, 'SPAN_DC1_01', 'FS_CORP_HOME_DC1',    80.0, 54.2, TRUE,  10, 'HNAS_FILE_REPL_ASYNC', 'FS_CORP_HOME_DC2',   0, 24, 'MOUNTED'),
-    (7202, 701, 7101, 'SPAN_DC1_01', 'FS_FINANCE_SMB_DC1',  40.0, 28.9, TRUE,  15, 'HNAS_FILE_REPL_ASYNC', 'FS_FINANCE_SMB_DC2', 0, 12, 'MOUNTED'),
-    (7203, 701, 7102, 'SPAN_DC1_01', 'FS_ENG_BUILDS_DC1',  100.0, 71.5, TRUE,  10, 'HNAS_FILE_REPL_ASYNC', 'FS_ENG_BUILDS_DC2', 18,  0, 'MOUNTED'),
-    (7204, 702, 7103, 'SPAN_DC2_01', 'FS_CORP_HOME_DC2',    80.0, 54.1, TRUE,  10, 'HNAS_FILE_REPL_ASYNC', 'FS_CORP_HOME_DC1',   0, 24, 'MOUNTED'),
-    (7205, 702, 7103, 'SPAN_DC2_01', 'FS_FINANCE_SMB_DC2',  40.0, 28.9, TRUE,  15, 'HNAS_FILE_REPL_ASYNC', 'FS_FINANCE_SMB_DC1', 0, 12, 'MOUNTED'),
-    (7206, 702, 7104, 'SPAN_DC2_01', 'FS_ENG_BUILDS_DC2',  100.0, 71.2, TRUE,  10, 'HNAS_FILE_REPL_ASYNC', 'FS_ENG_BUILDS_DC1', 18,  0, 'MOUNTED');
+INSERT INTO hnas_spans_filesystems (fs_id, cluster_id, evs_id, span_name, fs_name, capacity_tb, used_tb, dedup_enabled, snapshot_reserve_pct, replication_policy_id, dr_peer_fs_name, status) VALUES
+    (7201, 701, 7101, 'SPAN_DC1_01', 'FS_CORP_HOME_DC1',    80.0, 54.2, TRUE, 10, 14, 'FS_CORP_HOME_DC2',   'MOUNTED'),
+    (7202, 701, 7101, 'SPAN_DC1_01', 'FS_FINANCE_SMB_DC1',  40.0, 28.9, TRUE, 15, 14, 'FS_FINANCE_SMB_DC2', 'MOUNTED'),
+    (7203, 701, 7102, 'SPAN_DC1_01', 'FS_ENG_BUILDS_DC1',  100.0, 71.5, TRUE, 10, 15, 'FS_ENG_BUILDS_DC2',  'MOUNTED'),
+    (7204, 702, 7103, 'SPAN_DC2_01', 'FS_CORP_HOME_DC2',    80.0, 54.1, TRUE, 10, 14, 'FS_CORP_HOME_DC1',   'MOUNTED'),
+    (7205, 702, 7103, 'SPAN_DC2_01', 'FS_FINANCE_SMB_DC2',  40.0, 28.9, TRUE, 15, 14, 'FS_FINANCE_SMB_DC1', 'MOUNTED'),
+    (7206, 702, 7104, 'SPAN_DC2_01', 'FS_ENG_BUILDS_DC2',  100.0, 71.2, TRUE, 10, 15, 'FS_ENG_BUILDS_DC1',  'MOUNTED');
+
+-- HNAS Virtual Volumes (ViVols)
+INSERT INTO hnas_virtual_volumes (vvol_id, cluster_id, evs_id, fs_id, vvol_name, root_path, status, created_at) VALUES
+    (7301, 701, 7101, 7201, 'vv_corp_home',    '/home',         'ACTIVE', '2025-02-20T09:00:00Z'),
+    (7302, 701, 7101, 7201, 'vv_hr_docs',      '/hr_docs',      'ACTIVE', '2025-02-20T09:05:00Z'),
+    (7303, 701, 7101, 7202, 'vv_fin_reports',  '/fin_reports',  'ACTIVE', '2025-02-21T10:00:00Z'),
+    (7304, 701, 7101, 7202, 'vv_fin_tax',      '/fin_tax',      'ACTIVE', '2025-02-21T10:10:00Z'),
+    (7305, 701, 7102, 7203, 'vv_ci_artifacts', '/ci_artifacts', 'ACTIVE', '2025-03-01T12:00:00Z'),
+    (7306, 701, 7102, 7203, 'vv_ml_datasets',  '/ml_datasets',  'ACTIVE', '2025-03-05T14:00:00Z'),
+    (7307, 702, 7103, 7204, 'vv_corp_home',    '/home',         'ACTIVE', '2025-02-20T09:30:00Z'),
+    (7308, 702, 7103, 7205, 'vv_fin_reports',  '/fin_reports',  'ACTIVE', '2025-02-21T10:30:00Z'),
+    (7309, 702, 7104, 7206, 'vv_ci_artifacts', '/ci_artifacts', 'ACTIVE', '2025-03-01T12:30:00Z');
+
+-- HNAS Quotas (ViVol + Default User/Group usage & file-count limits)
+INSERT INTO hnas_quotas (
+    quota_id, cluster_id, evs_id, fs_id, vvol_id, quota_type, target_name,
+    usage_limit_gb, usage_warning_pct, usage_severe_pct, usage_reset_pct, used_gb,
+    file_count_limit, file_count_warning_pct, file_count_used,
+    hard_limit_enforced, log_events, status
+) VALUES
+    (7401, 701, 7101, 7201, 7301, 'VIRTUAL_VOLUME', 'vv_corp_home',    51200.0, 80, 90, 75, 39800.0, 20000000, 80, 14100000, TRUE, TRUE, 'OK'),
+    (7402, 701, 7101, 7201, 7301, 'DEFAULT_USER',   '*',                 250.0, 80, 95, 75,   218.0,   500000, 80,   310000, TRUE, TRUE, 'WARNING'),
+    (7403, 701, 7101, 7201, 7302, 'VIRTUAL_VOLUME', 'vv_hr_docs',      20480.0, 80, 90, 75, 14400.0,  5000000, 80,  2150000, TRUE, TRUE, 'OK'),
+    (7404, 701, 7101, 7202, 7303, 'VIRTUAL_VOLUME', 'vv_fin_reports',  25600.0, 80, 90, 75, 23450.0, 10000000, 80,  8200000, TRUE, TRUE, 'SEVERE'),
+    (7405, 701, 7101, 7202, 7304, 'GROUP',          'CORP\\TaxAudit',  12288.0, 80, 90, 75,  5450.0,  3000000, 80,   980000, TRUE, TRUE, 'OK'),
+    (7406, 701, 7102, 7203, 7305, 'VIRTUAL_VOLUME', 'vv_ci_artifacts', 61440.0, 80, 90, 75, 51900.0, 50000000, 80, 42100000, TRUE, TRUE, 'WARNING'),
+    (7407, 701, 7102, 7203, 7306, 'VIRTUAL_VOLUME', 'vv_ml_datasets',  35840.0, 80, 90, 75, 19600.0, 10000000, 80,  3400000, TRUE, TRUE, 'OK'),
+    (7408, 702, 7103, 7204, 7307, 'VIRTUAL_VOLUME', 'vv_corp_home',    51200.0, 80, 90, 75, 39720.0, 20000000, 80, 14080000, TRUE, TRUE, 'OK'),
+    (7409, 702, 7103, 7205, 7308, 'VIRTUAL_VOLUME', 'vv_fin_reports',  25600.0, 80, 90, 75, 23410.0, 10000000, 80,  8190000, TRUE, TRUE, 'SEVERE');
+
+-- HNAS CIFS / SMB3 Shares
+INSERT INTO hnas_cifs_shares (
+    share_id, cluster_id, evs_id, fs_id, vvol_id, share_name, fs_path, comment,
+    abe_enabled, smb_encryption, offline_caching, show_snapshots, follow_symlinks,
+    max_users, share_permissions, status
+) VALUES
+    (7501, 701, 7101, 7201, 7301, 'Home$',          '\home',        'Corporate user home directories (DC1)', TRUE, 'REQUIRED', 'MANUAL', TRUE,  FALSE, 0, 'CORP\Domain Users:CHANGE;CORP\StorageAdmins:FULL', 'ACTIVE'),
+    (7502, 701, 7101, 7201, 7302, 'HR_Confidential','\hr_docs',     'HR Restricted Files (ABE + SMB3 Enc)',  TRUE, 'REQUIRED', 'NONE',   FALSE, FALSE, 0, 'CORP\HR_Staff:CHANGE;CORP\StorageAdmins:FULL',     'ACTIVE'),
+    (7503, 701, 7101, 7202, 7303, 'Finance_Reports','\fin_reports', 'Quarterly Financial Reporting (DC1)',   TRUE, 'REQUIRED', 'NONE',   TRUE,  FALSE, 0, 'CORP\Finance_RW:CHANGE;CORP\Audit_RO:READ',        'ACTIVE'),
+    (7504, 701, 7101, 7202, 7304, 'Tax_Archive',    '\fin_tax',     'SOX Tax Audit Workpapers',              TRUE, 'REQUIRED', 'NONE',   TRUE,  FALSE, 0, 'CORP\TaxAudit:CHANGE;CORP\StorageAdmins:FULL',     'ACTIVE'),
+    (7505, 702, 7103, 7204, 7307, 'Home$',          '\home',        'Corporate user home directories (DR)',  TRUE, 'REQUIRED', 'MANUAL', TRUE,  FALSE, 0, 'CORP\Domain Users:READ;CORP\StorageAdmins:FULL',   'ACTIVE'),
+    (7506, 702, 7103, 7205, 7308, 'Finance_Reports','\fin_reports', 'Quarterly Financial Reporting (DR)',    TRUE, 'REQUIRED', 'NONE',   TRUE,  FALSE, 0, 'CORP\Finance_RW:READ;CORP\StorageAdmins:FULL',     'ACTIVE');
+
+-- HNAS NFS Exports / Shares
+INSERT INTO hnas_nfs_exports (
+    export_id, cluster_id, evs_id, fs_id, vvol_id, export_name, export_path,
+    nfs_versions, access_config, root_squash, security_flavors, show_snapshots, read_caching, status
+) VALUES
+    (7601, 701, 7102, 7203, 7305, '/ci_artifacts', '/ci_artifacts', 'NFSv3,NFSv4.1', '10.10.60.0/24(rw,no_root_squash);10.10.61.0/24(ro,root_squash)', FALSE, 'sys',       TRUE, TRUE, 'ACTIVE'),
+    (7602, 701, 7102, 7203, 7306, '/ml_datasets',  '/ml_datasets',  'NFSv4.1',       '10.10.70.0/24(rw,root_squash);10.20.70.0/24(ro,root_squash)',    TRUE,  'krb5:krb5i',TRUE, TRUE, 'ACTIVE'),
+    (7603, 701, 7102, 7203, NULL, '/eng_shared',   '/',             'NFSv3,NFSv4.1', '10.10.60.10(rw,no_root_squash)',                                 FALSE, 'sys',       TRUE, TRUE, 'ACTIVE'),
+    (7604, 702, 7104, 7206, 7309, '/ci_artifacts', '/ci_artifacts', 'NFSv3,NFSv4.1', '10.20.60.0/24(ro,root_squash)',                                  TRUE,  'sys',       TRUE, TRUE, 'ACTIVE');
 
 -- =============================================================================
--- 5. Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
+-- 6. Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
 -- =============================================================================
 INSERT INTO hcp_clusters (hcp_id, dc_id, cluster_name, fqdn, hcp_version, node_model, node_count, protection_level, total_capacity_tb, used_capacity_tb, object_count, mgmt_ip, status) VALUES
     (801, 1, 'HCP-DC1-PROD01', 'hcp-dc1.storage.corp.local', '9.6.1.12', 'G11/S11', 8, 'EC-6+3', 1800.0, 1142.5, 485200000, '10.10.50.10', 'HEALTHY'),
     (802, 2, 'HCP-DC2-PROD01', 'hcp-dc2.storage.corp.local', '9.6.1.12', 'G11/S11', 8, 'EC-6+3', 1800.0, 1138.9, 484950000, '10.20.50.10', 'HEALTHY');
 
-INSERT INTO hcp_tenants (tenant_id, hcp_id, tenant_name, hard_quota_tb, soft_quota_pct, used_tb, object_count, auth_type, compliance_mode, replication_link_name, peer_hcp_id, status) VALUES
-    (8101, 801, 'tenant-sec-archive', 600.0, 85, 448.2, 210500000, 'AD',    'COMPLIANCE', 'REPL_HCP_DC1_DC2_COMP', 802, 'ACTIVE'),
-    (8102, 801, 'tenant-med-imaging', 750.0, 85, 512.4, 192300000, 'AD',    'ENTERPRISE', 'REPL_HCP_DC1_DC2_ENT',  802, 'ACTIVE'),
-    (8103, 801, 'tenant-backup-s3',   450.0, 80, 181.9,  82400000, 'LOCAL', 'ENTERPRISE', 'REPL_HCP_DC1_DC2_ENT',  802, 'ACTIVE'),
-    (8104, 802, 'tenant-sec-archive', 600.0, 85, 448.0, 210480000, 'AD',    'COMPLIANCE', 'REPL_HCP_DC1_DC2_COMP', 801, 'ACTIVE'),
-    (8105, 802, 'tenant-med-imaging', 750.0, 85, 510.1, 192150000, 'AD',    'ENTERPRISE', 'REPL_HCP_DC1_DC2_ENT',  801, 'ACTIVE'),
-    (8106, 802, 'tenant-backup-s3',   450.0, 80, 180.8,  82320000, 'LOCAL', 'ENTERPRISE', 'REPL_HCP_DC1_DC2_ENT',  801, 'ACTIVE');
+INSERT INTO hcp_tenants (tenant_id, hcp_id, tenant_name, hard_quota_tb, soft_quota_pct, used_tb, object_count, auth_type, compliance_mode, replication_policy_id, peer_hcp_id, status) VALUES
+    (8101, 801, 'tenant-sec-archive', 600.0, 85, 448.2, 210500000, 'AD',    'COMPLIANCE', 16, 802, 'ACTIVE'),
+    (8102, 801, 'tenant-med-imaging', 750.0, 85, 512.4, 192300000, 'AD',    'ENTERPRISE', 17, 802, 'ACTIVE'),
+    (8103, 801, 'tenant-backup-s3',   450.0, 80, 181.9,  82400000, 'LOCAL', 'ENTERPRISE', 17, 802, 'ACTIVE'),
+    (8104, 802, 'tenant-sec-archive', 600.0, 85, 448.0, 210480000, 'AD',    'COMPLIANCE', 16, 801, 'ACTIVE'),
+    (8105, 802, 'tenant-med-imaging', 750.0, 85, 510.1, 192150000, 'AD',    'ENTERPRISE', 17, 801, 'ACTIVE'),
+    (8106, 802, 'tenant-backup-s3',   450.0, 80, 180.8,  82320000, 'LOCAL', 'ENTERPRISE', 17, 801, 'ACTIVE');
 
 INSERT INTO hcp_namespaces (namespace_id, tenant_id, hcp_id, namespace_name, hard_quota_tb, used_tb, object_count, protocol_s3, protocol_hs3_rest, protocol_nfs, versioning_enabled, retention_default_days, shredding_enabled, mqe_search_enabled, status) VALUES
-    (8201, 8101, 801, 'ns-sec-17a4-worm',   400.0, 312.6, 145000000, TRUE,  TRUE, FALSE, TRUE, 2555, TRUE,  TRUE,  'ONLINE'),
-    (8202, 8101, 801, 'ns-email-journal',   200.0, 135.6,  65500000, TRUE,  TRUE, FALSE, TRUE, 1825, FALSE, TRUE,  'ONLINE'),
-    (8203, 8102, 801, 'ns-pacs-dicom',      750.0, 512.4, 192300000, TRUE,  TRUE, TRUE,  TRUE,  365, FALSE, TRUE,  'ONLINE'),
-    (8204, 8103, 801, 'ns-veeam-immutable', 450.0, 181.9,  82400000, TRUE,  TRUE, FALSE, TRUE,   90, FALSE, FALSE, 'ONLINE'),
-    (8205, 8104, 802, 'ns-sec-17a4-worm',   400.0, 312.5, 144990000, TRUE,  TRUE, FALSE, TRUE, 2555, TRUE,  TRUE,  'ONLINE'),
-    (8206, 8104, 802, 'ns-email-journal',   200.0, 135.5,  65490000, TRUE,  TRUE, FALSE, TRUE, 1825, FALSE, TRUE,  'ONLINE'),
-    (8207, 8105, 802, 'ns-pacs-dicom',      750.0, 510.1, 192150000, TRUE,  TRUE, TRUE,  TRUE,  365, FALSE, TRUE,  'ONLINE'),
-    (8208, 8106, 802, 'ns-veeam-immutable', 450.0, 180.8,  82320000, TRUE,  TRUE, FALSE, TRUE,   90, FALSE, FALSE, 'ONLINE');
+    (8201, 8101, 801, 'ns-sec-17a4-worm',   400.0, 312.6, 145000000, TRUE, TRUE, FALSE, TRUE, 2555, TRUE,  TRUE,  'ONLINE'),
+    (8202, 8101, 801, 'ns-email-journal',   200.0, 135.6,  65500000, TRUE, TRUE, FALSE, TRUE, 1825, FALSE, TRUE,  'ONLINE'),
+    (8203, 8102, 801, 'ns-pacs-dicom',      750.0, 512.4, 192300000, TRUE, TRUE, TRUE,  TRUE,  365, FALSE, TRUE,  'ONLINE'),
+    (8204, 8103, 801, 'ns-veeam-immutable', 450.0, 181.9,  82400000, TRUE, TRUE, FALSE, TRUE,   90, FALSE, FALSE, 'ONLINE'),
+    (8205, 8104, 802, 'ns-sec-17a4-worm',   400.0, 312.5, 144990000, TRUE, TRUE, FALSE, TRUE, 2555, TRUE,  TRUE,  'ONLINE'),
+    (8206, 8104, 802, 'ns-email-journal',   200.0, 135.5,  65490000, TRUE, TRUE, FALSE, TRUE, 1825, FALSE, TRUE,  'ONLINE'),
+    (8207, 8105, 802, 'ns-pacs-dicom',      750.0, 510.1, 192150000, TRUE, TRUE, TRUE,  TRUE,  365, FALSE, TRUE,  'ONLINE'),
+    (8208, 8106, 802, 'ns-veeam-immutable', 450.0, 180.8,  82320000, TRUE, TRUE, FALSE, TRUE,   90, FALSE, FALSE, 'ONLINE');
 
 -- =============================================================================
--- 6. Operations & Audit Log
+-- 7. Operations & Audit Log
 -- =============================================================================
 INSERT INTO storage_change_log (dc_id, platform, asset_name, ticket_ref, engineer, command_or_action, severity, executed_at) VALUES
-    (1, 'RAIDCOM',     'VSP5600-DC1-01',    'CHG0048101', 'npatterson', 'raidcom add ldev -ldev_id 00:10:01 -pool 0 -capacity 16384G -IH100', 'CHANGE',  '2026-12-10T15:20:00Z'),
-    (1, 'RAIDCOM',     'VSP5600-DC1-01',    'CHG0048101', 'npatterson', 'paircreate -g CG_VMW_PROD_GAD -d vmw_ds02 -vl -f never -IH100',     'CHANGE',  '2026-12-10T15:45:00Z'),
-    (1, 'CISCO_MDS',   'MDS9710-DC1-FAB-A', 'INC0091204', 'npatterson', 'Low SFP Rx optical power (-7.8 dBm) & 19 CRC errors on fc1/11',     'WARNING', '2026-12-13T21:10:00Z'),
-    (2, 'CISCO_MDS',   'MDS9710-DC2-FAB-B', 'INC0091219', 'npatterson', 'Low SFP Rx optical power (-8.4 dBm) & 34 CRC errors on fc1/1',      'WARNING', '2026-12-14T08:05:00Z'),
-    (1, 'HNAS',        'HNAS5300-DC1-CL01', 'CHG0048220', 'npatterson', 'ssc filesystem-expand FS_ENG_BUILDS_DC1 20T && verify repl sync',   'CHANGE',  '2026-12-12T18:30:00Z'),
-    (1, 'HCP_CLASSIC', 'HCP-DC1-PROD01',    'CHG0048255', 'npatterson', 'Verified WORM retention 2555d & EC-6+3 link REPL_HCP_DC1_DC2_COMP', 'INFO',    '2026-12-14T11:00:00Z');
+    (1, 'RAIDCOM',     'VSP5600-DC1-01',    'CHG0048101', 'npatterson', 'raidcom add ldev -ldev_id 00:10:01 -pool 0 -capacity 16384G -IH100',     'CHANGE',  '2026-12-10T15:20:00Z'),
+    (1, 'RAIDCOM',     'VSP5600-DC1-01',    'CHG0048115', 'npatterson', 'raidcom add snapshot -ldev_id 00:20:00 -pool 2 -snapshotgroup SG_ORA_ERP_HOURLY -IH100', 'CHANGE', '2026-12-14T16:00:00Z'),
+    (1, 'CISCO_MDS',   'MDS9710-DC1-FAB-A', 'INC0091204', 'npatterson', 'Low SFP Rx optical power (-7.8 dBm) & 19 CRC errors on fc1/11',          'WARNING', '2026-12-13T21:10:00Z'),
+    (2, 'CISCO_MDS',   'MDS9710-DC2-FAB-B', 'INC0091219', 'npatterson', 'Low SFP Rx optical power (-8.4 dBm) & 34 CRC errors on fc1/1',           'WARNING', '2026-12-14T08:05:00Z'),
+    (1, 'HNAS',        'HNAS5300-DC1-CL01', 'INC0091233', 'npatterson', 'Quota SEVERE (91.6%) on ViVol vv_fin_reports (FS_FINANCE_SMB_DC1)',      'WARNING', '2026-12-14T14:22:00Z'),
+    (1, 'HCP_CLASSIC', 'HCP-DC1-PROD01',    'CHG0048255', 'npatterson', 'Verified WORM retention 2555d & EC-6+3 policy POL_HCP_COMPLIANCE_BIDIR', 'INFO',    '2026-12-14T11:00:00Z');
 
 COMMIT;
 
@@ -267,22 +372,65 @@ ORDER BY d.dc_id ASC;
 "
 
 echo ""
-echo "=== 2. Cross-DC VSP Replication Pairs (GAD / HUR) ==="
+echo "=== 2. Unified Cross-DC Replication Policies ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
-SELECT r.pair_type, r.copy_group_name, r.pair_name,
-       pa.array_name AS pvol_array, pl.ldev_hex AS pvol_ldev,
-       sa.array_name AS svol_array, sl.ldev_hex AS svol_ldev,
-       r.pair_status, r.rpo_seconds
-FROM vsp_replication_pairs r
-JOIN vsp_arrays pa ON r.pvol_array_id = pa.array_id
-JOIN vsp_ldevs  pl ON r.pvol_ldev_id  = pl.ldev_id
-JOIN vsp_arrays sa ON r.svol_array_id = sa.array_id
-JOIN vsp_ldevs  sl ON r.svol_ldev_id  = sl.ldev_id
-ORDER BY r.pair_type, r.copy_group_name, r.pair_name;
+SELECT p.policy_name, p.platform, sd.dc_code AS src_dc, td.dc_code AS tgt_dc,
+       p.replication_mode, p.schedule_cron_or_interval AS schedule,
+       p.rpo_target_seconds AS rpo_s, p.last_run_status AS status
+FROM replication_policies p
+JOIN datacenters sd ON p.source_dc_id = sd.dc_id
+JOIN datacenters td ON p.target_dc_id = td.dc_id
+ORDER BY p.policy_id;
 "
 
 echo ""
-echo "=== 3. Cisco MDS Ports with CRC Errors or Low Rx Optical Power (< -6.0 dBm) ==="
+echo "=== 3. VSP V-VOLs (Thin Image HTI Snapshots & VMware vVols) ==="
+"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
+SELECT d.dc_code, a.array_name, v.ldev_hex, v.vvol_type, v.vvol_name,
+       COALESCE(v.snapshot_group_name, v.storage_container_name) AS group_or_container,
+       v.capacity_gb, v.used_delta_gb, v.pair_status
+FROM vsp_vvols v
+JOIN vsp_arrays  a ON v.array_id = a.array_id
+JOIN datacenters d ON a.dc_id = d.dc_id
+ORDER BY d.dc_id, v.vvol_type, v.ldev_hex;
+"
+
+echo ""
+echo "=== 4. HNAS Quota Alerts (WARNING / SEVERE / EXCEEDED) ==="
+"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
+SELECT d.dc_code, c.cluster_name, f.fs_name, q.quota_type, q.target_name,
+       q.used_gb, q.usage_limit_gb,
+       ROUND((q.used_gb / q.usage_limit_gb) * 100.0, 1) AS used_pct,
+       q.status
+FROM hnas_quotas q
+JOIN hnas_spans_filesystems f ON q.fs_id = f.fs_id
+JOIN hnas_clusters c          ON q.cluster_id = c.cluster_id
+JOIN datacenters   d          ON c.dc_id = d.dc_id
+WHERE q.status != 'OK'
+ORDER BY used_pct DESC;
+"
+
+echo ""
+echo "=== 5. HNAS CIFS Shares & NFS Exports Inventory ==="
+"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
+SELECT d.dc_code, 'CIFS' AS proto, e.evs_name, f.fs_name, s.share_name AS name, s.fs_path AS path, s.smb_encryption AS sec_or_enc
+FROM hnas_cifs_shares s
+JOIN hnas_evs e               ON s.evs_id = e.evs_id
+JOIN hnas_spans_filesystems f ON s.fs_id = f.fs_id
+JOIN hnas_clusters c          ON s.cluster_id = c.cluster_id
+JOIN datacenters d            ON c.dc_id = d.dc_id
+UNION ALL
+SELECT d.dc_code, 'NFS' AS proto, e.evs_name, f.fs_name, x.export_name AS name, x.export_path AS path, x.security_flavors AS sec_or_enc
+FROM hnas_nfs_exports x
+JOIN hnas_evs e               ON x.evs_id = e.evs_id
+JOIN hnas_spans_filesystems f ON x.fs_id = f.fs_id
+JOIN hnas_clusters c          ON x.cluster_id = c.cluster_id
+JOIN datacenters d            ON c.dc_id = d.dc_id
+ORDER BY dc_code, proto, name;
+"
+
+echo ""
+echo "=== 6. Cisco MDS Ports with CRC Errors or Low Rx Optical Power (< -6.0 dBm) ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
 SELECT d.dc_code, s.switch_name, p.interface_name, p.device_alias,
        p.rx_power_dbm, p.crc_errors, p.link_resets
@@ -291,15 +439,4 @@ JOIN mds_switches s ON p.switch_id = s.switch_id
 JOIN datacenters  d ON s.dc_id = d.dc_id
 WHERE p.crc_errors > 0 OR p.rx_power_dbm < -6.0
 ORDER BY p.crc_errors DESC;
-"
-
-echo ""
-echo "=== 4. HCP Classic Tenant Utilization Across Data Centers ==="
-"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
-SELECT d.dc_code, c.cluster_name, t.tenant_name, t.compliance_mode,
-       t.used_tb, t.hard_quota_tb, ROUND((t.used_tb / t.hard_quota_tb) * 100.0, 1) AS used_pct
-FROM hcp_tenants t
-JOIN hcp_clusters c ON t.hcp_id = c.hcp_id
-JOIN datacenters  d ON c.dc_id = d.dc_id
-ORDER BY used_pct DESC, d.dc_code ASC;
 "

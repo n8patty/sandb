@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # 01_load_hitachi_schema.sh
 # Loads the Hitachi Enterprise Storage Operations schema into a sandb database.
-# Covers: 2 Data Centers, Hitachi VSP / RAIDCOM (CCI/HORCM), Cisco MDS SAN Fabrics,
-#         Hitachi NAS (HNAS), Hitachi Content Platform (HCP) Classic, and Ops Change Log.
+# Covers 2 Data Centers across:
+#   - Hitachi VSP / RAIDCOM / HORCM (Arrays, Pools, LDEVs, V-VOLs/HTI/VMware vVols,
+#     FC Ports, Host Groups, Host HBA WWPNs, LUN Mappings, GAD/HUR Replication Pairs)
+#   - Cisco MDS SAN Fabrics (Switches, VSANs, FC Ports/Optics, Smart Zones)
+#   - Hitachi NAS / HNAS (Clusters, EVSs, Spans/Filesystems, Virtual Volumes/ViVols,
+#     Quotas, CIFS/SMB Shares, NFS Exports)
+#   - Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
+#   - Unified Cross-DC Replication Policies & Operations Change Log
 #
 # Usage:
 #   ./scripts/01_load_hitachi_schema.sh [db_path]
@@ -45,7 +51,34 @@ CREATE TABLE IF NOT EXISTS datacenters (
 );
 
 -- =============================================================================
--- 2. Hitachi VSP / RAIDCOM / HORCM (Block Storage)
+-- 2. Unified Cross-DC Replication Policies (VSP GAD/HUR/HTI, HNAS, HCP Classic)
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS replication_policies (
+    policy_id                 INTEGER PRIMARY KEY,
+    policy_name               TEXT NOT NULL UNIQUE,
+    platform                  TEXT NOT NULL,
+    source_dc_id              INTEGER NOT NULL,
+    target_dc_id              INTEGER NOT NULL,
+    source_asset              TEXT NOT NULL,
+    target_asset              TEXT NOT NULL,
+    replication_mode          TEXT NOT NULL,
+    schedule_cron_or_interval TEXT NOT NULL,
+    rpo_target_seconds        INTEGER NOT NULL,
+    rto_target_seconds        INTEGER NOT NULL,
+    retention_days            INTEGER NOT NULL DEFAULT 0,
+    bandwidth_limit_mbps      INTEGER NOT NULL DEFAULT 0,
+    compression_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    encryption_in_transit     BOOLEAN NOT NULL DEFAULT TRUE,
+    failover_mode             TEXT NOT NULL,
+    last_run_status           TEXT NOT NULL DEFAULT 'HEALTHY',
+    last_run_at               TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_repl_pol_platform ON replication_policies (platform, last_run_status);
+CREATE INDEX IF NOT EXISTS idx_repl_pol_dcs ON replication_policies (source_dc_id, target_dc_id);
+
+-- =============================================================================
+-- 3. Hitachi VSP / RAIDCOM / HORCM (Block Storage, V-VOLs, Host Groups & Pairs)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS vsp_arrays (
@@ -102,6 +135,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_vsp_ldevs_array_hex ON vsp_ldevs (array_id
 CREATE INDEX IF NOT EXISTS idx_vsp_ldevs_pool ON vsp_ldevs (pool_id);
 CREATE INDEX IF NOT EXISTS idx_vsp_ldevs_vsm ON vsp_ldevs (vsm_serial, vsm_ldev_hex);
 
+-- VSP V-VOLs: Hitachi Thin Image (HTI) snapshot V-VOLs & VMware vVols
+CREATE TABLE IF NOT EXISTS vsp_vvols (
+    vvol_id                INTEGER PRIMARY KEY,
+    array_id               INTEGER NOT NULL,
+    ldev_hex               TEXT NOT NULL,
+    vvol_name              TEXT NOT NULL,
+    vvol_type              TEXT NOT NULL,
+    parent_ldev_id         INTEGER,
+    hti_pool_id            INTEGER,
+    snapshot_group_name    TEXT,
+    mu_number              INTEGER,
+    storage_container_name TEXT,
+    protocol_endpoint_ldev TEXT,
+    policy_id              INTEGER,
+    capacity_gb            DOUBLE PRECISION NOT NULL,
+    used_delta_gb          DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    retention_hours        INTEGER NOT NULL DEFAULT 0,
+    pair_status            TEXT NOT NULL DEFAULT 'PAIR',
+    created_at             TIMESTAMP NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vsp_vvols_array_hex ON vsp_vvols (array_id, ldev_hex);
+CREATE INDEX IF NOT EXISTS idx_vsp_vvols_parent ON vsp_vvols (parent_ldev_id);
+CREATE INDEX IF NOT EXISTS idx_vsp_vvols_type ON vsp_vvols (vvol_type, pair_status);
+
 CREATE TABLE IF NOT EXISTS vsp_ports (
     port_id          INTEGER PRIMARY KEY,
     array_id         INTEGER NOT NULL,
@@ -128,6 +185,18 @@ CREATE TABLE IF NOT EXISTS vsp_host_groups (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vsp_hg_port_gid ON vsp_host_groups (port_id, gid);
 CREATE INDEX IF NOT EXISTS idx_vsp_hg_array ON vsp_host_groups (array_id);
 
+-- Host HBA WWPNs registered to VSP Host Groups (raidcom get hba_wwn)
+CREATE TABLE IF NOT EXISTS vsp_host_wwpns (
+    host_wwpn_id INTEGER PRIMARY KEY,
+    array_id     INTEGER NOT NULL,
+    hg_id        INTEGER NOT NULL,
+    hba_wwpn     TEXT NOT NULL,
+    wwn_nickname TEXT NOT NULL,
+    host_fqdn    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vsp_hba_hg_wwpn ON vsp_host_wwpns (hg_id, hba_wwpn);
+CREATE INDEX IF NOT EXISTS idx_vsp_hba_wwpn ON vsp_host_wwpns (hba_wwpn);
+
 CREATE TABLE IF NOT EXISTS vsp_lun_mappings (
     mapping_id INTEGER PRIMARY KEY,
     array_id   INTEGER NOT NULL,
@@ -141,6 +210,7 @@ CREATE INDEX IF NOT EXISTS idx_vsp_lun_ldev ON vsp_lun_mappings (ldev_id);
 
 CREATE TABLE IF NOT EXISTS vsp_replication_pairs (
     pair_id         INTEGER PRIMARY KEY,
+    policy_id       INTEGER NOT NULL,
     pair_type       TEXT NOT NULL,
     copy_group_name TEXT NOT NULL,
     pair_name       TEXT NOT NULL,
@@ -156,11 +226,12 @@ CREATE TABLE IF NOT EXISTS vsp_replication_pairs (
     last_sync_at    TIMESTAMP NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vsp_repl_cg ON vsp_replication_pairs (copy_group_name, pair_status);
+CREATE INDEX IF NOT EXISTS idx_vsp_repl_policy ON vsp_replication_pairs (policy_id);
 CREATE INDEX IF NOT EXISTS idx_vsp_repl_pvol ON vsp_replication_pairs (pvol_array_id, pvol_ldev_id);
 CREATE INDEX IF NOT EXISTS idx_vsp_repl_svol ON vsp_replication_pairs (svol_array_id, svol_ldev_id);
 
 -- =============================================================================
--- 3. Cisco MDS SAN Fabric (Switches, VSANs, FC Ports/Optics, Smart Zones)
+-- 4. Cisco MDS SAN Fabric (Switches, VSANs, FC Ports/Optics, Smart Zones)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS mds_switches (
@@ -229,7 +300,7 @@ CREATE INDEX IF NOT EXISTS idx_mds_zones_sw_vsan ON mds_zones (switch_id, vsan_i
 CREATE INDEX IF NOT EXISTS idx_mds_zones_target ON mds_zones (target_wwpn);
 
 -- =============================================================================
--- 4. Hitachi NAS Platform (HNAS Clusters, EVSs, Spans & Filesystems)
+-- 5. Hitachi NAS Platform (Clusters, EVSs, Filesystems, ViVols, Quotas, CIFS, NFS)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS hnas_clusters (
@@ -260,25 +331,104 @@ CREATE TABLE IF NOT EXISTS hnas_evs (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_evs_cl_num ON hnas_evs (cluster_id, evs_number);
 
 CREATE TABLE IF NOT EXISTS hnas_spans_filesystems (
-    fs_id                INTEGER PRIMARY KEY,
-    cluster_id           INTEGER NOT NULL,
-    evs_id               INTEGER NOT NULL,
-    span_name            TEXT NOT NULL,
-    fs_name              TEXT NOT NULL UNIQUE,
-    capacity_tb          DOUBLE PRECISION NOT NULL,
-    used_tb              DOUBLE PRECISION NOT NULL,
-    dedup_enabled        BOOLEAN NOT NULL DEFAULT TRUE,
-    snapshot_reserve_pct INTEGER NOT NULL DEFAULT 10,
-    replication_policy   TEXT NOT NULL,
-    dr_peer_fs_name      TEXT,
-    nfs_export_count     INTEGER NOT NULL DEFAULT 0,
-    smb_share_count      INTEGER NOT NULL DEFAULT 0,
-    status               TEXT NOT NULL DEFAULT 'MOUNTED'
+    fs_id                 INTEGER PRIMARY KEY,
+    cluster_id            INTEGER NOT NULL,
+    evs_id                INTEGER NOT NULL,
+    span_name             TEXT NOT NULL,
+    fs_name               TEXT NOT NULL UNIQUE,
+    capacity_tb           DOUBLE PRECISION NOT NULL,
+    used_tb               DOUBLE PRECISION NOT NULL,
+    dedup_enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    snapshot_reserve_pct  INTEGER NOT NULL DEFAULT 10,
+    replication_policy_id INTEGER,
+    dr_peer_fs_name       TEXT,
+    status                TEXT NOT NULL DEFAULT 'MOUNTED'
 );
 CREATE INDEX IF NOT EXISTS idx_hnas_fs_cluster ON hnas_spans_filesystems (cluster_id, evs_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_fs_policy ON hnas_spans_filesystems (replication_policy_id);
+
+-- HNAS Virtual Volumes (ViVols / V-VOLs)
+CREATE TABLE IF NOT EXISTS hnas_virtual_volumes (
+    vvol_id    INTEGER PRIMARY KEY,
+    cluster_id INTEGER NOT NULL,
+    evs_id     INTEGER NOT NULL,
+    fs_id      INTEGER NOT NULL,
+    vvol_name  TEXT NOT NULL,
+    root_path  TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at TIMESTAMP NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_vvol_fs_name ON hnas_virtual_volumes (fs_id, vvol_name);
+CREATE INDEX IF NOT EXISTS idx_hnas_vvol_cluster ON hnas_virtual_volumes (cluster_id, evs_id);
+
+-- HNAS Quotas (Virtual Volume, User, and Group usage & file-count quotas)
+CREATE TABLE IF NOT EXISTS hnas_quotas (
+    quota_id               INTEGER PRIMARY KEY,
+    cluster_id             INTEGER NOT NULL,
+    evs_id                 INTEGER NOT NULL,
+    fs_id                  INTEGER NOT NULL,
+    vvol_id                INTEGER,
+    quota_type             TEXT NOT NULL,
+    target_name            TEXT NOT NULL,
+    usage_limit_gb         DOUBLE PRECISION NOT NULL,
+    usage_warning_pct      INTEGER NOT NULL DEFAULT 80,
+    usage_severe_pct       INTEGER NOT NULL DEFAULT 90,
+    usage_reset_pct        INTEGER NOT NULL DEFAULT 75,
+    used_gb                DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    file_count_limit       INTEGER NOT NULL DEFAULT 0,
+    file_count_warning_pct INTEGER NOT NULL DEFAULT 80,
+    file_count_used        INTEGER NOT NULL DEFAULT 0,
+    hard_limit_enforced    BOOLEAN NOT NULL DEFAULT TRUE,
+    log_events             BOOLEAN NOT NULL DEFAULT TRUE,
+    status                 TEXT NOT NULL DEFAULT 'OK'
+);
+CREATE INDEX IF NOT EXISTS idx_hnas_quotas_fs_vvol ON hnas_quotas (fs_id, vvol_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_quotas_status ON hnas_quotas (status);
+
+-- HNAS CIFS / SMB Shares
+CREATE TABLE IF NOT EXISTS hnas_cifs_shares (
+    share_id          INTEGER PRIMARY KEY,
+    cluster_id        INTEGER NOT NULL,
+    evs_id            INTEGER NOT NULL,
+    fs_id             INTEGER NOT NULL,
+    vvol_id           INTEGER,
+    share_name        TEXT NOT NULL,
+    fs_path           TEXT NOT NULL,
+    comment           TEXT,
+    abe_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    smb_encryption    TEXT NOT NULL DEFAULT 'DESIRED',
+    offline_caching   TEXT NOT NULL DEFAULT 'MANUAL',
+    show_snapshots    BOOLEAN NOT NULL DEFAULT TRUE,
+    follow_symlinks   BOOLEAN NOT NULL DEFAULT FALSE,
+    max_users         INTEGER NOT NULL DEFAULT 0,
+    share_permissions TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'ACTIVE'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_cifs_evs_name ON hnas_cifs_shares (evs_id, share_name);
+CREATE INDEX IF NOT EXISTS idx_hnas_cifs_fs ON hnas_cifs_shares (fs_id, vvol_id);
+
+-- HNAS NFS Exports / Shares
+CREATE TABLE IF NOT EXISTS hnas_nfs_exports (
+    export_id        INTEGER PRIMARY KEY,
+    cluster_id       INTEGER NOT NULL,
+    evs_id           INTEGER NOT NULL,
+    fs_id            INTEGER NOT NULL,
+    vvol_id          INTEGER,
+    export_name      TEXT NOT NULL,
+    export_path      TEXT NOT NULL,
+    nfs_versions     TEXT NOT NULL DEFAULT 'NFSv3,NFSv4.1',
+    access_config    TEXT NOT NULL,
+    root_squash      BOOLEAN NOT NULL DEFAULT TRUE,
+    security_flavors TEXT NOT NULL DEFAULT 'sys',
+    show_snapshots   BOOLEAN NOT NULL DEFAULT TRUE,
+    read_caching     BOOLEAN NOT NULL DEFAULT TRUE,
+    status           TEXT NOT NULL DEFAULT 'ACTIVE'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_nfs_evs_name ON hnas_nfs_exports (evs_id, export_name);
+CREATE INDEX IF NOT EXISTS idx_hnas_nfs_fs ON hnas_nfs_exports (fs_id, vvol_id);
 
 -- =============================================================================
--- 5. Hitachi Content Platform (HCP) Classic (Object Storage)
+-- 6. Hitachi Content Platform (HCP) Classic (Object Storage)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS hcp_clusters (
@@ -308,11 +458,12 @@ CREATE TABLE IF NOT EXISTS hcp_tenants (
     object_count          INTEGER NOT NULL,
     auth_type             TEXT NOT NULL,
     compliance_mode       TEXT NOT NULL,
-    replication_link_name TEXT,
+    replication_policy_id INTEGER,
     peer_hcp_id           INTEGER,
     status                TEXT NOT NULL DEFAULT 'ACTIVE'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hcp_tenants_cluster_name ON hcp_tenants (hcp_id, tenant_name);
+CREATE INDEX IF NOT EXISTS idx_hcp_tenants_policy ON hcp_tenants (replication_policy_id);
 
 CREATE TABLE IF NOT EXISTS hcp_namespaces (
     namespace_id           INTEGER PRIMARY KEY,
@@ -335,7 +486,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_hcp_ns_tenant_name ON hcp_namespaces (tena
 CREATE INDEX IF NOT EXISTS idx_hcp_ns_hcp ON hcp_namespaces (hcp_id);
 
 -- =============================================================================
--- 6. Cross-Platform Storage Operations & Change Audit Log
+-- 7. Cross-Platform Storage Operations & Change Audit Log
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS storage_change_log (
