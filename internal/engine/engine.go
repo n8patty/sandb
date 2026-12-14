@@ -620,6 +620,9 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		}
 		return &Result{Columns: []string{"constraint_name", "table_name", "type", "definition"}, Rows: rows}, nil
 
+	case *sql.CopyStmt:
+		return e.execCopy(ctx, sess, s, params)
+
 	default:
 		return nil, fmt.Errorf("unsupported statement %T", stmt)
 	}

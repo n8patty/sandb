@@ -96,7 +96,7 @@ func (p *parser) expectIdent() (string, error) {
 	}
 	// Allow non-reserved contextual keywords as identifiers when unambiguous
 	switch p.cur.Kind {
-	case KwKEY, KwFIRST, KwLAST, KwTABLES, KwINDEXES, KwCOLUMN, KwTRANSACTION, KwOFFSET, KwANALYZE, KwVACUUM, KwCHECKPOINT:
+	case KwKEY, KwFIRST, KwLAST, KwTABLES, KwINDEXES, KwCONSTRAINTS, KwCOLUMN, KwTRANSACTION, KwOFFSET, KwANALYZE, KwVACUUM, KwCHECKPOINT, KwCOPY:
 		return p.advance().Text, nil
 	}
 	return "", p.errorf("expected identifier, got %q", p.cur.Text)
@@ -206,9 +206,169 @@ func (p *parser) parseStmt() (Stmt, error) {
 			return nil, err
 		}
 		return &DescribeStmt{TableName: tbl}, nil
+	case KwCOPY:
+		return p.parseCopyStmt()
 	default:
 		return nil, p.errorf("unexpected token %q at start of statement", p.cur.Text)
 	}
+}
+
+// --- COPY TO Serialization Parsing ---
+
+func (p *parser) parseCopyStmt() (*CopyStmt, error) {
+	p.advance() // COPY
+	stmt := &CopyStmt{
+		Format:    "csv",
+		Header:    true,
+		Delimiter: ',',
+	}
+
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		q, err := p.parseSelectStmt()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		stmt.Query = q
+	} else {
+		tbl, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.TableName = tbl
+		if p.cur.Kind == TokLParen {
+			cols, err := p.parseIdentList()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Columns = cols
+		}
+	}
+
+	if _, err := p.expect(KwTO); err != nil {
+		return nil, err
+	}
+
+	if p.cur.Kind == TokString {
+		stmt.Target = p.advance().Text
+		// Infer default format from file extension when user omits FORMAT option
+		lowerPath := strings.ToLower(stmt.Target)
+		if strings.HasSuffix(lowerPath, ".json") {
+			stmt.Format = "json"
+		} else if strings.HasSuffix(lowerPath, ".jsonl") || strings.HasSuffix(lowerPath, ".ndjson") {
+			stmt.Format = "jsonl"
+		}
+	} else if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "STDOUT") {
+		p.advance()
+		stmt.ToStdout = true
+	} else {
+		return nil, p.errorf("expected file path string or STDOUT after COPY ... TO, got %q", p.cur.Text)
+	}
+
+	if p.cur.Kind == KwWITH {
+		p.advance()
+	}
+
+	// PostgreSQL parenthesized option list: (FORMAT csv|json|jsonl, HEADER true|false, DELIMITER ',', PRETTY true|false)
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		for p.cur.Kind != TokRParen && p.cur.Kind != TokEOF {
+			optName, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			switch strings.ToUpper(optName) {
+			case "FORMAT":
+				fmtTok := p.advance()
+				f := strings.ToLower(fmtTok.Text)
+				if f != "csv" && f != "json" && f != "jsonl" && f != "ndjson" {
+					return nil, p.errorf("unsupported COPY format %q (expected csv, json, or jsonl)", fmtTok.Text)
+				}
+				if f == "ndjson" {
+					f = "jsonl"
+				}
+				stmt.Format = f
+			case "HEADER":
+				if p.cur.Kind == KwTRUE {
+					p.advance()
+					stmt.Header = true
+				} else if p.cur.Kind == KwFALSE {
+					p.advance()
+					stmt.Header = false
+				} else {
+					stmt.Header = true
+				}
+			case "PRETTY":
+				if p.cur.Kind == KwTRUE {
+					p.advance()
+					stmt.Pretty = true
+				} else if p.cur.Kind == KwFALSE {
+					p.advance()
+					stmt.Pretty = false
+				} else {
+					stmt.Pretty = true
+				}
+			case "DELIMITER":
+				if p.cur.Kind != TokString {
+					return nil, p.errorf("expected single-character string after DELIMITER, got %q", p.cur.Text)
+				}
+				delStr := p.advance().Text
+				runes := []rune(delStr)
+				if len(runes) != 1 {
+					return nil, p.errorf("DELIMITER must be a single character, got %q", delStr)
+				}
+				stmt.Delimiter = runes[0]
+			default:
+				return nil, p.errorf("unknown COPY option %q", optName)
+			}
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		return stmt, nil
+	}
+
+	// Legacy PostgreSQL unparenthesized options: CSV HEADER / JSON / JSONL / DELIMITER ','
+	for p.cur.Kind == TokIdent {
+		switch strings.ToUpper(p.cur.Text) {
+		case "CSV":
+			p.advance()
+			stmt.Format = "csv"
+		case "JSON":
+			p.advance()
+			stmt.Format = "json"
+		case "JSONL", "NDJSON":
+			p.advance()
+			stmt.Format = "jsonl"
+		case "HEADER":
+			p.advance()
+			stmt.Header = true
+		case "PRETTY":
+			p.advance()
+			stmt.Pretty = true
+		case "DELIMITER":
+			p.advance()
+			if p.cur.Kind != TokString {
+				return nil, p.errorf("expected single-character string after DELIMITER")
+			}
+			runes := []rune(p.advance().Text)
+			if len(runes) != 1 {
+				return nil, p.errorf("DELIMITER must be a single character")
+			}
+			stmt.Delimiter = runes[0]
+		default:
+			return stmt, nil
+		}
+	}
+	return stmt, nil
 }
 
 // --- DDL Parsing ---

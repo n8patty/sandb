@@ -127,6 +127,7 @@ const (
 	KwGENERATED
 	KwALWAYS
 	KwIDENTITY
+	KwCOPY
 )
 
 var keywords = map[string]TokenKind{
@@ -219,6 +220,7 @@ var keywords = map[string]TokenKind{
 	"GENERATED":      KwGENERATED,
 	"ALWAYS":         KwALWAYS,
 	"IDENTITY":       KwIDENTITY,
+	"COPY":           KwCOPY,
 }
 
 // Token is a single lexical unit with source position.

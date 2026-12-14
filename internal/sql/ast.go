@@ -280,12 +280,26 @@ type ShowConstraintsStmt struct {
 	TableName string
 }
 
+// CopyStmt implements PostgreSQL-style COPY <table|(SELECT ...)> TO '<file>'|STDOUT WITH (FORMAT csv|json|jsonl, ...).
+type CopyStmt struct {
+	TableName string      // non-empty for COPY table
+	Columns   []string    // optional column subset for COPY table (c1, c2)
+	Query     *SelectStmt // non-empty for COPY (SELECT ...)
+	Target    string      // file path; empty when ToStdout == true
+	ToStdout  bool
+	Format    string // "csv", "json", "jsonl"
+	Header    bool   // default true for CSV
+	Delimiter rune   // default ',' for CSV
+	Pretty    bool   // optional pretty-printed JSON
+}
+
 func (*VacuumStmt) stmtNode()          {}
 func (*CheckpointStmt) stmtNode()      {}
 func (*ShowTablesStmt) stmtNode()      {}
 func (*DescribeStmt) stmtNode()        {}
 func (*ShowIndexesStmt) stmtNode()     {}
 func (*ShowConstraintsStmt) stmtNode() {}
+func (*CopyStmt) stmtNode()            {}
 
 // --- Expressions ---
 

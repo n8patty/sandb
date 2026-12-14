@@ -29,11 +29,12 @@ A high-performance, ACID-compliant relational database written in pure Go (**Go 
   - **Cost-Based Optimizer**: Constant folding, predicate pushdown, column projection pushdown (late materialization), Primary Key point lookups & range scans, Secondary & **Covering Index** scans, index-ordered `ORDER BY` sort elimination, **Hash Join** (automatic build-side selection), **Index Nested Loop Join**, **Top-N Heap Sort** (`O(N log K)`), and thread-safe immutable query plan caching.
   - **Batched Pull Executor** (256-row batches) with compact 32-byte unboxed `Value` representation and zero-map integer-indexed column evaluation.
 
-- **Access Interfaces (`pkg/sandb`, `cmd/sandb`)**
-  - Direct embedded Go API (`sandb.Open`, `Exec`, `Query`, `Prepare`, `Begin`).
+- **Access Interfaces & Serialization (`pkg/sandb`, `cmd/sandb`)**
+  - Direct embedded Go API (`sandb.Open`, `Exec`, `Query`, `Prepare`, `Begin`) plus JSON, JSON Lines (NDJSON), and RFC 4180 CSV serialization (`Result.ToJSON`, `Result.WriteJSON`, `Result.ToJSONLines`, `Result.ToCSV`, `DB.ExportTableJSON`, `DB.ExportTableCSV`, `DB.ExportJSON`, `DB.ExportCSVDir`).
+  - PostgreSQL-style SQL `COPY <table|(SELECT ...)> TO '<file>'|STDOUT WITH (FORMAT csv|json|jsonl, HEADER true|false, DELIMITER ',', PRETTY true|false)`.
   - Standard Go `database/sql/driver` (`import _ "sandb/pkg/sandb"`).
   - **PostgreSQL v3 Wire Protocol** TCP server (`-listen :5432`, compatible with `psql` and standard PG clients).
-  - Interactive SQL REPL CLI and built-in benchmark runner.
+  - Interactive SQL REPL CLI (with `.mode table|json|json-pretty|jsonl|csv` and `.export`), batch `-format` / `-export-json` / `-export-csv-dir` flags, and built-in benchmark runner.
 
 ## Quick Start
 
@@ -63,6 +64,24 @@ RETURNING id, email;
 
 SHOW CONSTRAINTS FROM users;
 EXPLAIN SELECT id, salary FROM users WHERE department = 'eng' ORDER BY salary DESC LIMIT 10;
+```
+
+### JSON & CSV Serialization / Export
+```bash
+# Query directly to JSON, JSONL (NDJSON), or CSV
+./sandb -db myapp.sdb -format json-pretty -c "SELECT * FROM users"
+./sandb -db myapp.sdb -format csv -c "SELECT id, email, salary FROM users" > users.csv
+./sandb -db myapp.sdb -format jsonl -c "SELECT * FROM users"
+
+# Full database snapshot exports
+./sandb -db myapp.sdb -export-json snapshot.json
+./sandb -db myapp.sdb -export-csv-dir ./csv_export
+```
+```sql
+-- PostgreSQL-style COPY TO directly inside SQL
+COPY users TO 'users.csv' WITH (FORMAT csv, HEADER true);
+COPY (SELECT id, email FROM users WHERE salary > 150000) TO 'top_users.json' WITH (FORMAT json, PRETTY true);
+COPY users TO STDOUT WITH (FORMAT jsonl);
 ```
 
 ### PostgreSQL Wire Server Mode

@@ -19,9 +19,20 @@ func main() {
 	syncMode := flag.String("sync", "full", "WAL sync mode: full, normal, off")
 	execSQL := flag.String("c", "", "Execute a SQL command and exit")
 	scriptFile := flag.String("f", "", "Execute SQL statements from file and exit")
+	outFormat := flag.String("format", "table", "Output format: table, json, json-pretty, jsonl, csv")
+	exportJSON := flag.String("export-json", "", "Export entire database snapshot to JSON file (use '-' for stdout)")
+	exportCSVDir := flag.String("export-csv-dir", "", "Export all tables in database as CSV files into directory")
 	listenAddr := flag.String("listen", "", "Listen address for PostgreSQL wire protocol server (e.g. :5432)")
 	runBench := flag.Bool("bench", false, "Run built-in OLTP & analytical benchmark suite")
 	flag.Parse()
+
+	formatMode := strings.ToLower(strings.TrimSpace(*outFormat))
+	switch formatMode {
+	case "table", "json", "json-pretty", "jsonl", "csv":
+	default:
+		fmt.Fprintf(os.Stderr, "invalid -format %q (use table, json, json-pretty, jsonl, csv)\n", *outFormat)
+		os.Exit(1)
+	}
 
 	var sm sandb.SyncMode
 	switch strings.ToLower(*syncMode) {
@@ -66,8 +77,41 @@ func main() {
 		return
 	}
 
+	if *exportJSON != "" {
+		if *exportJSON == "-" {
+			if err := db.ExportJSON(os.Stdout, true); err != nil {
+				fmt.Fprintf(os.Stderr, "export json failed: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+		f, err := os.Create(*exportJSON)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to create %s: %v\n", *exportJSON, err)
+			os.Exit(1)
+		}
+		if err := db.ExportJSON(f, true); err != nil {
+			_ = f.Close()
+			fmt.Fprintf(os.Stderr, "export json failed: %v\n", err)
+			os.Exit(1)
+		}
+		_ = f.Close()
+		fmt.Printf("Exported full database JSON snapshot to %s\n", *exportJSON)
+		return
+	}
+
+	if *exportCSVDir != "" {
+		n, err := db.ExportCSVDir(*exportCSVDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "export csv dir failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Exported %d tables as CSV to %s\n", n, *exportCSVDir)
+		return
+	}
+
 	if *execSQL != "" {
-		if !runAndPrint(db, nil, *execSQL) {
+		if !runAndPrint(db, nil, *execSQL, formatMode) {
 			os.Exit(1)
 		}
 		return
@@ -79,17 +123,17 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed to read script: %v\n", err)
 			os.Exit(1)
 		}
-		if !runAndPrint(db, nil, string(data)) {
+		if !runAndPrint(db, nil, string(data), formatMode) {
 			os.Exit(1)
 		}
 		return
 	}
 
-	runREPL(db, *dbPath)
+	runREPL(db, *dbPath, formatMode)
 }
 
-func runREPL(db *sandb.DB, dbPath string) {
-	fmt.Printf("sandb interactive SQL shell (db=%s)\n", dbPath)
+func runREPL(db *sandb.DB, dbPath, mode string) {
+	fmt.Printf("sandb interactive SQL shell (db=%s, mode=%s)\n", dbPath, mode)
 	fmt.Println("Type SQL statements terminated by ';', or .help for commands.")
 
 	scanner := bufio.NewScanner(os.Stdin)
@@ -128,26 +172,72 @@ func runREPL(db *sandb.DB, dbPath string) {
 				}
 				return
 			case ".help":
-				fmt.Println("Commands: .tables | .schema <table> | .indexes [table] | .constraints [table] | .stats | .checkpoint | .vacuum | .quit")
+				fmt.Println("Commands: .tables | .schema <table> | .indexes [table] | .constraints [table] | .mode table|json|json-pretty|jsonl|csv | .export json|csv <table|*> <path> | .stats | .checkpoint | .vacuum | .quit")
+			case ".mode":
+				if len(fields) < 2 {
+					fmt.Printf("Current mode: %s (options: table, json, json-pretty, jsonl, csv)\n", mode)
+				} else {
+					m := strings.ToLower(fields[1])
+					switch m {
+					case "table", "json", "json-pretty", "jsonl", "csv":
+						mode = m
+						fmt.Printf("Output mode set to %s\n", mode)
+					default:
+						fmt.Printf("Unknown mode %q (use table, json, json-pretty, jsonl, csv)\n", fields[1])
+					}
+				}
+			case ".export":
+				if len(fields) < 4 {
+					fmt.Println("Usage: .export json <table|*> <file>  |  .export csv <table|*> <file_or_dir>")
+				} else {
+					fmtKind := strings.ToLower(fields[1])
+					target := fields[2]
+					dest := fields[3]
+					if fmtKind == "json" && target == "*" {
+						f, err := os.Create(dest)
+						if err != nil {
+							fmt.Printf("Error: %v\n", err)
+						} else {
+							err = db.ExportJSON(f, true)
+							_ = f.Close()
+							if err != nil {
+								fmt.Printf("Error: %v\n", err)
+							} else {
+								fmt.Printf("Exported full database JSON to %s\n", dest)
+							}
+						}
+					} else if fmtKind == "csv" && target == "*" {
+						n, err := db.ExportCSVDir(dest)
+						if err != nil {
+							fmt.Printf("Error: %v\n", err)
+						} else {
+							fmt.Printf("Exported %d tables as CSV to %s\n", n, dest)
+						}
+					} else if fmtKind == "json" || fmtKind == "jsonl" || fmtKind == "csv" {
+						runAndPrint(db, activeTx, fmt.Sprintf("COPY %s TO '%s' WITH (FORMAT %s)", target, dest, fmtKind), "table")
+					} else {
+						fmt.Printf("Unsupported export format %q (use json, jsonl, csv)\n", fmtKind)
+					}
+				}
 			case ".tables":
-				runAndPrint(db, activeTx, "SHOW TABLES")
+				runAndPrint(db, activeTx, "SHOW TABLES", mode)
 			case ".schema":
 				if len(fields) < 2 {
 					fmt.Println("Usage: .schema <table>")
 				} else {
-					runAndPrint(db, activeTx, "DESCRIBE "+fields[1])
+					runAndPrint(db, activeTx, "DESCRIBE "+fields[1], mode)
 				}
 			case ".indexes":
 				if len(fields) >= 2 {
-					runAndPrint(db, activeTx, "SHOW INDEXES FROM "+fields[1])
+					runAndPrint(db, activeTx, "SHOW INDEXES FROM "+fields[1], mode)
 				} else {
-					runAndPrint(db, activeTx, "SHOW INDEXES")
+					runAndPrint(db, activeTx, "SHOW INDEXES", mode)
 				}
 			case ".constraints":
 				if len(fields) >= 2 {
-					runAndPrint(db, activeTx, "SHOW CONSTRAINTS FROM "+fields[1])
+					runAndPrint(db, activeTx, "SHOW CONSTRAINTS FROM "+fields[1], mode)
 				} else {
-					runAndPrint(db, activeTx, "SHOW CONSTRAINTS")
+					runAndPrint(db, activeTx, "SHOW CONSTRAINTS", mode)
 				}
 			case ".stats":
 				st := db.Stats()
@@ -225,11 +315,11 @@ func runREPL(db *sandb.DB, dbPath string) {
 			continue
 		}
 
-		runAndPrint(db, activeTx, query)
+		runAndPrint(db, activeTx, query, mode)
 	}
 }
 
-func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) bool {
+func runAndPrint(db *sandb.DB, tx *sandb.Tx, query, mode string) bool {
 	start := time.Now()
 	var res *sandb.Result
 	var err error
@@ -244,8 +334,31 @@ func runAndPrint(db *sandb.DB, tx *sandb.Tx, query string) bool {
 		return false
 	}
 	if len(res.Columns) > 0 {
-		printTable(res.Columns, res.Rows)
-		fmt.Printf("(%d rows, %v)\n", len(res.Rows), elapsed.Round(time.Microsecond))
+		switch mode {
+		case "json":
+			if err := res.WriteJSON(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return false
+			}
+		case "json-pretty":
+			if err := res.WriteJSONIndent(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return false
+			}
+		case "jsonl":
+			if err := res.WriteJSONLines(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return false
+			}
+		case "csv":
+			if err := res.WriteCSV(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return false
+			}
+		default:
+			printTable(res.Columns, res.Rows)
+			fmt.Printf("(%d rows, %v)\n", len(res.Rows), elapsed.Round(time.Microsecond))
+		}
 	} else if res.Message != "" {
 		fmt.Printf("%s (%v)\n", res.Message, elapsed.Round(time.Microsecond))
 	} else {

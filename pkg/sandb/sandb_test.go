@@ -2,8 +2,12 @@ package sandb_test
 
 import (
 	"bufio"
+	"bytes"
 	stdsql "database/sql"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -889,6 +893,172 @@ func TestPostgresStyleCheckConstraints(t *testing.T) {
 	mustExec(t, reopened, `ALTER TABLE storage_pools DROP CONSTRAINT chk_min_total`)
 	mustExec(t, reopened, `ALTER TABLE storage_pools DROP CONSTRAINT IF EXISTS does_not_exist`)
 	mustExec(t, reopened, `INSERT INTO storage_pools (name, status, total_gb) VALUES ('HDP_SMALL', 'NORMAL', 500)`)
+}
+
+func TestJSONAndCSVSerialization(t *testing.T) {
+	db, err := sandb.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mustExec(t, db, `
+		CREATE TABLE assets (
+			id SERIAL PRIMARY KEY,
+			name TEXT NOT NULL,
+			tb DOUBLE PRECISION,
+			online BOOLEAN NOT NULL,
+			raw_meta BLOB,
+			created_at TIMESTAMP
+		);
+		CREATE TABLE sites (
+			id INTEGER PRIMARY KEY,
+			code TEXT NOT NULL UNIQUE
+		);
+		INSERT INTO sites VALUES (1, 'DC1-EAST'), (2, 'DC2-WEST');
+	`)
+	mustExec(t, db, `INSERT INTO assets (name, tb, online, raw_meta, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		`VSP "5600H", line1`, 860.5, true, []byte{0xDE, 0xAD, 0xBE, 0xEF}, "2026-12-14T16:00:00Z")
+	mustExec(t, db, `INSERT INTO assets (name, tb, online, raw_meta, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		"HNAS 5300\nNode1", nil, false, nil, nil)
+
+	res := mustExec(t, db, `SELECT id, name, tb, online, raw_meta, created_at FROM assets ORDER BY id ASC`)
+
+	// 1. Compact & Pretty JSON (verify exact column order + valid JSON types)
+	jsonBytes, err := res.ToJSON()
+	if err != nil {
+		t.Fatalf("ToJSON failed: %v", err)
+	}
+	// Column order check: "id" must appear before "name", before "tb", before "online"
+	jsStr := string(jsonBytes)
+	if !(strings.Index(jsStr, `"id":1`) < strings.Index(jsStr, `"name":`) &&
+		strings.Index(jsStr, `"name":`) < strings.Index(jsStr, `"tb":860.5`) &&
+		strings.Index(jsStr, `"tb":860.5`) < strings.Index(jsStr, `"online":true`)) {
+		t.Fatalf("JSON column ordering not preserved: %s", jsStr)
+	}
+	var parsed []map[string]any
+	if err := json.Unmarshal(jsonBytes, &parsed); err != nil {
+		t.Fatalf("ToJSON produced invalid JSON: %v\n%s", err, jsStr)
+	}
+	if len(parsed) != 2 {
+		t.Fatalf("want 2 JSON objects, got %d", len(parsed))
+	}
+	if parsed[0]["name"] != `VSP "5600H", line1` || parsed[0]["tb"] != 860.5 || parsed[0]["online"] != true {
+		t.Fatalf("row 0 JSON mismatch: %+v", parsed[0])
+	}
+	wantB64 := base64.StdEncoding.EncodeToString([]byte{0xDE, 0xAD, 0xBE, 0xEF})
+	if parsed[0]["raw_meta"] != wantB64 {
+		t.Fatalf("row 0 blob base64 want %q got %v", wantB64, parsed[0]["raw_meta"])
+	}
+	if parsed[1]["tb"] != nil || parsed[1]["online"] != false || parsed[1]["name"] != "HNAS 5300\nNode1" {
+		t.Fatalf("row 1 JSON mismatch: %+v", parsed[1])
+	}
+
+	// Pretty JSON validity
+	prettyBytes, err := res.ToJSONIndent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedPretty []map[string]any
+	if err := json.Unmarshal(prettyBytes, &parsedPretty); err != nil || len(parsedPretty) != 2 {
+		t.Fatalf("ToJSONIndent invalid: %v", err)
+	}
+
+	// 2. JSON Lines (NDJSON)
+	jsonlBytes, err := res.ToJSONLines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(jsonlBytes)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 NDJSON lines, got %d", len(lines))
+	}
+	for i, line := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("NDJSON line %d invalid: %v", i, err)
+		}
+	}
+
+	// 3. RFC 4180 CSV (with embedded quotes, commas, newlines, NULLs)
+	csvBytes, err := res.ToCSV()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(csvBytes)).ReadAll()
+	if err != nil {
+		t.Fatalf("ToCSV produced invalid CSV: %v\n%s", err, string(csvBytes))
+	}
+	if len(records) != 3 { // header + 2 rows
+		t.Fatalf("want 3 CSV records, got %d", len(records))
+	}
+	if records[0][0] != "id" || records[0][1] != "name" || records[1][1] != `VSP "5600H", line1` ||
+		records[1][4] != wantB64 || records[2][1] != "HNAS 5300\nNode1" || records[2][2] != "" {
+		t.Fatalf("CSV content mismatch: %#v", records)
+	}
+
+	// 4. SQL COPY ... TO '<file>' & COPY ... TO STDOUT
+	tmpDir := t.TempDir()
+	csvOut := filepath.Join(tmpDir, "assets.csv")
+	jsonOut := filepath.Join(tmpDir, "online_assets.json")
+	jsonlOut := filepath.Join(tmpDir, "sites.jsonl")
+	pipeOut := filepath.Join(tmpDir, "sites_pipe.csv")
+
+	rCopy := mustExec(t, db, fmt.Sprintf(`COPY assets TO '%s' WITH (FORMAT csv, HEADER true)`, csvOut))
+	if rCopy.RowsAffected != 2 {
+		t.Fatalf("COPY csv expected 2 rows, got %d", rCopy.RowsAffected)
+	}
+	mustExec(t, db, fmt.Sprintf(`COPY (SELECT id, name, tb FROM assets WHERE online = TRUE) TO '%s' WITH (FORMAT json, PRETTY true)`, jsonOut))
+	mustExec(t, db, fmt.Sprintf(`COPY sites TO '%s' WITH (FORMAT jsonl)`, jsonlOut))
+	mustExec(t, db, fmt.Sprintf(`COPY sites (code) TO '%s' WITH (FORMAT csv, HEADER false, DELIMITER '|')`, pipeOut))
+
+	rawJSON, err := os.ReadFile(jsonOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var filtered []map[string]any
+	if err := json.Unmarshal(rawJSON, &filtered); err != nil || len(filtered) != 1 || filtered[0]["tb"] != 860.5 {
+		t.Fatalf("COPY query JSON mismatch: %v %s", err, string(rawJSON))
+	}
+	rawPipe, err := os.ReadFile(pipeOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(rawPipe)) != "DC1-EAST\nDC2-WEST" {
+		t.Fatalf("COPY no-header CSV mismatch: %q", string(rawPipe))
+	}
+
+	rStdout := mustExec(t, db, `COPY sites TO STDOUT WITH (FORMAT json)`)
+	if len(rStdout.Rows) != 1 || !strings.Contains(rStdout.Rows[0][0].AsText(), `"DC1-EAST"`) {
+		t.Fatalf("COPY TO STDOUT json mismatch: %v", rStdout.Rows)
+	}
+
+	// 5. Full Database Snapshot Exports (ExportJSON & ExportCSVDir)
+	var snapBuf bytes.Buffer
+	if err := db.ExportJSON(&snapBuf, true); err != nil {
+		t.Fatal(err)
+	}
+	var dbSnap struct {
+		Tables map[string][]map[string]any `json:"tables"`
+	}
+	if err := json.Unmarshal(snapBuf.Bytes(), &dbSnap); err != nil {
+		t.Fatalf("ExportJSON invalid: %v\n%s", err, snapBuf.String())
+	}
+	if len(dbSnap.Tables["assets"]) != 2 || len(dbSnap.Tables["sites"]) != 2 {
+		t.Fatalf("ExportJSON table row counts wrong: %+v", dbSnap.Tables)
+	}
+
+	csvDir := filepath.Join(tmpDir, "dump_csv")
+	nTables, err := db.ExportCSVDir(csvDir)
+	if err != nil || nTables != 2 {
+		t.Fatalf("ExportCSVDir failed: n=%d err=%v", nTables, err)
+	}
+	if _, err := os.Stat(filepath.Join(csvDir, "assets.csv")); err != nil {
+		t.Fatalf("missing assets.csv: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(csvDir, "sites.csv")); err != nil {
+		t.Fatalf("missing sites.csv: %v", err)
+	}
 }
 
 func copyFile(t *testing.T, src, dst string) {
