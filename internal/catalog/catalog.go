@@ -14,24 +14,33 @@ import (
 )
 
 var (
-	ErrTableExists    = errors.New("table already exists")
-	ErrTableNotFound  = errors.New("table not found")
-	ErrIndexExists    = errors.New("index already exists")
-	ErrIndexNotFound  = errors.New("index not found")
-	ErrColumnExists   = errors.New("column already exists")
-	ErrColumnNotFound = errors.New("column not found")
+	ErrTableExists        = errors.New("table already exists")
+	ErrTableNotFound      = errors.New("table not found")
+	ErrIndexExists        = errors.New("index already exists")
+	ErrIndexNotFound      = errors.New("index not found")
+	ErrColumnExists       = errors.New("column already exists")
+	ErrColumnNotFound     = errors.New("column not found")
+	ErrConstraintExists   = errors.New("constraint already exists")
+	ErrConstraintNotFound = errors.New("constraint not found")
 )
+
+// CheckConstraint describes a persisted PostgreSQL-style CHECK constraint on a table.
+type CheckConstraint struct {
+	Name    string `json:"name"`
+	ExprSQL string `json:"expr_sql"`
+}
 
 // ColumnDef describes a single column in a table schema.
 type ColumnDef struct {
-	Name          string         `json:"name"`
-	Type          types.DataType `json:"type"`
-	NotNull       bool           `json:"not_null,omitempty"`
-	PrimaryKey    bool           `json:"primary_key,omitempty"`
-	AutoIncrement bool           `json:"auto_increment,omitempty"`
-	Unique        bool           `json:"unique,omitempty"`
-	HasDefault    bool           `json:"has_default,omitempty"`
-	DefaultVal    types.Value    `json:"default_val,omitempty"`
+	Name            string         `json:"name"`
+	Type            types.DataType `json:"type"`
+	NotNull         bool           `json:"not_null,omitempty"`
+	PrimaryKey      bool           `json:"primary_key,omitempty"`
+	AutoIncrement   bool           `json:"auto_increment,omitempty"`
+	GeneratedAlways bool           `json:"generated_always,omitempty"`
+	Unique          bool           `json:"unique,omitempty"`
+	HasDefault      bool           `json:"has_default,omitempty"`
+	DefaultVal      types.Value    `json:"default_val,omitempty"`
 }
 
 // ColumnStats holds basic statistics populated by ANALYZE for cost-based optimization.
@@ -63,16 +72,17 @@ type IndexDef struct {
 
 // TableDef describes a relational table's schema, storage roots, indexes, and statistics.
 type TableDef struct {
-	ID               uint32         `json:"id"`
-	Name             string         `json:"name"`
-	Columns          []ColumnDef    `json:"columns"`
-	PKCols           []int          `json:"pk_cols"`
-	HasImplicitRowID bool           `json:"has_implicit_rowid"`
-	AutoIncCol       int            `json:"auto_inc_col"`
-	NextRowIDVal     int64          `json:"next_rowid"`
-	RootPageID       storage.PageID `json:"root_page_id"`
-	Indexes          []*IndexDef    `json:"indexes,omitempty"`
-	Stats            TableStats     `json:"stats"`
+	ID               uint32            `json:"id"`
+	Name             string            `json:"name"`
+	Columns          []ColumnDef       `json:"columns"`
+	PKCols           []int             `json:"pk_cols"`
+	HasImplicitRowID bool              `json:"has_implicit_rowid"`
+	AutoIncCol       int               `json:"auto_inc_col"`
+	NextRowIDVal     int64             `json:"next_rowid"`
+	RootPageID       storage.PageID    `json:"root_page_id"`
+	Indexes          []*IndexDef       `json:"indexes,omitempty"`
+	Checks           []CheckConstraint `json:"checks,omitempty"`
+	Stats            TableStats        `json:"stats"`
 
 	// Runtime cached fields (not serialized)
 	nextRowID atomic.Int64
@@ -83,12 +93,16 @@ type TableDef struct {
 	defaults  []types.Value
 }
 
-// InitRuntime populates runtime lookup caches on TableDef.
+// InitRuntime populates runtime lookup caches and counters on TableDef when loading/creating.
 func (td *TableDef) InitRuntime() {
 	td.nextRowID.Store(td.NextRowIDVal)
 	td.rowCount.Store(td.Stats.RowCount)
 	stCopy := td.Stats
 	td.statsPtr.Store(&stCopy)
+	td.refreshColumnCaches()
+}
+
+func (td *TableDef) refreshColumnCaches() {
 	td.colMap = make(map[string]int, len(td.Columns))
 	td.colTypes = make([]types.DataType, len(td.Columns))
 	td.defaults = make([]types.Value, len(td.Columns))
@@ -568,8 +582,9 @@ func (c *Catalog) DropIndex(name string) error {
 	return nil
 }
 
-// AddColumn appends a column to an existing table in O(1) without rewriting stored tuples.
-func (c *Catalog) AddColumn(tableName string, col ColumnDef) error {
+// AddColumn appends a column (and any inline CHECK constraints) to an existing table
+// in O(1) without rewriting stored tuples.
+func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConstraint) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -580,13 +595,91 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef) error {
 	if td.ColIndex(col.Name) >= 0 {
 		return fmt.Errorf("%w: %s", ErrColumnExists, col.Name)
 	}
+	for _, chk := range checks {
+		for _, existing := range td.Checks {
+			if strings.EqualFold(existing.Name, chk.Name) {
+				return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
+			}
+		}
+	}
 	td.Columns = append(td.Columns, col)
-	td.InitRuntime()
+	td.Checks = append(td.Checks, checks...)
+	td.NextRowIDVal = td.nextRowID.Load()
+	td.Stats.RowCount = td.rowCount.Load()
+	td.refreshColumnCaches()
 	if err := c.persistTableLocked(td); err != nil {
 		return err
 	}
 	c.schemaVersion.Add(1)
 	return nil
+}
+
+// AddCheckConstraint adds a named CHECK constraint to tableName and persists it.
+func (c *Catalog) AddCheckConstraint(tableName string, chk CheckConstraint) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	for _, existing := range td.Checks {
+		if strings.EqualFold(existing.Name, chk.Name) {
+			return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
+		}
+	}
+	td.Checks = append(td.Checks, chk)
+	if err := c.persistTableLocked(td); err != nil {
+		return err
+	}
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// DropConstraint drops a named CHECK constraint or UNIQUE constraint/index from tableName.
+func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+
+	// 1. Check CHECK constraints
+	for i, chk := range td.Checks {
+		if strings.EqualFold(chk.Name, constraintName) {
+			td.Checks = append(td.Checks[:i], td.Checks[i+1:]...)
+			if err := c.persistTableLocked(td); err != nil {
+				return err
+			}
+			c.schemaVersion.Add(1)
+			return nil
+		}
+	}
+
+	// 2. Check UNIQUE constraints backed by secondary indexes on this table
+	for i, idx := range td.Indexes {
+		if idx.Unique && strings.EqualFold(idx.Name, constraintName) {
+			td.Indexes = append(td.Indexes[:i], td.Indexes[i+1:]...)
+			if it, ok := c.indexTrees[idx.ID]; ok {
+				_ = it.Drop()
+				delete(c.indexTrees, idx.ID)
+			}
+			delete(c.indexes, strings.ToLower(idx.Name))
+			delete(c.indexesByID, idx.ID)
+			if err := c.persistTableLocked(td); err != nil {
+				return err
+			}
+			c.schemaVersion.Add(1)
+			return nil
+		}
+	}
+
+	if ifExists {
+		return nil
+	}
+	return fmt.Errorf("%w: %s on table %s", ErrConstraintNotFound, constraintName, td.Name)
 }
 
 // RenameTable renames a table in the catalog.

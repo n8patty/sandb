@@ -165,22 +165,28 @@ func decodeTxnWAL(data []byte) ([]walTableOp, []walIndexOp, error) {
 type ddlWALKind string
 
 const (
-	ddlCreateTable ddlWALKind = "create_table"
-	ddlDropTable   ddlWALKind = "drop_table"
-	ddlCreateIndex ddlWALKind = "create_index"
-	ddlDropIndex   ddlWALKind = "drop_index"
-	ddlAddColumn   ddlWALKind = "add_column"
-	ddlRenameTable ddlWALKind = "rename_table"
+	ddlCreateTable    ddlWALKind = "create_table"
+	ddlDropTable      ddlWALKind = "drop_table"
+	ddlCreateIndex    ddlWALKind = "create_index"
+	ddlDropIndex      ddlWALKind = "drop_index"
+	ddlAddColumn      ddlWALKind = "add_column"
+	ddlRenameTable    ddlWALKind = "rename_table"
+	ddlAddCheck       ddlWALKind = "add_check"
+	ddlDropConstraint ddlWALKind = "drop_constraint"
 )
 
 type ddlWALPayload struct {
-	Kind      ddlWALKind         `json:"kind"`
-	Table     *catalog.TableDef  `json:"table,omitempty"`
-	Index     *catalog.IndexDef  `json:"index,omitempty"`
-	TableName string             `json:"table_name,omitempty"`
-	IndexName string             `json:"index_name,omitempty"`
-	NewName   string             `json:"new_name,omitempty"`
-	Column    *catalog.ColumnDef `json:"column,omitempty"`
+	Kind           ddlWALKind                `json:"kind"`
+	Table          *catalog.TableDef         `json:"table,omitempty"`
+	Index          *catalog.IndexDef         `json:"index,omitempty"`
+	TableName      string                    `json:"table_name,omitempty"`
+	IndexName      string                    `json:"index_name,omitempty"`
+	NewName        string                    `json:"new_name,omitempty"`
+	Column         *catalog.ColumnDef        `json:"column,omitempty"`
+	Checks         []catalog.CheckConstraint `json:"checks,omitempty"`
+	Check          *catalog.CheckConstraint  `json:"check,omitempty"`
+	ConstraintName string                    `json:"constraint_name,omitempty"`
+	IfExists       bool                      `json:"if_exists,omitempty"`
 }
 
 func (e *Engine) recoverFromWAL(walPath string, checkpointLSN uint64) (uint64, error) {
@@ -240,10 +246,16 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 		_ = e.cat.DropIndex(p.IndexName)
 	case ddlAddColumn:
 		if p.Column != nil {
-			_ = e.cat.AddColumn(p.TableName, *p.Column)
+			_ = e.cat.AddColumn(p.TableName, *p.Column, p.Checks)
 		}
 	case ddlRenameTable:
 		_ = e.cat.RenameTable(p.TableName, p.NewName)
+	case ddlAddCheck:
+		if p.Check != nil {
+			_ = e.cat.AddCheckConstraint(p.TableName, *p.Check)
+		}
+	case ddlDropConstraint:
+		_ = e.cat.DropConstraint(p.TableName, p.ConstraintName, true)
 	}
 	return nil
 }
@@ -273,12 +285,23 @@ func (e *Engine) applyOpsAtTS(tblOps []walTableOp, idxOps []walIndexOp, commitTS
 			return err
 		}
 
-		// Update approximate table row count statistics atomically.
+		// Update approximate table row count statistics & recover auto-increment sequences during WAL replay.
 		if td, ok := e.cat.GetTableByID(op.TableID); ok {
 			if op.IsDelete {
 				td.AddRowCount(-1)
 			} else {
 				td.AddRowCount(1)
+				if !doGC {
+					if td.HasImplicitRowID {
+						if v, _, err := types.DecodeKeyValue(op.LogicalKey, false); err == nil && v.Type == types.TypeInt {
+							td.BumpRowID(v.Int)
+						}
+					} else if td.AutoIncCol >= 0 {
+						if vals, err := types.DecodeTupleProjected(op.TupleBytes, td.ColTypes(), td.Defaults(), []int{td.AutoIncCol}, nil); err == nil && len(vals) == 1 && vals[0].Type == types.TypeInt {
+							td.BumpRowID(vals[0].Int)
+						}
+					}
+				}
 			}
 		}
 	}

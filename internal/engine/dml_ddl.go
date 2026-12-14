@@ -47,6 +47,19 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 	colNames := make(map[string]int)
 	var pkCols []int
 	var uniqueAutoIndexes []*catalog.IndexDef
+	var checkConstraints []catalog.CheckConstraint
+	usedConstraintNames := make(map[string]struct{})
+	uniqueCheckName := func(base string) string {
+		cand := base
+		for n := 1; ; n++ {
+			lc := strings.ToLower(cand)
+			if _, exists := usedConstraintNames[lc]; !exists {
+				usedConstraintNames[lc] = struct{}{}
+				return cand
+			}
+			cand = fmt.Sprintf("%s%d", base, n)
+		}
+	}
 
 	for i, c := range stmt.Columns {
 		lc := strings.ToLower(c.Name)
@@ -56,12 +69,13 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 		colNames[lc] = i
 
 		colDef := catalog.ColumnDef{
-			Name:          c.Name,
-			Type:          c.Type,
-			NotNull:       c.NotNull || c.PrimaryKey,
-			PrimaryKey:    c.PrimaryKey,
-			AutoIncrement: c.AutoIncrement,
-			Unique:        c.Unique,
+			Name:            c.Name,
+			Type:            c.Type,
+			NotNull:         c.NotNull || c.PrimaryKey || c.AutoIncrement,
+			PrimaryKey:      c.PrimaryKey,
+			AutoIncrement:   c.AutoIncrement,
+			GeneratedAlways: c.GeneratedAlways,
+			Unique:          c.Unique,
 		}
 		if c.DefaultExpr != nil {
 			val, err := evalStaticExpr(c.DefaultExpr)
@@ -80,15 +94,23 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 		}
 		if c.AutoIncrement {
 			if c.Type != types.TypeInt {
-				return nil, fmt.Errorf("AUTO_INCREMENT column %q must be INTEGER", c.Name)
+				return nil, fmt.Errorf("AUTO_INCREMENT/IDENTITY column %q must be INTEGER", c.Name)
+			}
+			if td.AutoIncCol >= 0 {
+				return nil, fmt.Errorf("table %q can only have one auto-incrementing column", stmt.Name)
 			}
 			td.AutoIncCol = i
 		}
 		td.Columns = append(td.Columns, colDef)
 
 		if c.Unique && !c.PrimaryKey {
+			uqName := c.UniqueName
+			if uqName == "" {
+				uqName = fmt.Sprintf("%s_%s_key", stmt.Name, c.Name)
+			}
+			uqName = uniqueCheckName(uqName)
 			uniqueAutoIndexes = append(uniqueAutoIndexes, &catalog.IndexDef{
-				Name:       fmt.Sprintf("__uniq_%s_%s", stmt.Name, c.Name),
+				Name:       uqName,
 				TableName:  stmt.Name,
 				Columns:    []string{c.Name},
 				ColIndices: []int{i},
@@ -96,9 +118,50 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 				Unique:     true,
 			})
 		}
+
+		for _, chk := range c.Checks {
+			if exprContainsSubquery(chk.Expr) {
+				return nil, fmt.Errorf("subqueries are not allowed in CHECK constraints")
+			}
+			cname := chk.Name
+			if cname == "" {
+				cname = uniqueCheckName(fmt.Sprintf("%s_%s_check", stmt.Name, c.Name))
+			} else {
+				lcName := strings.ToLower(cname)
+				if _, dup := usedConstraintNames[lcName]; dup {
+					return nil, fmt.Errorf("duplicate constraint name %q", cname)
+				}
+				usedConstraintNames[lcName] = struct{}{}
+			}
+			checkConstraints = append(checkConstraints, catalog.CheckConstraint{
+				Name:    cname,
+				ExprSQL: chk.ExprSQL,
+			})
+		}
 	}
 
-	for ti, tc := range stmt.Constraints {
+	for _, tc := range stmt.Constraints {
+		if tc.IsCheck {
+			if exprContainsSubquery(tc.Check.Expr) {
+				return nil, fmt.Errorf("subqueries are not allowed in CHECK constraints")
+			}
+			cname := tc.Name
+			if cname == "" {
+				cname = uniqueCheckName(fmt.Sprintf("%s_check", stmt.Name))
+			} else {
+				lcName := strings.ToLower(cname)
+				if _, dup := usedConstraintNames[lcName]; dup {
+					return nil, fmt.Errorf("duplicate constraint name %q", cname)
+				}
+				usedConstraintNames[lcName] = struct{}{}
+			}
+			checkConstraints = append(checkConstraints, catalog.CheckConstraint{
+				Name:    cname,
+				ExprSQL: tc.Check.ExprSQL,
+			})
+			continue
+		}
+
 		idxs := make([]int, len(tc.Columns))
 		for j, cname := range tc.Columns {
 			ci, ok := colNames[strings.ToLower(cname)]
@@ -117,8 +180,18 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 				td.Columns[ci].NotNull = true
 			}
 		} else if tc.IsUnique {
+			uqName := tc.Name
+			if uqName == "" {
+				uqName = uniqueCheckName(fmt.Sprintf("%s_%s_key", stmt.Name, strings.Join(tc.Columns, "_")))
+			} else {
+				lcName := strings.ToLower(uqName)
+				if _, dup := usedConstraintNames[lcName]; dup {
+					return nil, fmt.Errorf("duplicate constraint name %q", uqName)
+				}
+				usedConstraintNames[lcName] = struct{}{}
+			}
 			uniqueAutoIndexes = append(uniqueAutoIndexes, &catalog.IndexDef{
-				Name:       fmt.Sprintf("__uniq_%s_%d", stmt.Name, ti),
+				Name:       uqName,
 				TableName:  stmt.Name,
 				Columns:    tc.Columns,
 				ColIndices: idxs,
@@ -132,13 +205,24 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt) (*Result, error) {
 		td.HasImplicitRowID = true
 	} else {
 		td.PKCols = pkCols
-		// SQLite/MySQL convenience: single INTEGER PRIMARY KEY auto-generates if omitted/NULL
-		if len(pkCols) == 1 && td.AutoIncCol < 0 && td.Columns[pkCols[0]].Type == types.TypeInt {
-			// Keep explicit AutoIncCol only if requested or integer PK omitted? Let's allow NULL->autoinc only when AUTO_INCREMENT set,
-			// OR if column is omitted in INSERT! Wait: let's set AutoIncCol if AUTO_INCREMENT was explicitly specified.
-		}
 	}
 	td.Indexes = uniqueAutoIndexes
+	td.Checks = checkConstraints
+
+	// Validate all CHECK expressions against table columns before persisting table!
+	if len(td.Checks) > 0 {
+		td.InitRuntime()
+		pl := planner.New(e.cat)
+		for _, chk := range td.Checks {
+			astExpr, err := sql.ParseExpr(chk.ExprSQL)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", chk.Name, err)
+			}
+			if _, err := pl.BindExprForTable(td, td.Name, astExpr); err != nil {
+				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", chk.Name, err)
+			}
+		}
+	}
 
 	// Create in catalog first to obtain deterministic IDs, then WAL-log durably!
 	e.ckptMu.RLock()
@@ -188,6 +272,10 @@ func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
 func (e *Engine) execCreateIndex(stmt *sql.CreateIndexStmt) (*Result, error) {
 	e.ddlMu.Lock()
 	defer e.ddlMu.Unlock()
+	return e.execCreateIndexLocked(stmt)
+}
+
+func (e *Engine) execCreateIndexLocked(stmt *sql.CreateIndexStmt) (*Result, error) {
 
 	if _, exists := e.cat.GetIndex(stmt.Name); exists {
 		if stmt.IfNotExists {
@@ -317,6 +405,10 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 
 	switch stmt.Action {
 	case sql.AlterAddColumn:
+		td, ok := e.cat.GetTable(stmt.TableName)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.TableName)
+		}
 		c := stmt.NewColumn
 		colDef := catalog.ColumnDef{
 			Name:    c.Name,
@@ -335,11 +427,151 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt) (*Result, error) {
 			colDef.HasDefault = true
 			colDef.DefaultVal = v
 		}
-		payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddColumn, TableName: stmt.TableName, Column: &colDef})
+
+		// Build & validate any inline CHECK constraints on the added column!
+		var newChecks []catalog.CheckConstraint
+		if len(c.Checks) > 0 {
+			probeTD := &catalog.TableDef{
+				Name:    td.Name,
+				Columns: append(append([]catalog.ColumnDef(nil), td.Columns...), colDef),
+			}
+			probeTD.InitRuntime()
+			pl := planner.New(e.cat)
+			for i, chk := range c.Checks {
+				if exprContainsSubquery(chk.Expr) {
+					return nil, fmt.Errorf("subqueries are not allowed in CHECK constraints")
+				}
+				cname := chk.Name
+				if cname == "" {
+					if i == 0 {
+						cname = fmt.Sprintf("%s_%s_check", td.Name, c.Name)
+					} else {
+						cname = fmt.Sprintf("%s_%s_check%d", td.Name, c.Name, i)
+					}
+				}
+				astExpr, err := sql.ParseExpr(chk.ExprSQL)
+				if err != nil {
+					return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
+				}
+				bound, err := pl.BindExprForTable(probeTD, probeTD.Name, astExpr)
+				if err != nil {
+					return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
+				}
+				if err := e.validateCheckAgainstExistingRows(td, probeTD, cname, bound); err != nil {
+					return nil, err
+				}
+				newChecks = append(newChecks, catalog.CheckConstraint{Name: cname, ExprSQL: chk.ExprSQL})
+			}
+		}
+
+		payload, _ := json.Marshal(&ddlWALPayload{
+			Kind:      ddlAddColumn,
+			TableName: stmt.TableName,
+			Column:    &colDef,
+			Checks:    newChecks,
+		})
 		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 			e.ckptMu.RLock()
 			defer e.ckptMu.RUnlock()
-			if err := e.cat.AddColumn(stmt.TableName, colDef); err != nil {
+			if err := e.cat.AddColumn(stmt.TableName, colDef, newChecks); err != nil {
+				return err
+			}
+			e.txMgr.SetFloorTS(lsn)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if c.Unique {
+			uqName := c.UniqueName
+			if uqName == "" {
+				uqName = fmt.Sprintf("%s_%s_key", td.Name, c.Name)
+			}
+			if _, err := e.execCreateIndexLocked(&sql.CreateIndexStmt{
+				Name:      uqName,
+				TableName: td.Name,
+				Unique:    true,
+				Columns:   []sql.IndexColumnSpec{{Name: c.Name}},
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return &Result{Message: "ALTER TABLE"}, nil
+
+	case sql.AlterAddConstraint:
+		td, ok := e.cat.GetTable(stmt.TableName)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.TableName)
+		}
+		tc := stmt.Constraint
+		if tc.IsCheck {
+			if exprContainsSubquery(tc.Check.Expr) {
+				return nil, fmt.Errorf("subqueries are not allowed in CHECK constraints")
+			}
+			cname := tc.Name
+			if cname == "" {
+				cname = fmt.Sprintf("%s_check_%d", td.Name, len(td.Checks)+1)
+			}
+			astExpr, err := sql.ParseExpr(tc.Check.ExprSQL)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
+			}
+			bound, err := planner.New(e.cat).BindExprForTable(td, td.Name, astExpr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CHECK constraint %q: %w", cname, err)
+			}
+			// PostgreSQL semantics: verify all existing rows satisfy the new CHECK constraint!
+			if err := e.validateCheckAgainstExistingRows(td, td, cname, bound); err != nil {
+				return nil, err
+			}
+			chk := catalog.CheckConstraint{Name: cname, ExprSQL: tc.Check.ExprSQL}
+			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddCheck, TableName: td.Name, Check: &chk})
+			_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+				e.ckptMu.RLock()
+				defer e.ckptMu.RUnlock()
+				if err := e.cat.AddCheckConstraint(td.Name, chk); err != nil {
+					return err
+				}
+				e.txMgr.SetFloorTS(lsn)
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &Result{Message: "ALTER TABLE"}, nil
+		}
+		if tc.IsUnique {
+			uqName := tc.Name
+			if uqName == "" {
+				uqName = fmt.Sprintf("%s_%s_key", td.Name, strings.Join(tc.Columns, "_"))
+			}
+			cols := make([]sql.IndexColumnSpec, len(tc.Columns))
+			for i, cn := range tc.Columns {
+				cols[i] = sql.IndexColumnSpec{Name: cn}
+			}
+			if _, err := e.execCreateIndexLocked(&sql.CreateIndexStmt{
+				Name:      uqName,
+				TableName: td.Name,
+				Unique:    true,
+				Columns:   cols,
+			}); err != nil {
+				return nil, err
+			}
+			return &Result{Message: "ALTER TABLE"}, nil
+		}
+		return nil, fmt.Errorf("ALTER TABLE ADD CONSTRAINT supports CHECK and UNIQUE")
+
+	case sql.AlterDropConstraint:
+		payload, _ := json.Marshal(&ddlWALPayload{
+			Kind:           ddlDropConstraint,
+			TableName:      stmt.TableName,
+			ConstraintName: stmt.ConstraintName,
+			IfExists:       stmt.IfExists,
+		})
+		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+			e.ckptMu.RLock()
+			defer e.ckptMu.RUnlock()
+			if err := e.cat.DropConstraint(stmt.TableName, stmt.ConstraintName, stmt.IfExists); err != nil {
 				return err
 			}
 			e.txMgr.SetFloorTS(lsn)
@@ -397,6 +629,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 
 	// Gather raw input rows (from VALUES or INSERT ... SELECT)
 	var inputRows [][]types.Value
+	var isDefaultMask [][]bool
 	execCtx := executor.NewExecCtx(ctx, tx, e, params)
 
 	if stmt.Select != nil {
@@ -418,14 +651,21 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 	} else {
 		var pl *planner.Planner
 		inputRows = make([][]types.Value, len(stmt.Values))
+		isDefaultMask = make([][]bool, len(stmt.Values))
 		for ri, valExprs := range stmt.Values {
 			if len(valExprs) != len(targetCols) {
 				return nil, fmt.Errorf("INSERT row %d has %d values, expected %d", ri+1, len(valExprs), len(targetCols))
 			}
 			vals := make([]types.Value, len(valExprs))
+			var defRow []bool
 			for ci, ve := range valExprs {
-				// Fast path for LiteralExpr & ParamExpr (avoids Planner/scope allocation on every INSERT!)
+				// Fast path for LiteralExpr, ParamExpr & DefaultValueExpr
 				switch x := ve.(type) {
+				case *sql.DefaultValueExpr:
+					if defRow == nil {
+						defRow = make([]bool, len(valExprs))
+					}
+					defRow[ci] = true
 				case *sql.LiteralExpr:
 					vals[ci] = x.Val
 				case *sql.ParamExpr:
@@ -449,6 +689,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 				}
 			}
 			inputRows[ri] = vals
+			isDefaultMask[ri] = defRow
 		}
 	}
 
@@ -464,17 +705,27 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 	}
 
 	res := &Result{Columns: retCols}
-	for _, inVals := range inputRows {
+	for ri, inVals := range inputRows {
 		fullRow := make([]types.Value, len(td.Columns))
 		provided := make([]bool, len(td.Columns))
+		var defRow []bool
+		if ri < len(isDefaultMask) {
+			defRow = isDefaultMask[ri]
+		}
 		for i, colIdx := range targetCols {
+			if defRow != nil && defRow[i] {
+				continue
+			}
 			fullRow[colIdx] = inVals[i]
 			provided[colIdx] = true
 		}
 
-		// Fill defaults, auto-increment, and validate types + NOT NULL
+		// Fill defaults, auto-increment/identity, and validate types + NOT NULL
 		var lastID int64
 		for i, col := range td.Columns {
+			if col.GeneratedAlways && provided[i] {
+				return nil, fmt.Errorf("cannot insert a non-DEFAULT value into column %q (GENERATED ALWAYS AS IDENTITY)", col.Name)
+			}
 			if !provided[i] || (col.AutoIncrement && fullRow[i].IsNull()) {
 				if col.AutoIncrement {
 					id := td.AllocRowID()
@@ -496,6 +747,13 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 			if col.AutoIncrement && cv.Type == types.TypeInt {
 				td.BumpRowID(cv.Int)
 				lastID = cv.Int
+			}
+		}
+
+		// Enforce PostgreSQL-style CHECK constraints (TRUE or NULL passes; FALSE fails)
+		if len(td.Checks) > 0 {
+			if err := e.validateChecks(td, fullRow); err != nil {
+				return nil, err
 			}
 		}
 
@@ -536,14 +794,22 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 	}
 
 	type boundAssign struct {
-		colIdx int
-		expr   planner.BoundExpr
+		colIdx    int
+		expr      planner.BoundExpr
+		isDefault bool
 	}
 	assigns := make([]boundAssign, len(stmt.Assignments))
 	for i, a := range stmt.Assignments {
 		ci := td.ColIndex(a.Column)
 		if ci < 0 {
 			return nil, fmt.Errorf("unknown column %q in table %s", a.Column, td.Name)
+		}
+		if _, isDef := a.Value.(*sql.DefaultValueExpr); isDef {
+			assigns[i] = boundAssign{colIdx: ci, isDefault: true}
+			continue
+		}
+		if td.Columns[ci].GeneratedAlways {
+			return nil, fmt.Errorf("cannot update column %q (GENERATED ALWAYS AS IDENTITY)", td.Columns[ci].Name)
 		}
 		be, err := pl.BindExprForTable(td, alias, a.Value)
 		if err != nil {
@@ -595,11 +861,23 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 		newRow := make(types.Row, len(tgt.row))
 		copy(newRow, tgt.row)
 		for _, a := range assigns {
-			v, err := executor.Eval(a.expr, tgt.row, execCtx)
-			if err != nil {
-				return nil, err
-			}
 			col := td.Columns[a.colIdx]
+			var v types.Value
+			if a.isDefault {
+				if col.AutoIncrement {
+					v = types.IntValue(td.AllocRowID())
+				} else if col.HasDefault {
+					v = col.DefaultVal
+				} else {
+					v = types.NullValue()
+				}
+			} else {
+				var err error
+				v, err = executor.Eval(a.expr, tgt.row, execCtx)
+				if err != nil {
+					return nil, err
+				}
+			}
 			cv, err := coerceColVal(v, col.Type, col.NotNull)
 			if err != nil {
 				return nil, fmt.Errorf("column %s: %w", col.Name, err)
@@ -607,6 +885,13 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 			newRow[a.colIdx] = cv
 			if col.AutoIncrement && cv.Type == types.TypeInt {
 				td.BumpRowID(cv.Int)
+			}
+		}
+
+		// Enforce PostgreSQL-style CHECK constraints on updated row
+		if len(td.Checks) > 0 {
+			if err := e.validateChecks(td, newRow); err != nil {
+				return nil, err
 			}
 		}
 
@@ -1046,4 +1331,185 @@ func evalStaticExpr(e sql.Expr) (types.Value, error) {
 	default:
 		return types.NullValue(), fmt.Errorf("DEFAULT expression must be a constant literal")
 	}
+}
+
+// --- Compiled PostgreSQL-style CHECK Constraint Evaluation ---
+
+func (e *Engine) getCompiledChecks(td *catalog.TableDef) ([]compiledCheck, error) {
+	if len(td.Checks) == 0 {
+		return nil, nil
+	}
+	ver := e.cat.SchemaVersion()
+	e.checkCacheMu.RLock()
+	cached, ok := e.checkCache[td.ID]
+	e.checkCacheMu.RUnlock()
+	if ok && cached.schemaVer == ver {
+		return cached.checks, nil
+	}
+
+	pl := planner.New(e.cat)
+	compiled := make([]compiledCheck, len(td.Checks))
+	for i, chk := range td.Checks {
+		astExpr, err := sql.ParseExpr(chk.ExprSQL)
+		if err != nil {
+			return nil, fmt.Errorf("compile CHECK %q: %w", chk.Name, err)
+		}
+		be, err := pl.BindExprForTable(td, td.Name, astExpr)
+		if err != nil {
+			return nil, fmt.Errorf("bind CHECK %q: %w", chk.Name, err)
+		}
+		compiled[i] = compiledCheck{name: chk.Name, expr: be}
+	}
+
+	e.checkCacheMu.Lock()
+	e.checkCache[td.ID] = cachedChecks{schemaVer: ver, checks: compiled}
+	e.checkCacheMu.Unlock()
+	return compiled, nil
+}
+
+// validateChecks enforces PostgreSQL CHECK semantics:
+// TRUE or NULL (UNKNOWN) passes; explicit FALSE fails.
+func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row) error {
+	checks, err := e.getCompiledChecks(td)
+	if err != nil {
+		return err
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	evalCtx := executor.NewExecCtx(context.Background(), nil, e, nil)
+	for _, cc := range checks {
+		if err := evalSingleCheck(td.Name, cc.name, cc.expr, row, evalCtx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func evalSingleCheck(tableName, checkName string, expr planner.BoundExpr, row types.Row, ctx *executor.ExecCtx) error {
+	val, err := executor.Eval(expr, row, ctx)
+	if err != nil {
+		return fmt.Errorf("CHECK constraint %q on table %s failed: %w", checkName, tableName, err)
+	}
+	if val.IsNull() {
+		// PostgreSQL / SQL standard: CHECK passes on UNKNOWN (NULL)
+		return nil
+	}
+	switch val.Type {
+	case types.TypeBool:
+		if !val.AsBool() {
+			return fmt.Errorf("new row for relation %q violates CHECK constraint %q", tableName, checkName)
+		}
+	case types.TypeInt:
+		if val.Int == 0 {
+			return fmt.Errorf("new row for relation %q violates CHECK constraint %q", tableName, checkName)
+		}
+	default:
+		return fmt.Errorf("CHECK constraint %q on table %s must evaluate to boolean, got %s", checkName, tableName, val.Type)
+	}
+	return nil
+}
+
+func (e *Engine) validateCheckAgainstExistingRows(scanTD, evalTD *catalog.TableDef, checkName string, bound planner.BoundExpr) error {
+	allCols := make([]int, len(evalTD.Columns))
+	for i := range allCols {
+		allCols[i] = i
+	}
+	// Scan using evalTD (supports newly added column with default value when called from ALTER ADD COLUMN)
+	tree, ok := e.cat.GetTableTree(scanTD.ID)
+	if !ok {
+		return nil
+	}
+	_ = tree
+
+	tx := e.BeginTx(true)
+	defer e.txMgr.Finish(tx, true)
+
+	scanCols := make([]int, len(scanTD.Columns))
+	for i := range scanCols {
+		scanCols[i] = i
+	}
+	it, err := e.ScanTable(tx, scanTD, nil, nil, false, false, scanCols, false)
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+
+	evalCtx := executor.NewExecCtx(context.Background(), tx, e, nil)
+	var entries []executor.ScanEntry
+	for {
+		entries, err = it.NextBatch(entries, 256)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, ent := range entries {
+			row := ent.Row
+			if len(evalTD.Columns) > len(scanTD.Columns) {
+				ext := make(types.Row, len(evalTD.Columns))
+				copy(ext, row)
+				for i := len(scanTD.Columns); i < len(evalTD.Columns); i++ {
+					if evalTD.Columns[i].HasDefault {
+						ext[i] = evalTD.Columns[i].DefaultVal
+					} else {
+						ext[i] = types.NullValue()
+					}
+				}
+				row = ext
+			}
+			if err := evalSingleCheck(evalTD.Name, checkName, bound, row, evalCtx); err != nil {
+				return fmt.Errorf("existing row violates new CHECK constraint %q: %w", checkName, err)
+			}
+		}
+	}
+	return nil
+}
+
+func exprContainsSubquery(e sql.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *sql.SubqueryExpr, *sql.ExistsExpr:
+		return true
+	case *sql.InExpr:
+		if x.Subquery != nil || exprContainsSubquery(x.Expr) {
+			return true
+		}
+		for _, item := range x.List {
+			if exprContainsSubquery(item) {
+				return true
+			}
+		}
+	case *sql.UnaryExpr:
+		return exprContainsSubquery(x.Expr)
+	case *sql.BinaryExpr:
+		return exprContainsSubquery(x.Left) || exprContainsSubquery(x.Right)
+	case *sql.IsNullExpr:
+		return exprContainsSubquery(x.Expr)
+	case *sql.BetweenExpr:
+		return exprContainsSubquery(x.Expr) || exprContainsSubquery(x.Low) || exprContainsSubquery(x.High)
+	case *sql.LikeExpr:
+		return exprContainsSubquery(x.Expr) || exprContainsSubquery(x.Pattern)
+	case *sql.CastExpr:
+		return exprContainsSubquery(x.Expr)
+	case *sql.CaseExpr:
+		if exprContainsSubquery(x.Operand) || exprContainsSubquery(x.Else) {
+			return true
+		}
+		for _, w := range x.Whens {
+			if exprContainsSubquery(w.When) || exprContainsSubquery(w.Then) {
+				return true
+			}
+		}
+	case *sql.CallExpr:
+		for _, a := range x.Args {
+			if exprContainsSubquery(a) {
+				return true
+			}
+		}
+	}
+	return false
 }

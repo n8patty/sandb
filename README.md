@@ -25,7 +25,7 @@ A high-performance, ACID-compliant relational database written in pure Go (**Go 
 
 - **SQL Frontend & Cost-Based Optimizer (`internal/sql`, `internal/planner`, `internal/executor`)**
   - Hand-written SQL lexer and recursive-descent + Pratt expression parser.
-  - Full DDL (`CREATE/DROP TABLE`, `CREATE/DROP [UNIQUE] INDEX`, `ALTER TABLE ADD COLUMN / RENAME TO`), DML (`INSERT ... VALUES/SELECT/RETURNING`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`), and DQL (`WITH` CTEs, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, correlated `EXISTS`/`IN`/scalar subqueries, `CASE`, `CAST`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`).
+  - Full DDL (`CREATE/DROP TABLE`, `CREATE/DROP [UNIQUE] INDEX`, `ALTER TABLE ADD COLUMN / ADD CONSTRAINT / DROP CONSTRAINT / RENAME TO`), constraints (**auto-incrementing primary keys** via `AUTO_INCREMENT`, `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, and `GENERATED ALWAYS|BY DEFAULT AS IDENTITY`; single & composite named **`UNIQUE`** constraints; inline & multi-column PostgreSQL-style **`CHECK`** constraints with 3-valued `NULL` semantics), DML (`INSERT ... VALUES/SELECT/RETURNING`, `VALUES (DEFAULT, ...)`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`), and DQL (`WITH` CTEs, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, correlated `EXISTS`/`IN`/scalar subqueries, `CASE`, `CAST`, `EXPLAIN [ANALYZE]`, `ANALYZE`, `VACUUM`, `CHECKPOINT`, `SHOW TABLES/INDEXES/CONSTRAINTS`).
   - **Cost-Based Optimizer**: Constant folding, predicate pushdown, column projection pushdown (late materialization), Primary Key point lookups & range scans, Secondary & **Covering Index** scans, index-ordered `ORDER BY` sort elimination, **Hash Join** (automatic build-side selection), **Index Nested Loop Join**, **Top-N Heap Sort** (`O(N log K)`), and thread-safe immutable query plan caching.
   - **Batched Pull Executor** (256-row batches) with compact 32-byte unboxed `Value` representation and zero-map integer-indexed column evaluation.
 
@@ -48,10 +48,12 @@ go build -o sandb ./cmd/sandb
 ```
 ```sql
 CREATE TABLE users (
-    id INTEGER PRIMARY KEY AUTO_INCREMENT,
-    email TEXT NOT NULL UNIQUE,
-    department TEXT NOT NULL,
-    salary DOUBLE PRECISION NOT NULL
+    id BIGSERIAL PRIMARY KEY,
+    email TEXT NOT NULL CONSTRAINT uq_users_email UNIQUE CHECK (email LIKE '%@%.%'),
+    department TEXT NOT NULL CHECK (department IN ('eng', 'ops', 'finance')),
+    salary DOUBLE PRECISION NOT NULL CHECK (salary > 0),
+    bonus DOUBLE PRECISION NOT NULL DEFAULT 0,
+    CONSTRAINT chk_bonus_cap CHECK (bonus >= 0 AND bonus <= salary)
 );
 CREATE INDEX idx_dept_salary ON users (department, salary DESC);
 
@@ -59,6 +61,7 @@ INSERT INTO users (email, department, salary)
 VALUES ('alice@corp.io', 'eng', 185000), ('bob@corp.io', 'eng', 165000)
 RETURNING id, email;
 
+SHOW CONSTRAINTS FROM users;
 EXPLAIN SELECT id, salary FROM users WHERE department = 'eng' ORDER BY salary DESC LIMIT 10;
 ```
 

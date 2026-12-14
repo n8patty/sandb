@@ -24,6 +24,19 @@ func Parse(src string) (Stmt, error) {
 	return stmt, nil
 }
 
+// ParseExpr parses a standalone SQL expression (used for persisted CHECK constraints).
+func ParseExpr(src string) (Expr, error) {
+	p := newParser(src)
+	expr, err := p.parseExpr(precLowest)
+	if err != nil {
+		return nil, err
+	}
+	if p.cur.Kind != TokEOF {
+		return nil, p.errorf("unexpected trailing token %q in expression", p.cur.Text)
+	}
+	return expr, nil
+}
+
 // ParseMulti parses one or more semicolon-separated SQL statements.
 func ParseMulti(src string) ([]Stmt, error) {
 	p := newParser(src)
@@ -172,7 +185,20 @@ func (p *parser) parseStmt() (Stmt, error) {
 			}
 			return &ShowIndexesStmt{TableName: tbl}, nil
 		}
-		return nil, p.errorf("expected TABLES or INDEXES after SHOW, got %q", p.cur.Text)
+		if p.cur.Kind == KwCONSTRAINTS {
+			p.advance()
+			var tbl string
+			if p.cur.Kind == KwFROM || p.cur.Kind == KwON {
+				p.advance()
+				var err error
+				tbl, err = p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+			}
+			return &ShowConstraintsStmt{TableName: tbl}, nil
+		}
+		return nil, p.errorf("expected TABLES, INDEXES, or CONSTRAINTS after SHOW, got %q", p.cur.Text)
 	case KwDESCRIBE:
 		p.advance()
 		tbl, err := p.expectIdent()
@@ -230,7 +256,7 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	}
 
 	for {
-		if p.cur.Kind == KwPRIMARY || p.cur.Kind == KwUNIQUE {
+		if p.cur.Kind == KwPRIMARY || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwCHECK || p.cur.Kind == KwCONSTRAINT {
 			tc, err := p.parseTableConstraint()
 			if err != nil {
 				return nil, err
@@ -260,22 +286,69 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 
 func (p *parser) parseTableConstraint() (TableConstraint, error) {
 	var tc TableConstraint
-	if p.cur.Kind == KwPRIMARY {
+	if p.cur.Kind == KwCONSTRAINT {
+		p.advance()
+		cname, err := p.expectIdent()
+		if err != nil {
+			return tc, err
+		}
+		tc.Name = cname
+	}
+	switch p.cur.Kind {
+	case KwPRIMARY:
 		p.advance()
 		if _, err := p.expect(KwKEY); err != nil {
 			return tc, err
 		}
 		tc.IsPrimaryKey = true
-	} else if p.cur.Kind == KwUNIQUE {
+		cols, err := p.parseIdentList()
+		if err != nil {
+			return tc, err
+		}
+		tc.Columns = cols
+		return tc, nil
+	case KwUNIQUE:
 		p.advance()
 		tc.IsUnique = true
+		cols, err := p.parseIdentList()
+		if err != nil {
+			return tc, err
+		}
+		tc.Columns = cols
+		return tc, nil
+	case KwCHECK:
+		chk, err := p.parseCheckClause(tc.Name)
+		if err != nil {
+			return tc, err
+		}
+		tc.IsCheck = true
+		tc.Check = chk
+		return tc, nil
+	default:
+		return tc, p.errorf("expected PRIMARY KEY, UNIQUE, or CHECK in constraint, got %q", p.cur.Text)
 	}
-	cols, err := p.parseIdentList()
+}
+
+func (p *parser) parseCheckClause(name string) (CheckSpec, error) {
+	p.advance() // CHECK
+	if _, err := p.expect(TokLParen); err != nil {
+		return CheckSpec{}, err
+	}
+	exprStart := p.cur.Pos
+	expr, err := p.parseExpr(precLowest)
 	if err != nil {
-		return tc, err
+		return CheckSpec{}, err
 	}
-	tc.Columns = cols
-	return tc, nil
+	exprEnd := p.cur.Pos
+	if _, err := p.expect(TokRParen); err != nil {
+		return CheckSpec{}, err
+	}
+	raw := ""
+	src := p.lex.Source()
+	if exprStart >= 0 && exprEnd >= exprStart && exprEnd <= len(src) {
+		raw = strings.TrimSpace(src[exprStart:exprEnd])
+	}
+	return CheckSpec{Name: name, Expr: expr, ExprSQL: raw}, nil
 }
 
 func (p *parser) parseColumnSpec() (ColumnSpec, error) {
@@ -283,14 +356,27 @@ func (p *parser) parseColumnSpec() (ColumnSpec, error) {
 	if err != nil {
 		return ColumnSpec{}, err
 	}
-	dt, err := p.parseDataType()
+	dt, isSerial, err := p.parseDataTypeWithSerial()
 	if err != nil {
 		return ColumnSpec{}, err
 	}
-	cs := ColumnSpec{Name: colName, Type: dt}
+	cs := ColumnSpec{
+		Name:          colName,
+		Type:          dt,
+		AutoIncrement: isSerial,
+		NotNull:       isSerial,
+	}
 
-	// Parse column constraints in any order
+	// Parse column constraints in any order (including PostgreSQL CONSTRAINT name ..., CHECK (...), GENERATED ... AS IDENTITY)
 	for {
+		var pendingName string
+		if p.cur.Kind == KwCONSTRAINT {
+			p.advance()
+			pendingName, err = p.expectIdent()
+			if err != nil {
+				return cs, err
+			}
+		}
 		switch p.cur.Kind {
 		case KwPRIMARY:
 			p.advance()
@@ -310,9 +396,39 @@ func (p *parser) parseColumnSpec() (ColumnSpec, error) {
 		case KwUNIQUE:
 			p.advance()
 			cs.Unique = true
+			if pendingName != "" {
+				cs.UniqueName = pendingName
+			}
 		case KwAUTO_INCREMENT:
 			p.advance()
 			cs.AutoIncrement = true
+		case KwGENERATED:
+			p.advance()
+			if p.cur.Kind == KwALWAYS {
+				p.advance()
+				cs.GeneratedAlways = true
+			} else if p.cur.Kind == KwBY {
+				p.advance()
+				if _, err := p.expect(KwDEFAULT); err != nil {
+					return cs, err
+				}
+			} else {
+				return cs, p.errorf("expected ALWAYS or BY DEFAULT after GENERATED, got %q", p.cur.Text)
+			}
+			if _, err := p.expect(KwAS); err != nil {
+				return cs, err
+			}
+			if _, err := p.expect(KwIDENTITY); err != nil {
+				return cs, err
+			}
+			cs.AutoIncrement = true
+			cs.NotNull = true
+		case KwCHECK:
+			chk, err := p.parseCheckClause(pendingName)
+			if err != nil {
+				return cs, err
+			}
+			cs.Checks = append(cs.Checks, chk)
 		case KwDEFAULT:
 			p.advance()
 			defExpr, err := p.parseExpr(precLowest)
@@ -321,16 +437,25 @@ func (p *parser) parseColumnSpec() (ColumnSpec, error) {
 			}
 			cs.DefaultExpr = defExpr
 		default:
+			if pendingName != "" {
+				return cs, p.errorf("expected constraint type after CONSTRAINT %q, got %q", pendingName, p.cur.Text)
+			}
 			return cs, nil
 		}
 	}
 }
 
 func (p *parser) parseDataType() (types.DataType, error) {
+	dt, _, err := p.parseDataTypeWithSerial()
+	return dt, err
+}
+
+func (p *parser) parseDataTypeWithSerial() (types.DataType, bool, error) {
 	if p.cur.Kind != TokIdent {
-		return types.TypeNull, p.errorf("expected data type, got %q", p.cur.Text)
+		return types.TypeNull, false, p.errorf("expected data type, got %q", p.cur.Text)
 	}
 	typeName := strings.ToUpper(p.advance().Text)
+	isSerial := typeName == "SERIAL" || typeName == "BIGSERIAL" || typeName == "SMALLSERIAL"
 	// Handle multi-word SQL types like DOUBLE PRECISION or CHARACTER VARYING
 	if typeName == "DOUBLE" && p.cur.Kind == TokIdent && strings.ToUpper(p.cur.Text) == "PRECISION" {
 		p.advance()
@@ -346,14 +471,14 @@ func (p *parser) parseDataType() (types.DataType, error) {
 			p.advance()
 		}
 		if _, err := p.expect(TokRParen); err != nil {
-			return types.TypeNull, err
+			return types.TypeNull, false, err
 		}
 	}
 	dt, ok := types.ParseDataType(typeName)
 	if !ok {
-		return types.TypeNull, p.errorf("unknown data type %q", typeName)
+		return types.TypeNull, false, p.errorf("unknown data type %q", typeName)
 	}
-	return dt, nil
+	return dt, isSerial, nil
 }
 
 func (p *parser) parseCreateIndex(unique bool) (*CreateIndexStmt, error) {
@@ -468,15 +593,44 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 	switch p.cur.Kind {
 	case KwADD:
 		p.advance()
-		if p.cur.Kind == KwCOLUMN {
-			p.advance()
+		if p.cur.Kind == KwCONSTRAINT || p.cur.Kind == KwCHECK || p.cur.Kind == KwUNIQUE || p.cur.Kind == KwPRIMARY {
+			tc, err := p.parseTableConstraint()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Action = AlterAddConstraint
+			stmt.Constraint = tc
+		} else {
+			if p.cur.Kind == KwCOLUMN {
+				p.advance()
+			}
+			col, err := p.parseColumnSpec()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Action = AlterAddColumn
+			stmt.NewColumn = col
 		}
-		col, err := p.parseColumnSpec()
+	case KwDROP:
+		p.advance()
+		if _, err := p.expect(KwCONSTRAINT); err != nil {
+			return nil, err
+		}
+		ifExists := false
+		if p.cur.Kind == KwIF {
+			p.advance()
+			if _, err := p.expect(KwEXISTS); err != nil {
+				return nil, err
+			}
+			ifExists = true
+		}
+		cname, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
-		stmt.Action = AlterAddColumn
-		stmt.NewColumn = col
+		stmt.Action = AlterDropConstraint
+		stmt.ConstraintName = cname
+		stmt.IfExists = ifExists
 	case KwRENAME:
 		p.advance()
 		if _, err := p.expect(KwTO); err != nil {
@@ -489,7 +643,7 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 		stmt.Action = AlterRenameTable
 		stmt.NewName = newName
 	default:
-		return nil, p.errorf("expected ADD or RENAME in ALTER TABLE, got %q", p.cur.Text)
+		return nil, p.errorf("expected ADD, DROP, or RENAME in ALTER TABLE, got %q", p.cur.Text)
 	}
 	return stmt, nil
 }
@@ -1275,6 +1429,10 @@ func (p *parser) parsePrefix() (Expr, error) {
 	case KwNULL:
 		p.advance()
 		return &LiteralExpr{Val: types.NullValue()}, nil
+
+	case KwDEFAULT:
+		p.advance()
+		return &DefaultValueExpr{}, nil
 
 	case TokParam:
 		p.advance()

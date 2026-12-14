@@ -48,6 +48,16 @@ func DefaultOptions(path string) Options {
 	}
 }
 
+type compiledCheck struct {
+	name string
+	expr planner.BoundExpr
+}
+
+type cachedChecks struct {
+	schemaVer uint64
+	checks    []compiledCheck
+}
+
 // Engine is the core relational database engine integrating Storage, BufferPool, WAL,
 // B+Trees, MVCC Transactions, System Catalog, Query Optimizer, and Batch Executor.
 type Engine struct {
@@ -58,6 +68,9 @@ type Engine struct {
 	cat       *catalog.Catalog
 	txMgr     *txn.Manager
 	planCache *planner.PlanCache
+
+	checkCacheMu sync.RWMutex
+	checkCache   map[uint32]cachedChecks
 
 	meta   storage.MetaState
 	metaMu sync.Mutex
@@ -121,13 +134,14 @@ func Open(opts Options) (*Engine, error) {
 	txMgr := txn.NewManager(max(meta.NextTxID, meta.CheckpointLSN))
 
 	eng := &Engine{
-		opts:      opts,
-		store:     store,
-		bp:        bp,
-		cat:       cat,
-		txMgr:     txMgr,
-		planCache: planner.NewPlanCache(opts.PlanCacheSize),
-		meta:      meta,
+		opts:       opts,
+		store:      store,
+		bp:         bp,
+		cat:        cat,
+		txMgr:      txMgr,
+		planCache:  planner.NewPlanCache(opts.PlanCacheSize),
+		checkCache: make(map[uint32]cachedChecks),
+		meta:       meta,
 	}
 
 	// Phase 2 Recovery: replay committed WAL records with LSN > CheckpointLSN!
@@ -536,12 +550,13 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 				types.TextValue(c.Type.String()),
 				types.BoolValue(!c.NotNull),
 				types.BoolValue(c.PrimaryKey),
+				types.BoolValue(c.AutoIncrement),
 				types.BoolValue(c.Unique),
 				types.TextValue(defStr),
 			}
 		}
 		return &Result{
-			Columns: []string{"column", "type", "nullable", "primary_key", "unique", "default"},
+			Columns: []string{"column", "type", "nullable", "primary_key", "auto_increment", "unique", "default"},
 			Rows:    rows,
 		}, nil
 
@@ -563,6 +578,47 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 			}
 		}
 		return &Result{Columns: []string{"index_name", "table_name", "columns", "unique"}, Rows: rows}, nil
+
+	case *sql.ShowConstraintsStmt:
+		var rows []types.Row
+		tables := e.cat.ListTables()
+		sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
+		for _, td := range tables {
+			if s.TableName != "" && !strings.EqualFold(td.Name, s.TableName) {
+				continue
+			}
+			if !td.HasImplicitRowID && len(td.PKCols) > 0 {
+				pkNames := make([]string, len(td.PKCols))
+				for i, ci := range td.PKCols {
+					pkNames[i] = td.Columns[ci].Name
+				}
+				rows = append(rows, types.Row{
+					types.TextValue(td.Name + "_pkey"),
+					types.TextValue(td.Name),
+					types.TextValue("PRIMARY KEY"),
+					types.TextValue("(" + strings.Join(pkNames, ", ") + ")"),
+				})
+			}
+			for _, idx := range td.Indexes {
+				if idx.Unique {
+					rows = append(rows, types.Row{
+						types.TextValue(idx.Name),
+						types.TextValue(td.Name),
+						types.TextValue("UNIQUE"),
+						types.TextValue("(" + strings.Join(idx.Columns, ", ") + ")"),
+					})
+				}
+			}
+			for _, chk := range td.Checks {
+				rows = append(rows, types.Row{
+					types.TextValue(chk.Name),
+					types.TextValue(td.Name),
+					types.TextValue("CHECK"),
+					types.TextValue("(" + chk.ExprSQL + ")"),
+				})
+			}
+		}
+		return &Result{Columns: []string{"constraint_name", "table_name", "type", "definition"}, Rows: rows}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported statement %T", stmt)

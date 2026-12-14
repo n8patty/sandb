@@ -14,21 +14,32 @@ type Expr interface {
 
 // --- DDL Statements ---
 
+type CheckSpec struct {
+	Name    string
+	Expr    Expr
+	ExprSQL string
+}
+
 type ColumnSpec struct {
-	Name          string
-	Type          types.DataType
-	NotNull       bool
-	PrimaryKey    bool
-	AutoIncrement bool
-	Unique        bool
-	DefaultExpr   Expr
+	Name            string
+	Type            types.DataType
+	NotNull         bool
+	PrimaryKey      bool
+	AutoIncrement   bool
+	GeneratedAlways bool
+	Unique          bool
+	UniqueName      string
+	DefaultExpr     Expr
+	Checks          []CheckSpec
 }
 
 type TableConstraint struct {
 	IsPrimaryKey bool
 	IsUnique     bool
+	IsCheck      bool
 	Name         string
 	Columns      []string
+	Check        CheckSpec
 }
 
 type CreateTableStmt struct {
@@ -74,13 +85,18 @@ type AlterTableAction uint8
 const (
 	AlterAddColumn AlterTableAction = iota
 	AlterRenameTable
+	AlterAddConstraint
+	AlterDropConstraint
 )
 
 type AlterTableStmt struct {
-	TableName string
-	Action    AlterTableAction
-	NewColumn ColumnSpec
-	NewName   string
+	TableName      string
+	Action         AlterTableAction
+	NewColumn      ColumnSpec
+	NewName        string
+	Constraint     TableConstraint
+	ConstraintName string
+	IfExists       bool
 }
 
 func (*AlterTableStmt) stmtNode() {}
@@ -260,13 +276,23 @@ type ShowIndexesStmt struct {
 	TableName string
 }
 
-func (*VacuumStmt) stmtNode()      {}
-func (*CheckpointStmt) stmtNode()  {}
-func (*ShowTablesStmt) stmtNode()  {}
-func (*DescribeStmt) stmtNode()    {}
-func (*ShowIndexesStmt) stmtNode() {}
+type ShowConstraintsStmt struct {
+	TableName string
+}
+
+func (*VacuumStmt) stmtNode()          {}
+func (*CheckpointStmt) stmtNode()      {}
+func (*ShowTablesStmt) stmtNode()      {}
+func (*DescribeStmt) stmtNode()        {}
+func (*ShowIndexesStmt) stmtNode()     {}
+func (*ShowConstraintsStmt) stmtNode() {}
 
 // --- Expressions ---
+
+// DefaultValueExpr represents the SQL DEFAULT keyword inside INSERT VALUES or UPDATE SET.
+type DefaultValueExpr struct{}
+
+func (*DefaultValueExpr) exprNode() {}
 
 type LiteralExpr struct {
 	Val types.Value

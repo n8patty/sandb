@@ -128,7 +128,7 @@ func runREPL(db *sandb.DB, dbPath string) {
 				}
 				return
 			case ".help":
-				fmt.Println("Commands: .tables | .schema <table> | .indexes [table] | .stats | .checkpoint | .vacuum | .quit")
+				fmt.Println("Commands: .tables | .schema <table> | .indexes [table] | .constraints [table] | .stats | .checkpoint | .vacuum | .quit")
 			case ".tables":
 				runAndPrint(db, activeTx, "SHOW TABLES")
 			case ".schema":
@@ -142,6 +142,12 @@ func runREPL(db *sandb.DB, dbPath string) {
 					runAndPrint(db, activeTx, "SHOW INDEXES FROM "+fields[1])
 				} else {
 					runAndPrint(db, activeTx, "SHOW INDEXES")
+				}
+			case ".constraints":
+				if len(fields) >= 2 {
+					runAndPrint(db, activeTx, "SHOW CONSTRAINTS FROM "+fields[1])
+				} else {
+					runAndPrint(db, activeTx, "SHOW CONSTRAINTS")
 				}
 			case ".stats":
 				st := db.Stats()

@@ -120,7 +120,13 @@ const (
 	KwSHOW
 	KwTABLES
 	KwINDEXES
+	KwCONSTRAINTS
 	KwDESCRIBE
+	KwCONSTRAINT
+	KwCHECK
+	KwGENERATED
+	KwALWAYS
+	KwIDENTITY
 )
 
 var keywords = map[string]TokenKind{
@@ -206,7 +212,13 @@ var keywords = map[string]TokenKind{
 	"SHOW":           KwSHOW,
 	"TABLES":         KwTABLES,
 	"INDEXES":        KwINDEXES,
+	"CONSTRAINTS":    KwCONSTRAINTS,
 	"DESCRIBE":       KwDESCRIBE,
+	"CONSTRAINT":     KwCONSTRAINT,
+	"CHECK":          KwCHECK,
+	"GENERATED":      KwGENERATED,
+	"ALWAYS":         KwALWAYS,
+	"IDENTITY":       KwIDENTITY,
 }
 
 // Token is a single lexical unit with source position.
@@ -229,6 +241,10 @@ type Lexer struct {
 
 func NewLexer(src string) *Lexer {
 	return &Lexer{src: src, line: 1, col: 1}
+}
+
+func (l *Lexer) Source() string {
+	return l.src
 }
 
 func (l *Lexer) NextToken() Token {
