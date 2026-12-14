@@ -6,8 +6,8 @@
 #   - Hitachi VSP / RAIDCOM (Arrays, Pools, LDEVs, HTI/VMware V-VOLs, Ports,
 #     Host Groups, Host HBA WWPNs, LUN Mappings, Replication Pairs)
 #   - Cisco MDS SAN Fabrics (Switches, VSANs, FC Ports/Optics, Smart Zones)
-#   - Hitachi NAS / HNAS (Clusters, EVSs, Filesystems, Virtual Volumes/ViVols,
-#     Quotas, CIFS/SMB Shares, NFS Exports)
+#   - Hitachi NAS / HNAS (Clusters, EVSs, Storage Pools/Spans, System Drives,
+#     Filesystems, Virtual Volumes/ViVols, Quotas, CIFS/SMB Shares, NFS Exports)
 #   - Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
 #   - Operations Audit Log
 # Then executes cross-DC operational verification queries.
@@ -88,6 +88,8 @@ INSERT INTO vsp_ldevs (ldev_id, array_id, pool_id, ldev_hex, ldev_dec, ldev_labe
     (10005, 101, 1001, '00:30:00', 12288,'HUR_JNL_01_DC1',       8192.0,  1450.0, 'OPEN-V', 'JOURNAL', 'DISABLED',       NULL,   NULL,       'NORMAL'),
     (10006, 101, 1002, '00:40:00', 16384,'HNAS_DC1_SPAN01_SD0', 65536.0, 48200.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (10007, 101, 1002, '00:40:01', 16385,'HNAS_DC1_SPAN01_SD1', 65536.0, 47900.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
+    (10010, 101, 1002, '00:40:02', 16386,'HNAS_DC1_SPAN02_SD2', 65536.0, 38100.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
+    (10011, 101, 1002, '00:40:03', 16387,'HNAS_DC1_SPAN02_SD3', 65536.0, 37800.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (10008, 101, NULL, '00:00:FF',  255, 'RAIDCOM_CMD_DEV_DC1',     0.05,    0.05,'OPEN-V', 'CMD-DEV', 'DISABLED',       NULL,   NULL,       'NORMAL'),
     (10009, 101, NULL, '00:60:00', 24576,'VMW_VVOL_PE_DC1',         0.01,    0.01,'OPEN-V', 'ALU-PE',  'DISABLED',       NULL,   NULL,       'NORMAL'),
     -- DC1 VSPE1090-DC1-02 LDEVs
@@ -101,6 +103,8 @@ INSERT INTO vsp_ldevs (ldev_id, array_id, pool_id, ldev_hex, ldev_dec, ldev_labe
     (20005, 201, 2001, '00:30:00', 12288,'HUR_JNL_01_DC2',       8192.0,  1410.0, 'OPEN-V', 'JOURNAL', 'DISABLED',       NULL,   NULL,       'NORMAL'),
     (20006, 201, 2002, '00:40:00', 16384,'HNAS_DC2_SPAN01_SD0', 65536.0, 47100.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (20007, 201, 2002, '00:40:01', 16385,'HNAS_DC2_SPAN01_SD1', 65536.0, 46950.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
+    (20010, 201, 2002, '00:40:02', 16386,'HNAS_DC2_SPAN02_SD2', 65536.0, 37400.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
+    (20011, 201, 2002, '00:40:03', 16387,'HNAS_DC2_SPAN02_SD3', 65536.0, 37200.0, 'OPEN-V', 'HNAS-SD', 'COMPRESSION',    NULL,   NULL,       'NORMAL'),
     (20008, 201, NULL, '00:00:FF',  255, 'RAIDCOM_CMD_DEV_DC2',     0.05,    0.05,'OPEN-V', 'CMD-DEV', 'DISABLED',       NULL,   NULL,       'NORMAL'),
     (20009, 201, NULL, '00:60:00', 24576,'VMW_VVOL_PE_DC2',         0.01,    0.01,'OPEN-V', 'ALU-PE',  'DISABLED',       NULL,   NULL,       'NORMAL'),
     -- DC2 VSPE1090-DC2-02 LDEVs
@@ -166,6 +170,8 @@ INSERT INTO vsp_lun_mappings (mapping_id, array_id, hg_id, ldev_id, lun_id, mapp
     (4007, 101, 3003, 10004, 1,   '2025-04-02T09:16:00Z'),
     (4008, 101, 3004, 10006, 0,   '2025-02-18T11:30:00Z'),
     (4009, 101, 3004, 10007, 1,   '2025-02-18T11:32:00Z'),
+    (4019, 101, 3004, 10010, 2,   '2025-02-18T11:34:00Z'),
+    (4020, 101, 3004, 10011, 3,   '2025-02-18T11:36:00Z'),
     (4010, 201, 3005, 20001, 0,   '2025-03-10T14:10:00Z'),
     (4011, 201, 3005, 20002, 1,   '2025-03-10T14:12:00Z'),
     (4012, 201, 3005, 20009, 250, '2026-08-20T10:05:00Z'),
@@ -174,7 +180,9 @@ INSERT INTO vsp_lun_mappings (mapping_id, array_id, hg_id, ldev_id, lun_id, mapp
     (4015, 201, 3007, 20003, 0,   '2025-04-02T09:20:00Z'),
     (4016, 201, 3007, 20004, 1,   '2025-04-02T09:22:00Z'),
     (4017, 201, 3008, 20006, 0,   '2025-02-18T11:45:00Z'),
-    (4018, 201, 3008, 20007, 1,   '2025-02-18T11:47:00Z');
+    (4018, 201, 3008, 20007, 1,   '2025-02-18T11:47:00Z'),
+    (4021, 201, 3008, 20010, 2,   '2025-02-18T11:49:00Z'),
+    (4022, 201, 3008, 20011, 3,   '2025-02-18T11:51:00Z');
 
 INSERT INTO vsp_replication_pairs (pair_id, policy_id, pair_type, copy_group_name, pair_name, pvol_array_id, pvol_ldev_id, svol_array_id, svol_ldev_id, quorum_id, journal_id, fence_level, pair_status, rpo_seconds, last_sync_at) VALUES
     (5001, 10, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds01', 101, 10001, 201, 20001, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
@@ -229,7 +237,7 @@ INSERT INTO mds_zones (zone_id, switch_id, vsan_id, zoneset_name, zone_name, zon
     (6306, 603, 201, 'ZS_DC2_VSAN201_202612', 'SZ_ESX_PROD_DC2_VSP5600_A', 'SMART_ZONE', 'ESX01_DC2_HBA0',   '21:00:00:24:ff:22:aa:01', 'VSP5600_DC2_CL1A', '50:06:0e:80:08:2c:3d:00', TRUE);
 
 -- =============================================================================
--- 5. Hitachi NAS (Clusters, EVSs, Filesystems, ViVols, Quotas, CIFS & NFS Shares)
+-- 5. Hitachi NAS (Clusters, EVSs, Storage Pools, SDs, Filesystems, ViVols, Quotas, CIFS & NFS)
 -- =============================================================================
 INSERT INTO hnas_clusters (cluster_id, dc_id, cluster_name, model, node_count, firmware_version, smu_ip, admin_ip, backing_vsp_array_id, status) VALUES
     (701, 1, 'HNAS5300-DC1-CL01', 'HNAS 5300', 2, '14.8.7824.02', '10.10.40.10', '10.10.40.11', 101, 'ONLINE'),
@@ -241,13 +249,36 @@ INSERT INTO hnas_evs (evs_id, cluster_id, evs_number, evs_name, service_ip, vlan
     (7103, 702, 1, 'EVS_CORP_SMB_DC2', '10.20.41.20', 410, 'CORP.LOCAL', 'SMB3',       'ONLINE'),
     (7104, 702, 2, 'EVS_ENG_NFS_DC2',  '10.20.42.20', 420, NULL,         'NFSv3,NFSv4','ONLINE');
 
-INSERT INTO hnas_spans_filesystems (fs_id, cluster_id, evs_id, span_name, fs_name, capacity_tb, used_tb, dedup_enabled, snapshot_reserve_pct, replication_policy_id, dr_peer_fs_name, status) VALUES
-    (7201, 701, 7101, 'SPAN_DC1_01', 'FS_CORP_HOME_DC1',    80.0, 54.2, TRUE, 10, 14, 'FS_CORP_HOME_DC2',   'MOUNTED'),
-    (7202, 701, 7101, 'SPAN_DC1_01', 'FS_FINANCE_SMB_DC1',  40.0, 28.9, TRUE, 15, 14, 'FS_FINANCE_SMB_DC2', 'MOUNTED'),
-    (7203, 701, 7102, 'SPAN_DC1_01', 'FS_ENG_BUILDS_DC1',  100.0, 71.5, TRUE, 10, 15, 'FS_ENG_BUILDS_DC2',  'MOUNTED'),
-    (7204, 702, 7103, 'SPAN_DC2_01', 'FS_CORP_HOME_DC2',    80.0, 54.1, TRUE, 10, 14, 'FS_CORP_HOME_DC1',   'MOUNTED'),
-    (7205, 702, 7103, 'SPAN_DC2_01', 'FS_FINANCE_SMB_DC2',  40.0, 28.9, TRUE, 15, 14, 'FS_FINANCE_SMB_DC1', 'MOUNTED'),
-    (7206, 702, 7104, 'SPAN_DC2_01', 'FS_ENG_BUILDS_DC2',  100.0, 71.2, TRUE, 10, 15, 'FS_ENG_BUILDS_DC1',  'MOUNTED');
+-- HNAS Storage Pools (Spans)
+INSERT INTO hnas_storage_pools (
+    pool_id, cluster_id, span_name, span_instance_id, backing_vsp_array_id, tier_class,
+    stripe_sets_count, sd_count, chunk_size_mb, capacity_tb, allocated_tb, used_tb, free_tb,
+    hdp_backed, auto_expand_enabled, confinement_status, status
+) VALUES
+    (7151, 701, 'SPAN_DC1_CORP_01', 1, 101, 'TIER0_NVME', 1, 2, 128, 128.0, 120.0, 83.1, 44.9, TRUE, TRUE, 'UNCONFINED', 'HEALTHY'),
+    (7152, 701, 'SPAN_DC1_ENG_02',  2, 101, 'TIER0_NVME', 1, 2, 128, 128.0, 100.0, 71.5, 56.5, TRUE, TRUE, 'UNCONFINED', 'HEALTHY'),
+    (7153, 702, 'SPAN_DC2_CORP_01', 1, 201, 'TIER0_NVME', 1, 2, 128, 128.0, 120.0, 83.0, 45.0, TRUE, TRUE, 'UNCONFINED', 'HEALTHY'),
+    (7154, 702, 'SPAN_DC2_ENG_02',  2, 201, 'TIER0_NVME', 1, 2, 128, 128.0, 100.0, 71.2, 56.8, TRUE, TRUE, 'UNCONFINED', 'HEALTHY');
+
+-- HNAS System Drives mapped from VSP HNAS-SD LDEVs into HNAS Storage Pools
+INSERT INTO hnas_system_drives (sd_id, cluster_id, pool_id, sd_number, vsp_array_id, vsp_ldev_id, stripe_set_index, capacity_gb, access_status, licensed) VALUES
+    (7171, 701, 7151, 0, 101, 10006, 0, 65536.0, 'HEALTHY', TRUE),
+    (7172, 701, 7151, 1, 101, 10007, 0, 65536.0, 'HEALTHY', TRUE),
+    (7173, 701, 7152, 2, 101, 10010, 0, 65536.0, 'HEALTHY', TRUE),
+    (7174, 701, 7152, 3, 101, 10011, 0, 65536.0, 'HEALTHY', TRUE),
+    (7175, 702, 7153, 0, 201, 20006, 0, 65536.0, 'HEALTHY', TRUE),
+    (7176, 702, 7153, 1, 201, 20007, 0, 65536.0, 'HEALTHY', TRUE),
+    (7177, 702, 7154, 2, 201, 20010, 0, 65536.0, 'HEALTHY', TRUE),
+    (7178, 702, 7154, 3, 201, 20011, 0, 65536.0, 'HEALTHY', TRUE);
+
+-- HNAS Filesystems carved from Storage Pools
+INSERT INTO hnas_filesystems (fs_id, cluster_id, evs_id, pool_id, fs_name, capacity_tb, used_tb, block_size_kb, dedup_enabled, worm_enabled, snapshot_reserve_pct, replication_policy_id, dr_peer_fs_name, status) VALUES
+    (7201, 701, 7101, 7151, 'FS_CORP_HOME_DC1',    80.0, 54.2, 32, TRUE, FALSE, 10, 14, 'FS_CORP_HOME_DC2',   'MOUNTED'),
+    (7202, 701, 7101, 7151, 'FS_FINANCE_SMB_DC1',  40.0, 28.9, 32, TRUE, TRUE,  15, 14, 'FS_FINANCE_SMB_DC2', 'MOUNTED'),
+    (7203, 701, 7102, 7152, 'FS_ENG_BUILDS_DC1',  100.0, 71.5, 32, TRUE, FALSE, 10, 15, 'FS_ENG_BUILDS_DC2',  'MOUNTED'),
+    (7204, 702, 7103, 7153, 'FS_CORP_HOME_DC2',    80.0, 54.1, 32, TRUE, FALSE, 10, 14, 'FS_CORP_HOME_DC1',   'MOUNTED'),
+    (7205, 702, 7103, 7153, 'FS_FINANCE_SMB_DC2',  40.0, 28.9, 32, TRUE, TRUE,  15, 14, 'FS_FINANCE_SMB_DC1', 'MOUNTED'),
+    (7206, 702, 7104, 7154, 'FS_ENG_BUILDS_DC2',  100.0, 71.2, 32, TRUE, FALSE, 10, 15, 'FS_ENG_BUILDS_DC1',  'MOUNTED');
 
 -- HNAS Virtual Volumes (ViVols)
 INSERT INTO hnas_virtual_volumes (vvol_id, cluster_id, evs_id, fs_id, vvol_name, root_path, status, created_at) VALUES
@@ -354,9 +385,9 @@ WITH vsp_cap AS (
     FROM vsp_arrays GROUP BY dc_id
 ),
 hnas_cap AS (
-    SELECT c.dc_id, ROUND(SUM(f.used_tb), 1) AS hnas_used_tb
-    FROM hnas_spans_filesystems f
-    JOIN hnas_clusters c ON f.cluster_id = c.cluster_id
+    SELECT c.dc_id, ROUND(SUM(p.used_tb), 1) AS hnas_used_tb
+    FROM hnas_storage_pools p
+    JOIN hnas_clusters c ON p.cluster_id = c.cluster_id
     GROUP BY c.dc_id
 ),
 hcp_cap AS (
@@ -396,41 +427,54 @@ ORDER BY d.dc_id, v.vvol_type, v.ldev_hex;
 "
 
 echo ""
-echo "=== 4. HNAS Quota Alerts (WARNING / SEVERE / EXCEEDED) ==="
+echo "=== 4. HNAS Storage Pools (Spans) & Backing VSP System Drives ==="
+"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
+SELECT d.dc_code, c.cluster_name, sp.span_name, a.array_name AS backing_vsp,
+       sp.sd_count, sp.capacity_tb, sp.allocated_tb, sp.used_tb, sp.free_tb,
+       ROUND((sp.used_tb / sp.capacity_tb) * 100.0, 1) AS used_pct, sp.status
+FROM hnas_storage_pools sp
+JOIN hnas_clusters c ON sp.cluster_id = c.cluster_id
+JOIN vsp_arrays    a ON sp.backing_vsp_array_id = a.array_id
+JOIN datacenters   d ON c.dc_id = d.dc_id
+ORDER BY d.dc_id, sp.span_name;
+"
+
+echo ""
+echo "=== 5. HNAS Quota Alerts (WARNING / SEVERE / EXCEEDED) ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
 SELECT d.dc_code, c.cluster_name, f.fs_name, q.quota_type, q.target_name,
        q.used_gb, q.usage_limit_gb,
        ROUND((q.used_gb / q.usage_limit_gb) * 100.0, 1) AS used_pct,
        q.status
 FROM hnas_quotas q
-JOIN hnas_spans_filesystems f ON q.fs_id = f.fs_id
-JOIN hnas_clusters c          ON q.cluster_id = c.cluster_id
-JOIN datacenters   d          ON c.dc_id = d.dc_id
+JOIN hnas_filesystems f ON q.fs_id = f.fs_id
+JOIN hnas_clusters    c ON q.cluster_id = c.cluster_id
+JOIN datacenters      d ON c.dc_id = d.dc_id
 WHERE q.status != 'OK'
 ORDER BY used_pct DESC;
 "
 
 echo ""
-echo "=== 5. HNAS CIFS Shares & NFS Exports Inventory ==="
+echo "=== 6. HNAS CIFS Shares & NFS Exports Inventory ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
 SELECT d.dc_code, 'CIFS' AS proto, e.evs_name, f.fs_name, s.share_name AS name, s.fs_path AS path, s.smb_encryption AS sec_or_enc
 FROM hnas_cifs_shares s
-JOIN hnas_evs e               ON s.evs_id = e.evs_id
-JOIN hnas_spans_filesystems f ON s.fs_id = f.fs_id
-JOIN hnas_clusters c          ON s.cluster_id = c.cluster_id
-JOIN datacenters d            ON c.dc_id = d.dc_id
+JOIN hnas_evs         e ON s.evs_id = e.evs_id
+JOIN hnas_filesystems f ON s.fs_id = f.fs_id
+JOIN hnas_clusters    c ON s.cluster_id = c.cluster_id
+JOIN datacenters      d ON c.dc_id = d.dc_id
 UNION ALL
 SELECT d.dc_code, 'NFS' AS proto, e.evs_name, f.fs_name, x.export_name AS name, x.export_path AS path, x.security_flavors AS sec_or_enc
 FROM hnas_nfs_exports x
-JOIN hnas_evs e               ON x.evs_id = e.evs_id
-JOIN hnas_spans_filesystems f ON x.fs_id = f.fs_id
-JOIN hnas_clusters c          ON x.cluster_id = c.cluster_id
-JOIN datacenters d            ON c.dc_id = d.dc_id
+JOIN hnas_evs         e ON x.evs_id = e.evs_id
+JOIN hnas_filesystems f ON x.fs_id = f.fs_id
+JOIN hnas_clusters    c ON x.cluster_id = c.cluster_id
+JOIN datacenters      d ON c.dc_id = d.dc_id
 ORDER BY dc_code, proto, name;
 "
 
 echo ""
-echo "=== 6. Cisco MDS Ports with CRC Errors or Low Rx Optical Power (< -6.0 dBm) ==="
+echo "=== 7. Cisco MDS Ports with CRC Errors or Low Rx Optical Power (< -6.0 dBm) ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
 SELECT d.dc_code, s.switch_name, p.interface_name, p.device_alias,
        p.rx_power_dbm, p.crc_errors, p.link_resets

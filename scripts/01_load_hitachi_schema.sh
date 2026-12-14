@@ -5,8 +5,8 @@
 #   - Hitachi VSP / RAIDCOM / HORCM (Arrays, Pools, LDEVs, V-VOLs/HTI/VMware vVols,
 #     FC Ports, Host Groups, Host HBA WWPNs, LUN Mappings, GAD/HUR Replication Pairs)
 #   - Cisco MDS SAN Fabrics (Switches, VSANs, FC Ports/Optics, Smart Zones)
-#   - Hitachi NAS / HNAS (Clusters, EVSs, Spans/Filesystems, Virtual Volumes/ViVols,
-#     Quotas, CIFS/SMB Shares, NFS Exports)
+#   - Hitachi NAS / HNAS (Clusters, EVSs, Storage Pools/Spans, System Drives,
+#     Filesystems, Virtual Volumes/ViVols, Quotas, CIFS/SMB Shares, NFS Exports)
 #   - Hitachi Content Platform (HCP) Classic (Clusters, Tenants, Namespaces)
 #   - Unified Cross-DC Replication Policies & Operations Change Log
 #
@@ -300,7 +300,7 @@ CREATE INDEX IF NOT EXISTS idx_mds_zones_sw_vsan ON mds_zones (switch_id, vsan_i
 CREATE INDEX IF NOT EXISTS idx_mds_zones_target ON mds_zones (target_wwpn);
 
 -- =============================================================================
--- 5. Hitachi NAS Platform (Clusters, EVSs, Filesystems, ViVols, Quotas, CIFS, NFS)
+-- 5. Hitachi NAS Platform (Clusters, EVSs, Storage Pools, SDs, Filesystems, ViVols, Quotas, CIFS, NFS)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS hnas_clusters (
@@ -330,22 +330,66 @@ CREATE TABLE IF NOT EXISTS hnas_evs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_evs_cl_num ON hnas_evs (cluster_id, evs_number);
 
-CREATE TABLE IF NOT EXISTS hnas_spans_filesystems (
+-- HNAS Storage Pools (Spans: span-list)
+CREATE TABLE IF NOT EXISTS hnas_storage_pools (
+    pool_id              INTEGER PRIMARY KEY,
+    cluster_id           INTEGER NOT NULL,
+    span_name            TEXT NOT NULL,
+    span_instance_id     INTEGER NOT NULL,
+    backing_vsp_array_id INTEGER NOT NULL,
+    tier_class           TEXT NOT NULL,
+    stripe_sets_count    INTEGER NOT NULL DEFAULT 1,
+    sd_count             INTEGER NOT NULL,
+    chunk_size_mb        INTEGER NOT NULL DEFAULT 128,
+    capacity_tb          DOUBLE PRECISION NOT NULL,
+    allocated_tb         DOUBLE PRECISION NOT NULL,
+    used_tb              DOUBLE PRECISION NOT NULL,
+    free_tb              DOUBLE PRECISION NOT NULL,
+    hdp_backed           BOOLEAN NOT NULL DEFAULT TRUE,
+    auto_expand_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+    confinement_status   TEXT NOT NULL DEFAULT 'UNCONFINED',
+    status               TEXT NOT NULL DEFAULT 'HEALTHY'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_pools_cl_name ON hnas_storage_pools (cluster_id, span_name);
+CREATE INDEX IF NOT EXISTS idx_hnas_pools_vsp ON hnas_storage_pools (backing_vsp_array_id);
+
+-- HNAS System Drives (SDs: sd-list, linking HNAS Storage Pools to backing VSP LDEVs)
+CREATE TABLE IF NOT EXISTS hnas_system_drives (
+    sd_id            INTEGER PRIMARY KEY,
+    cluster_id       INTEGER NOT NULL,
+    pool_id          INTEGER NOT NULL,
+    sd_number        INTEGER NOT NULL,
+    vsp_array_id     INTEGER NOT NULL,
+    vsp_ldev_id      INTEGER NOT NULL,
+    stripe_set_index INTEGER NOT NULL DEFAULT 0,
+    capacity_gb      DOUBLE PRECISION NOT NULL,
+    access_status    TEXT NOT NULL DEFAULT 'HEALTHY',
+    licensed         BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hnas_sd_cl_num ON hnas_system_drives (cluster_id, sd_number);
+CREATE INDEX IF NOT EXISTS idx_hnas_sd_pool ON hnas_system_drives (pool_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_sd_ldev ON hnas_system_drives (vsp_ldev_id);
+
+-- HNAS Filesystems carved from HNAS Storage Pools (Spans)
+CREATE TABLE IF NOT EXISTS hnas_filesystems (
     fs_id                 INTEGER PRIMARY KEY,
     cluster_id            INTEGER NOT NULL,
     evs_id                INTEGER NOT NULL,
-    span_name             TEXT NOT NULL,
+    pool_id               INTEGER NOT NULL,
     fs_name               TEXT NOT NULL UNIQUE,
     capacity_tb           DOUBLE PRECISION NOT NULL,
     used_tb               DOUBLE PRECISION NOT NULL,
+    block_size_kb         INTEGER NOT NULL DEFAULT 32,
     dedup_enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    worm_enabled          BOOLEAN NOT NULL DEFAULT FALSE,
     snapshot_reserve_pct  INTEGER NOT NULL DEFAULT 10,
     replication_policy_id INTEGER,
     dr_peer_fs_name       TEXT,
     status                TEXT NOT NULL DEFAULT 'MOUNTED'
 );
-CREATE INDEX IF NOT EXISTS idx_hnas_fs_cluster ON hnas_spans_filesystems (cluster_id, evs_id);
-CREATE INDEX IF NOT EXISTS idx_hnas_fs_policy ON hnas_spans_filesystems (replication_policy_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_fs_cluster ON hnas_filesystems (cluster_id, evs_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_fs_pool ON hnas_filesystems (pool_id);
+CREATE INDEX IF NOT EXISTS idx_hnas_fs_policy ON hnas_filesystems (replication_policy_id);
 
 -- HNAS Virtual Volumes (ViVols / V-VOLs)
 CREATE TABLE IF NOT EXISTS hnas_virtual_volumes (
