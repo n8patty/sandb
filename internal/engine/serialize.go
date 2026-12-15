@@ -242,7 +242,7 @@ func appendJSONValue(dst []byte, v types.Value) []byte {
 		dst = append(dst, encoded...)
 		return append(dst, '"')
 	case types.TypeTimestamp:
-		ts := time.Unix(0, v.Int).UTC().Format(time.RFC3339Nano)
+		ts := time.Unix(0, v.Int).UTC().Format("2006-01-02T15:04:05.999999999")
 		dst = append(dst, '"')
 		dst = append(dst, ts...)
 		return append(dst, '"')

@@ -258,7 +258,7 @@ func (v Value) String() string {
 	case TypeBlob:
 		return fmt.Sprintf("\\x%x", []byte(v.Str))
 	case TypeTimestamp:
-		return time.Unix(0, v.Int).UTC().Format(time.RFC3339Nano)
+		return time.Unix(0, v.Int).UTC().Format("2006-01-02 15:04:05.999999999")
 	case TypeTimestamptz:
 		return v.AsTimeInLoc(time.UTC).Format(time.RFC3339Nano)
 	default:
