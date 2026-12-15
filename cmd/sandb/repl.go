@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"sandb/internal/tui"
 	"sandb/internal/types"
 	"sandb/pkg/sandb"
 )
@@ -32,7 +33,7 @@ const (
 var replDotCommands = []string{
 	".checkpoint", ".clear", ".constraints", ".exit", ".export",
 	".help", ".history", ".indexes", ".mode", ".null",
-	".quit", ".schema", ".stats", ".tables", ".timing", ".vacuum",
+	".quit", ".schema", ".stats", ".tables", ".timing", ".tui", ".vacuum",
 }
 
 var sqlCompletionKeywords = []string{
@@ -59,6 +60,7 @@ var sqlCompletionKeywords = []string{
 }
 
 type replConfig struct {
+	dbPath    string
 	mode      string
 	timing    bool
 	nullDisp  string
@@ -71,6 +73,7 @@ func runREPL(db *sandb.DB, dbPath, initialMode string) {
 	defer ed.SaveHistory()
 
 	cfg := &replConfig{
+		dbPath:    dbPath,
 		mode:      initialMode,
 		timing:    true,
 		nullDisp:  "NULL",
@@ -218,6 +221,11 @@ func handleMetaCommand(db *sandb.DB, activeTx **sandb.Tx, ed *LineEditor, cfg *r
 
 	case ".clear", `\!`:
 		fmt.Print("\x1b[2J\x1b[H")
+
+	case ".tui":
+		if err := tui.Run(db, cfg.dbPath); err != nil {
+			printError(cfg, err.Error())
+		}
 
 	case ".tables", `\dt`:
 		runAndPrintCfg(db, *activeTx, "SHOW TABLES", cfg)

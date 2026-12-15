@@ -1,0 +1,360 @@
+package tui
+
+import (
+	"bytes"
+	"encoding/csv"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"sandb/internal/types"
+	"sandb/pkg/sandb"
+)
+
+func TestScreenDoubleBufferDiffFlush(t *testing.T) {
+	sc := NewScreen(40, 10)
+	th := DefaultTheme()
+
+	sc.Clear(th.Base)
+	sc.DrawBox(0, 0, 40, 10, "Title", "Hint", th.BorderActive, th.TitleActive)
+	sc.DrawText(2, 2, 20, "Hello sandb", th.SynKeyword)
+
+	var b1 bytes.Buffer
+	if err := sc.Flush(&b1); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b1.String(), "\x1b[?2026h") || !strings.Contains(b1.String(), "Hello sandb") {
+		t.Fatalf("expected synchronized output and rendered text in initial flush")
+	}
+
+	// Second flush with zero cell changes must emit only minimal sync markers
+	var b2 bytes.Buffer
+	if err := sc.Flush(&b2); err != nil {
+		t.Fatal(err)
+	}
+	if b2.Len() > 32 {
+		t.Fatalf("expected zero-diff flush to emit <=32 bytes, got %d bytes: %q", b2.Len(), b2.String())
+	}
+
+	// Single cell mutation must emit a tiny diff containing only the changed rune
+	sc.SetCell(5, 5, 'Z', th.ErrorText)
+	var b3 bytes.Buffer
+	if err := sc.Flush(&b3); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b3.String(), "Z") || b3.Len() > 80 {
+		t.Fatalf("expected compact single-cell diff, got %d bytes: %q", b3.Len(), b3.String())
+	}
+}
+
+func TestInputParserKeysAndSGRMouse(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+		want KeyCode
+		r    rune
+	}{
+		{"up", []byte("\x1b[A"), KeyUp, 0},
+		{"ctrl-right", []byte("\x1b[1;5C"), KeyCtrlRight, 0},
+		{"shift-tab", []byte("\x1b[Z"), KeyBackTab, 0},
+		{"f1-ss3", []byte("\x1bOP"), KeyF1, 0},
+		{"f5", []byte("\x1b[15~"), KeyF5, 0},
+		{"f6", []byte("\x1b[17~"), KeyF6, 0},
+		{"f7", []byte("\x1b[18~"), KeyF7, 0},
+		{"ctrl-enter-kitty", []byte("\x1b[13;5u"), KeyCtrlEnter, 0},
+		{"ctrl-enter-xterm", []byte("\x1b[27;5;13~"), KeyCtrlEnter, 0},
+		{"alt-enter", []byte("\x1b\r"), KeyAltEnter, 0},
+		{"alt-2", []byte("\x1b2"), KeyAltDigit, '2'},
+		{"ctrl-e", []byte{5}, KeyCtrlE, 0},
+		{"utf8-rune", []byte("λ"), KeyRune, 'λ'},
+	}
+	for _, tc := range cases {
+		ev, n, needMore := ParseInputEvent(tc.raw)
+		if needMore || n != len(tc.raw) || !ev.IsKey || ev.Key != tc.want || ev.Rune != tc.r {
+			t.Fatalf("%s: got (ev=%+v, n=%d, needMore=%v), want key=%v rune=%q", tc.name, ev, n, needMore, tc.want, tc.r)
+		}
+	}
+
+	// Standalone ESC should request more bytes first
+	_, _, needMore := ParseInputEvent([]byte{0x1b})
+	if !needMore {
+		t.Fatalf("expected standalone ESC to signal needMore=true")
+	}
+
+	// SGR Mouse click & wheel
+	ev, n, needMore := ParseInputEvent([]byte("\x1b[<0;15;8M"))
+	if needMore || n == 0 || !ev.IsMouse || ev.MouseBtn != MouseLeft || ev.MouseAction != MousePress || ev.MouseX != 14 || ev.MouseY != 7 {
+		t.Fatalf("SGR left click parse mismatch: %+v n=%d", ev, n)
+	}
+	ev, _, _ = ParseInputEvent([]byte("\x1b[<65;10;5M"))
+	if !ev.IsMouse || ev.MouseBtn != MouseWheelDown {
+		t.Fatalf("SGR wheel down parse mismatch: %+v", ev)
+	}
+
+	// Bracketed paste through InputReader
+	pasteInput := "\x1b[200~SELECT 1,\n       2;\x1b[201~"
+	ir := NewInputReader(strings.NewReader(pasteInput))
+	defer ir.Close()
+	select {
+	case pev := <-ir.Events():
+		if !pev.IsPaste || pev.PasteText != "SELECT 1,\n       2;" {
+			t.Fatalf("bracketed paste mismatch: %+v", pev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for bracketed paste event")
+	}
+}
+
+func TestSQLEditorHighlightUndoAndSchemaAutocomplete(t *testing.T) {
+	ed := NewSQLEditor("SELECT s.site_")
+	tables := []TableMeta{
+		{
+			Name: "site",
+			Columns: []ColumnMeta{
+				{Name: "site_id", Type: "INTEGER", PK: true},
+				{Name: "site_code", Type: "TEXT", Unique: true},
+				{Name: "timezone", Type: "TEXT"},
+			},
+		},
+	}
+
+	// Add FROM site s on line 2, then move cursor back to end of line 1 and trigger alias-aware completion!
+	ed.InsertNewline()
+	ed.InsertText("FROM site s")
+	ed.row = 0
+	ed.col = len(ed.lines[0])
+	ed.TriggerCompletion(tables)
+	if !ed.compOpen || len(ed.compItems) != 2 {
+		t.Fatalf("expected 2 alias-resolved completions (site_id, site_code), got open=%v items=%+v", ed.compOpen, ed.compItems)
+	}
+	// Select second item (site_code)
+	ed.compSel = 1
+	ed.AcceptCompletion()
+	if got := string(ed.lines[0]); got != "SELECT s.site_code" {
+		t.Fatalf("expected 'SELECT s.site_code', got %q", got)
+	}
+
+	// Undo restores prior text
+	if !ed.Undo() || string(ed.lines[0]) != "SELECT s.site_" {
+		t.Fatalf("Undo failed, got %q", string(ed.lines[0]))
+	}
+
+	// Syntax highlighting distinguishes keywords, functions, strings, numbers, comments
+	th := DefaultTheme()
+	ln := []rune("SELECT COUNT(*), 'ok', 42 -- note")
+	styles := highlightSQLLine(ln, th)
+	if styles[0] != th.SynKeyword {
+		t.Fatalf("expected SELECT highlighted as keyword")
+	}
+	if styles[7] != th.SynFunc {
+		t.Fatalf("expected COUNT highlighted as function")
+	}
+	if styles[18] != th.SynString {
+		t.Fatalf("expected 'ok' highlighted as string")
+	}
+	if styles[23] != th.SynNumber {
+		t.Fatalf("expected 42 highlighted as number")
+	}
+	if styles[28] != th.SynComment {
+		t.Fatalf("expected -- note highlighted as comment")
+	}
+}
+
+func TestResultGridVirtualScrollSortFilterAndPerformance(t *testing.T) {
+	const totalRows = 50000
+	rows := make([]sandb.Row, totalRows)
+	for i := 0; i < totalRows; i++ {
+		rows[i] = sandb.Row{
+			types.IntValue(int64(i + 1)),
+			types.TextValue(fmt.Sprintf("array-%05d", i)),
+			types.FloatValue(float64((i * 37) % 1000)),
+			types.BoolValue(i%2 == 0),
+		}
+	}
+	res := &sandb.Result{
+		Columns: []string{"id", "array_name", "used_tb", "online"},
+		Rows:    rows,
+	}
+
+	g := NewResultGrid()
+	t0 := time.Now()
+	g.SetResult(res)
+	sc := NewScreen(100, 30)
+	g.Render(sc, DefaultTheme(), 0, 0, 100, 30, true)
+	elapsed := time.Since(t0)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("50k-row virtual grid SetResult+Render too slow: %v", elapsed)
+	}
+	if g.RowCount() != totalRows {
+		t.Fatalf("want %d rows, got %d", totalRows, g.RowCount())
+	}
+
+	// Live filter
+	g.Filter = "array-0042"
+	g.rebuildView()
+	if g.RowCount() != 10 { // array-00420 .. array-00429
+		t.Fatalf("expected 10 filtered rows for 'array-0042', got %d", g.RowCount())
+	}
+
+	// In-place sort DESC on id (col 0)
+	g.ToggleSort(0) // ASC
+	g.ToggleSort(0) // DESC
+	_, firstRow, ok := g.SelectedRowData()
+	if !ok || firstRow[0].AsInt() != 430 {
+		t.Fatalf("expected first DESC filtered row id=430, got %v (ok=%v)", firstRow, ok)
+	}
+
+	// Mouse hit test on header row (after filter bar -> relY = 1)
+	g.Render(sc, DefaultTheme(), 0, 0, 100, 30, true)
+	isHdr, _, colIdx := g.HitTest(g.lastColPos[1].startX+1, 1)
+	if !isHdr || colIdx != 1 {
+		t.Fatalf("expected header hit on col 1, got isHdr=%v colIdx=%d", isHdr, colIdx)
+	}
+}
+
+func TestAppEndToEndWorkflowWithSandb(t *testing.T) {
+	db, err := sandb.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE site (
+			site_id INTEGER PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY,
+			site_code TEXT NOT NULL UNIQUE,
+			timezone TEXT NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE block_array (
+			array_id INTEGER PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY,
+			site_id INTEGER NOT NULL REFERENCES site(site_id),
+			array_name TEXT NOT NULL UNIQUE,
+			usable_tb DOUBLE PRECISION NOT NULL CHECK (usable_tb > 0)
+		);
+		INSERT INTO site (site_id, site_code, timezone) VALUES (1, 'DC1-EAST', 'America/New_York'), (2, 'DC2-WEST', 'America/Phoenix');
+		INSERT INTO block_array (array_id, site_id, array_name, usable_tb) VALUES (101, 1, 'VSP5600-DC1-01', 860.0), (201, 2, 'VSP5600-DC2-01', 860.0);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(db, ":memory:")
+	defer app.sess.Close()
+	app.screen.Resize(120, 36)
+
+	// 1. Verify schema introspection detected both tables & FK badge on block_array.site_id
+	if len(app.schema.Tables) != 2 {
+		t.Fatalf("expected 2 tables in schema sidebar, got %d", len(app.schema.Tables))
+	}
+	foundFK := false
+	for _, tm := range app.schema.Tables {
+		if tm.Name == "block_array" {
+			for _, c := range tm.Columns {
+				if c.Name == "site_id" && c.FK {
+					foundFK = true
+				}
+			}
+		}
+	}
+	if !foundFK {
+		t.Fatalf("expected SchemaTree to detect FK badge on block_array.site_id")
+	}
+
+	// 2. Run SQL query asynchronously via F5 and await completion
+	app.activeTab().Editor.SetText("SELECT a.array_name, s.site_code, s.created_at FROM block_array a JOIN site s ON a.site_id = s.site_id ORDER BY a.array_id;")
+	app.HandleEvent(Event{IsKey: true, Key: KeyF5})
+	select {
+	case qm := <-app.queryDoneCh:
+		app.handleQueryDone(qm)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("query execution timed out")
+	}
+	if app.activeTab().ErrMsg != "" || app.activeTab().Grid.RowCount() != 2 {
+		t.Fatalf("expected 2 result rows, got err=%q rows=%d", app.activeTab().ErrMsg, app.activeTab().Grid.RowCount())
+	}
+
+	// 3. Switch to JSON sub-view, EXPLAIN (F6), and back to Data
+	app.focus = FocusResults
+	app.HandleEvent(Event{IsKey: true, Key: KeyRune, Rune: '3'})
+	if app.activeTab().SubView != SubViewJSON || len(app.activeTab().JSONLines) == 0 {
+		t.Fatalf("expected populated JSON sub-view")
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyF6})
+	select {
+	case qm := <-app.queryDoneCh:
+		app.handleQueryDone(qm)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("EXPLAIN timed out")
+	}
+	if app.activeTab().SubView != SubViewExplain || len(app.activeTab().ExplainLines) == 0 {
+		t.Fatalf("expected EXPLAIN plan lines")
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyRune, Rune: '1'})
+
+	// 4. Open Row Inspector modal, step next row, close
+	app.HandleEvent(Event{IsKey: true, Key: KeyEnter})
+	if app.modal != ModalRowInspect {
+		t.Fatalf("expected Row Inspector modal open")
+	}
+	app.Render()
+	app.HandleEvent(Event{IsKey: true, Key: KeyRight})
+	if app.activeTab().Grid.selRow != 1 {
+		t.Fatalf("expected Row Inspector right arrow to advance to row 1")
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyEsc})
+	if app.modal != ModalNone {
+		t.Fatalf("expected Esc to close modal")
+	}
+
+	// 5. Switch session timezone via F4 modal & verify top bar updates
+	app.HandleEvent(Event{IsKey: true, Key: KeyF4})
+	if app.modal != ModalTimezone {
+		t.Fatalf("expected Timezone modal open")
+	}
+	app.modalInput = "America/Chicago"
+	app.modalSel = 0
+	app.HandleEvent(Event{IsKey: true, Key: KeyEnter})
+	if app.timezone != "America/Chicago" {
+		t.Fatalf("expected timezone America/Chicago, got %q", app.timezone)
+	}
+
+	// 6. Export results to CSV via Export modal
+	outCSV := filepath.Join(t.TempDir(), "arrays.csv")
+	app.HandleEvent(Event{IsKey: true, Key: KeyCtrlS})
+	app.modalSel = 0 // CSV
+	app.modalInput = outCSV
+	app.HandleEvent(Event{IsKey: true, Key: KeyEnter})
+	rawCSV, err := os.ReadFile(outCSV)
+	if err != nil {
+		t.Fatalf("expected exported CSV file: %v", err)
+	}
+	recs, err := csv.NewReader(bytes.NewReader(rawCSV)).ReadAll()
+	if err != nil || len(recs) != 3 || recs[1][0] != "VSP5600-DC1-01" {
+		t.Fatalf("exported CSV mismatch: %v %#v", err, recs)
+	}
+
+	// 7. Create a second query tab (Ctrl-T), start a transaction (BEGIN), verify TX badge & full render
+	app.HandleEvent(Event{IsKey: true, Key: KeyCtrlT})
+	if len(app.tabs) != 2 || app.curTab != 1 {
+		t.Fatalf("expected 2 tabs with tab 1 active")
+	}
+	app.activeTab().Editor.SetText("BEGIN;")
+	app.HandleEvent(Event{IsKey: true, Key: KeyF5})
+	qm := <-app.queryDoneCh
+	app.handleQueryDone(qm)
+	if !app.sess.InTx() {
+		t.Fatalf("expected active transaction in TUI session")
+	}
+	app.Render()
+	var frame bytes.Buffer
+	if err := app.screen.Flush(&frame); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(frame.String(), "TX ACTIVE") || !strings.Contains(frame.String(), "TZ:America/Chicago") {
+		t.Fatalf("expected TX ACTIVE and TZ:America/Chicago badges in rendered frame")
+	}
+}

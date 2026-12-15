@@ -1,0 +1,1469 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"sandb/pkg/sandb"
+)
+
+type FocusPane uint8
+
+const (
+	FocusSidebar FocusPane = iota
+	FocusEditor
+	FocusResults
+)
+
+type SubView uint8
+
+const (
+	SubViewData SubView = iota
+	SubViewExplain
+	SubViewJSON
+)
+
+type rect struct {
+	x, y, w, h int
+}
+
+func (r rect) contains(px, py int) bool {
+	return px >= r.x && px < r.x+r.w && py >= r.y && py < r.y+r.h
+}
+
+type QueryTab struct {
+	Title         string
+	Editor        *SQLEditor
+	Grid          *ResultGrid
+	ExplainLines  []string
+	ExplainScroll int
+	JSONLines     []string
+	JSONScroll    int
+	JSONDirty     bool
+	SubView       SubView
+	StatusMsg     string
+	ErrMsg        string
+	Duration      time.Duration
+}
+
+func newQueryTab(num int, initialSQL string) *QueryTab {
+	return &QueryTab{
+		Title:     fmt.Sprintf("Query %d", num),
+		Editor:    NewSQLEditor(initialSQL),
+		Grid:      NewResultGrid(),
+		JSONDirty: true,
+	}
+}
+
+type queryResultMsg struct {
+	tabIdx    int
+	isExplain bool
+	sql       string
+	res       *sandb.Result
+	err       error
+	dur       time.Duration
+}
+
+// App is the full-screen pure-Go interactive TUI for querying a sandb database.
+type App struct {
+	db     *sandb.DB
+	sess   *sandb.Session
+	dbPath string
+	theme  Theme
+	screen *Screen
+
+	schema *SchemaTree
+	tabs   []*QueryTab
+	curTab int
+	nextID int
+
+	focus        FocusPane
+	showSidebar  bool
+	sidebarW     int
+	editorHeight int
+
+	timezone string
+	history  []string
+	histPath string
+
+	// Async query state
+	running     bool
+	runStart    time.Time
+	runCancel   context.CancelFunc
+	runSpinner  int
+	queryDoneCh chan queryResultMsg
+
+	// Modal state
+	modal       ModalKind
+	modalInput  string
+	modalSel    int
+	modalScroll int
+
+	// Mouse double-click tracking
+	lastClickTime time.Time
+	lastClickX    int
+	lastClickY    int
+
+	// Cached layout rects for mouse hit-testing
+	topBarRect  rect
+	tzBadgeRect rect
+	sidebarRect rect
+	tabBarRect  rect
+	editorRect  rect
+	resSubRect  rect
+	resultsRect rect
+	tabHitSpans []tabHitSpan
+
+	quit bool
+}
+
+type tabHitSpan struct {
+	idx    int
+	startX int
+	endX   int
+}
+
+// NewApp constructs a TUI App bound to db (useful both for live Run and headless unit testing).
+func NewApp(db *sandb.DB, dbPath string) *App {
+	sess := db.NewSession()
+	app := &App{
+		db:           db,
+		sess:         sess,
+		dbPath:       dbPath,
+		theme:        DefaultTheme(),
+		screen:       NewScreen(120, 36),
+		schema:       &SchemaTree{},
+		focus:        FocusEditor,
+		showSidebar:  true,
+		sidebarW:     29,
+		editorHeight: 9,
+		timezone:     "UTC",
+		queryDoneCh:  make(chan queryResultMsg, 4),
+		nextID:       1,
+	}
+
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		app.histPath = filepath.Join(home, ".sandb_history")
+		app.loadHistory()
+	}
+
+	_ = app.schema.Load(sess)
+	app.refreshTimezone()
+
+	defaultSQL := "SHOW TABLES;"
+	if len(app.schema.Tables) > 0 {
+		defaultSQL = fmt.Sprintf("SELECT * FROM %s LIMIT 100;", quoteIdentIfNeeded(app.schema.Tables[0].Name))
+	}
+	app.tabs = []*QueryTab{newQueryTab(1, defaultSQL)}
+	app.nextID = 2
+	return app
+}
+
+// Run launches the interactive full-screen TUI on stdin/stdout until the user quits.
+func Run(db *sandb.DB, dbPath string) error {
+	if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+		return fmt.Errorf("sandb TUI requires an interactive terminal (TTY)")
+	}
+
+	origState, err := makeRaw(os.Stdin)
+	if err != nil {
+		return fmt.Errorf("failed to enable raw terminal mode: %w", err)
+	}
+
+	// Always restore terminal state cleanly even on panic
+	cleanup := func() {
+		_, _ = os.Stdout.WriteString("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l")
+		restoreRaw(os.Stdin, origState)
+	}
+	defer cleanup()
+
+	// Enter alternate screen buffer, hide cursor, enable SGR mouse & bracketed paste
+	_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h")
+
+	app := NewApp(db, dbPath)
+	defer app.sess.Close()
+
+	w, h := getTermSize(os.Stdout)
+	app.screen.Resize(w, h)
+
+	// Automatically preview the first table on launch if tables exist
+	if len(app.schema.Tables) > 0 {
+		app.startQuery(app.activeTab().Editor.Text(), false)
+	}
+
+	ir := NewInputReader(os.Stdin)
+	defer ir.Close()
+
+	resizeCh := make(chan struct{}, 2)
+	stopResize := watchResize(resizeCh)
+	defer stopResize()
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	app.Render()
+	_ = app.screen.Flush(os.Stdout)
+
+	for !app.quit {
+		dirty := false
+		select {
+		case ev, ok := <-ir.Events():
+			if !ok {
+				app.quit = true
+				break
+			}
+			app.HandleEvent(ev)
+			dirty = true
+			// Drain any burst events (fast scrolling/typing) before flushing frame!
+		drain:
+			for !app.quit {
+				select {
+				case nextEv, ok := <-ir.Events():
+					if !ok {
+						app.quit = true
+						break drain
+					}
+					app.HandleEvent(nextEv)
+				default:
+					break drain
+				}
+			}
+
+		case <-resizeCh:
+			nw, nh := getTermSize(os.Stdout)
+			app.screen.Resize(nw, nh)
+			dirty = true
+
+		case qm := <-app.queryDoneCh:
+			app.handleQueryDone(qm)
+			dirty = true
+
+		case <-ticker.C:
+			if app.running {
+				app.runSpinner = (app.runSpinner + 1) % len(spinnerFrames)
+				dirty = true
+			}
+		}
+
+		if dirty && !app.quit {
+			app.Render()
+			_ = app.screen.Flush(os.Stdout)
+		}
+	}
+
+	if app.runCancel != nil {
+		app.runCancel()
+	}
+	return nil
+}
+
+var spinnerFrames = []rune{'⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'}
+
+func (a *App) activeTab() *QueryTab {
+	if a.curTab < 0 || a.curTab >= len(a.tabs) {
+		a.curTab = 0
+	}
+	return a.tabs[a.curTab]
+}
+
+func (a *App) refreshTimezone() {
+	if res, err := a.sess.Query("SHOW TIME ZONE"); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
+		a.timezone = res.Rows[0][0].AsText()
+	}
+}
+
+func (a *App) applyTimezone(tz string) {
+	q := fmt.Sprintf("SET TIME ZONE '%s'", strings.ReplaceAll(tz, "'", "''"))
+	if strings.EqualFold(tz, "LOCAL") || strings.EqualFold(tz, "DEFAULT") {
+		q = "SET TIME ZONE " + strings.ToUpper(tz)
+	}
+	res, err := a.sess.Exec(q)
+	tab := a.activeTab()
+	if err != nil {
+		tab.ErrMsg = err.Error()
+		return
+	}
+	a.refreshTimezone()
+	tab.ErrMsg = ""
+	tab.StatusMsg = res.Message
+}
+
+func (a *App) startQuery(rawSQL string, explainAnalyze bool) {
+	if a.running {
+		return
+	}
+	q := strings.TrimSpace(rawSQL)
+	if q == "" {
+		return
+	}
+	a.appendHistory(q)
+
+	tabIdx := a.curTab
+	execQ := q
+	if explainAnalyze {
+		execQ = "EXPLAIN ANALYZE " + q
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.running = true
+	a.runStart = time.Now()
+	a.runCancel = cancel
+	a.runSpinner = 0
+
+	go func() {
+		t0 := time.Now()
+		res, err := a.sess.ExecContext(ctx, execQ)
+		dur := time.Since(t0)
+		a.queryDoneCh <- queryResultMsg{
+			tabIdx:    tabIdx,
+			isExplain: explainAnalyze,
+			sql:       q,
+			res:       res,
+			err:       err,
+			dur:       dur,
+		}
+	}()
+}
+
+func (a *App) startExplain(rawSQL string, analyze bool) {
+	if a.running {
+		return
+	}
+	q := strings.TrimSpace(rawSQL)
+	if q == "" {
+		return
+	}
+	prefix := "EXPLAIN "
+	if analyze {
+		prefix = "EXPLAIN ANALYZE "
+	}
+	tabIdx := a.curTab
+	ctx, cancel := context.WithCancel(context.Background())
+	a.running = true
+	a.runStart = time.Now()
+	a.runCancel = cancel
+	a.runSpinner = 0
+
+	go func() {
+		t0 := time.Now()
+		res, err := a.sess.ExecContext(ctx, prefix+q)
+		dur := time.Since(t0)
+		a.queryDoneCh <- queryResultMsg{
+			tabIdx:    tabIdx,
+			isExplain: true,
+			sql:       q,
+			res:       res,
+			err:       err,
+			dur:       dur,
+		}
+	}()
+}
+
+func (a *App) handleQueryDone(qm queryResultMsg) {
+	a.running = false
+	if a.runCancel != nil {
+		a.runCancel()
+		a.runCancel = nil
+	}
+	if qm.tabIdx < 0 || qm.tabIdx >= len(a.tabs) {
+		return
+	}
+	tab := a.tabs[qm.tabIdx]
+	tab.Duration = qm.dur
+
+	if qm.err != nil {
+		tab.ErrMsg = qm.err.Error()
+		tab.StatusMsg = ""
+		return
+	}
+	tab.ErrMsg = ""
+
+	if qm.isExplain {
+		var lines []string
+		if qm.res != nil {
+			for _, r := range qm.res.Rows {
+				if len(r) > 0 {
+					lines = append(lines, r[0].AsText())
+				}
+			}
+		}
+		tab.ExplainLines = lines
+		tab.ExplainScroll = 0
+		tab.SubView = SubViewExplain
+		tab.StatusMsg = fmt.Sprintf("EXPLAIN completed in %s", formatDur(qm.dur))
+		return
+	}
+
+	if qm.res != nil && len(qm.res.Columns) > 0 {
+		tab.Grid.SetResult(qm.res)
+		tab.JSONDirty = true
+		tab.JSONLines = nil
+		tab.JSONScroll = 0
+		tab.SubView = SubViewData
+		tab.StatusMsg = fmt.Sprintf("%d rows × %d cols (%s)", len(qm.res.Rows), len(qm.res.Columns), formatDur(qm.dur))
+	} else if qm.res != nil {
+		msg := qm.res.Message
+		if msg == "" {
+			msg = fmt.Sprintf("OK (%d rows affected)", qm.res.RowsAffected)
+		}
+		tab.StatusMsg = fmt.Sprintf("%s (%s)", msg, formatDur(qm.dur))
+	}
+
+	// Refresh schema / timezone on DDL, ANALYZE, SET TIME ZONE, or DML mutating row estimates
+	upper := strings.ToUpper(strings.TrimSpace(qm.sql))
+	if strings.HasPrefix(upper, "CREATE") || strings.HasPrefix(upper, "DROP") ||
+		strings.HasPrefix(upper, "ALTER") || strings.HasPrefix(upper, "ANALYZE") ||
+		strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "UPDATE") ||
+		strings.HasPrefix(upper, "DELETE") || strings.HasPrefix(upper, "COMMIT") ||
+		strings.HasPrefix(upper, "ROLLBACK") {
+		_ = a.schema.Load(a.sess)
+	}
+	if strings.HasPrefix(upper, "SET") {
+		a.refreshTimezone()
+	}
+}
+
+// HandleEvent processes a single keyboard, mouse, or paste event.
+func (a *App) HandleEvent(ev Event) {
+	if ev.IsMouse {
+		a.handleMouse(ev)
+		return
+	}
+	if ev.IsPaste {
+		if a.modal == ModalNone {
+			a.focus = FocusEditor
+			a.activeTab().Editor.InsertText(ev.PasteText)
+		}
+		return
+	}
+	if !ev.IsKey {
+		return
+	}
+
+	// Cancel in-flight query with Ctrl-C or Esc
+	if a.running {
+		if ev.Key == KeyCtrlC || ev.Key == KeyEsc {
+			if a.runCancel != nil {
+				a.runCancel()
+			}
+		} else if ev.Key == KeyCtrlQ {
+			if a.runCancel != nil {
+				a.runCancel()
+			}
+			a.quit = true
+		}
+		return
+	}
+
+	// Active modal intercepts all keys
+	if a.modal != ModalNone {
+		if ev.Key == KeyCtrlQ {
+			a.quit = true
+			return
+		}
+		a.handleModalKey(ev)
+		return
+	}
+
+	// Global shortcuts
+	switch ev.Key {
+	case KeyCtrlQ:
+		a.quit = true
+		return
+	case KeyCtrlC:
+		// If filtering or completing, cancel that first; otherwise quit hint / quit on double Ctrl-C
+		tab := a.activeTab()
+		if tab.Editor.compOpen {
+			tab.Editor.compOpen = false
+			return
+		}
+		if a.schema.Filtering {
+			a.schema.Filtering = false
+			a.schema.Filter = ""
+			a.schema.rebuild()
+			return
+		}
+		if tab.Grid.Filtering {
+			tab.Grid.Filtering = false
+			tab.Grid.Filter = ""
+			tab.Grid.rebuildView()
+			return
+		}
+		a.quit = true
+		return
+	case KeyF1:
+		a.modal = ModalHelp
+		a.modalScroll = 0
+		return
+	case KeyF2, KeyBackTab:
+		a.cycleFocus()
+		return
+	case KeyF4, KeyCtrlG:
+		a.modal = ModalTimezone
+		a.modalInput = ""
+		a.modalSel = 0
+		return
+	case KeyF5, KeyCtrlE, KeyCtrlEnter, KeyAltEnter:
+		a.startQuery(a.activeTab().Editor.Text(), false)
+		return
+	case KeyF6:
+		a.startExplain(a.activeTab().Editor.Text(), false)
+		return
+	case KeyF7:
+		a.startExplain(a.activeTab().Editor.Text(), true)
+		return
+	case KeyCtrlB:
+		a.showSidebar = !a.showSidebar
+		if !a.showSidebar && a.focus == FocusSidebar {
+			a.focus = FocusEditor
+		}
+		return
+	case KeyCtrlL:
+		a.screen.ForceFullRedraw()
+		return
+	case KeyCtrlR, KeyCtrlH:
+		a.modal = ModalHistory
+		a.modalInput = ""
+		a.modalSel = 0
+		return
+	case KeyCtrlS:
+		a.modal = ModalExport
+		a.modalSel = 0
+		a.modalInput = "query_result.csv"
+		return
+	case KeyCtrlT:
+		nt := newQueryTab(a.nextID, "")
+		a.nextID++
+		a.tabs = append(a.tabs, nt)
+		a.curTab = len(a.tabs) - 1
+		a.focus = FocusEditor
+		return
+	case KeyCtrlW:
+		if a.focus == FocusEditor && len(a.tabs) == 1 {
+			a.activeTab().Editor.DeleteWordLeft()
+			return
+		}
+		if len(a.tabs) > 1 && a.focus != FocusEditor {
+			a.tabs = append(a.tabs[:a.curTab], a.tabs[a.curTab+1:]...)
+			if a.curTab >= len(a.tabs) {
+				a.curTab = len(a.tabs) - 1
+			}
+			return
+		}
+	case KeyAltDigit:
+		idx := int(ev.Rune - '1')
+		if idx >= 0 && idx < len(a.tabs) {
+			a.curTab = idx
+		}
+		return
+	}
+
+	// Dispatch to focused pane
+	switch a.focus {
+	case FocusSidebar:
+		a.handleSidebarKey(ev)
+	case FocusEditor:
+		a.handleEditorKey(ev)
+	case FocusResults:
+		a.handleResultsKey(ev)
+	}
+}
+
+func (a *App) cycleFocus() {
+	switch a.focus {
+	case FocusSidebar:
+		a.focus = FocusEditor
+	case FocusEditor:
+		a.activeTab().Editor.compOpen = false
+		a.focus = FocusResults
+	case FocusResults:
+		if a.showSidebar {
+			a.focus = FocusSidebar
+		} else {
+			a.focus = FocusEditor
+		}
+	}
+}
+
+func (a *App) handleSidebarKey(ev Event) {
+	if a.schema.Filtering {
+		switch ev.Key {
+		case KeyEsc:
+			a.schema.Filtering = false
+			a.schema.Filter = ""
+			a.schema.rebuild()
+		case KeyEnter:
+			a.schema.Filtering = false
+		case KeyBackspace:
+			if len(a.schema.Filter) > 0 {
+				r := []rune(a.schema.Filter)
+				a.schema.Filter = string(r[:len(r)-1])
+				a.schema.rebuild()
+			}
+		case KeyUp:
+			a.schema.Move(-1)
+		case KeyDown:
+			a.schema.Move(1)
+		case KeyRune:
+			a.schema.Filter += string(ev.Rune)
+			a.schema.rebuild()
+		}
+		return
+	}
+
+	switch ev.Key {
+	case KeyTab:
+		a.cycleFocus()
+	case KeyUp:
+		a.schema.Move(-1)
+	case KeyDown:
+		a.schema.Move(1)
+	case KeyPgUp:
+		a.schema.Move(-12)
+	case KeyPgDn:
+		a.schema.Move(12)
+	case KeyLeft:
+		a.schema.ExpandSelected(false)
+	case KeyRight:
+		a.schema.ExpandSelected(true)
+	case KeyEnter:
+		if tm, ok := a.schema.SelectedTable(); ok {
+			q := fmt.Sprintf("SELECT * FROM %s LIMIT 500;", quoteIdentIfNeeded(tm.Name))
+			a.activeTab().Editor.SetText(q)
+			a.startQuery(q, false)
+			a.focus = FocusResults
+		}
+	case KeyEsc:
+		if a.schema.Filter != "" {
+			a.schema.Filter = ""
+			a.schema.rebuild()
+		}
+	case KeyRune:
+		switch ev.Rune {
+		case 'j':
+			a.schema.Move(1)
+		case 'k':
+			a.schema.Move(-1)
+		case ' ':
+			a.schema.ToggleExpand()
+		case '/':
+			a.schema.Filtering = true
+		case '[':
+			a.sidebarW = maxInt(18, a.sidebarW-3)
+		case ']':
+			a.sidebarW = minInt(55, a.sidebarW+3)
+		case '?':
+			a.modal = ModalHelp
+			a.modalScroll = 0
+		case 'd':
+			if tm, ok := a.schema.SelectedTable(); ok {
+				q := fmt.Sprintf("DESCRIBE %s;", quoteIdentIfNeeded(tm.Name))
+				a.activeTab().Editor.SetText(q)
+				a.startQuery(q, false)
+			}
+		case 'i':
+			if tm, ok := a.schema.SelectedTable(); ok {
+				q := fmt.Sprintf("SHOW INDEXES FROM %s;", quoteIdentIfNeeded(tm.Name))
+				a.activeTab().Editor.SetText(q)
+				a.startQuery(q, false)
+			}
+		case 'c':
+			if tm, ok := a.schema.SelectedTable(); ok {
+				q := fmt.Sprintf("SHOW CONSTRAINTS FROM %s;", quoteIdentIfNeeded(tm.Name))
+				a.activeTab().Editor.SetText(q)
+				a.startQuery(q, false)
+			}
+		case 's':
+			if tm, ok := a.schema.SelectedTable(); ok {
+				cols := "*"
+				if len(tm.Columns) > 0 && len(tm.Columns) <= 8 {
+					names := make([]string, len(tm.Columns))
+					for i, col := range tm.Columns {
+						names[i] = col.Name
+					}
+					cols = strings.Join(names, ", ")
+				}
+				q := fmt.Sprintf("SELECT %s\nFROM %s\nLIMIT 100;", cols, quoteIdentIfNeeded(tm.Name))
+				a.activeTab().Editor.SetText(q)
+				a.focus = FocusEditor
+			}
+		case 'r':
+			_ = a.schema.Load(a.sess)
+			a.activeTab().StatusMsg = fmt.Sprintf("Refreshed schema (%d tables)", len(a.schema.Tables))
+		}
+	}
+}
+
+func (a *App) handleEditorKey(ev Event) {
+	ed := a.activeTab().Editor
+
+	// Handle open autocomplete popup navigation
+	if ed.compOpen {
+		switch ev.Key {
+		case KeyEsc:
+			ed.compOpen = false
+			return
+		case KeyUp:
+			if ed.compSel > 0 {
+				ed.compSel--
+			} else {
+				ed.compSel = len(ed.compItems) - 1
+			}
+			return
+		case KeyDown:
+			ed.compSel = (ed.compSel + 1) % len(ed.compItems)
+			return
+		case KeyEnter, KeyTab:
+			ed.AcceptCompletion()
+			return
+		default:
+			ed.compOpen = false
+		}
+	}
+
+	switch ev.Key {
+	case KeyTab, KeyCtrlSpace:
+		ed.TriggerCompletion(a.schema.Tables)
+	case KeyEnter:
+		ed.InsertNewline()
+	case KeyBackspace:
+		ed.Backspace()
+	case KeyDelete:
+		ed.Delete()
+	case KeyLeft:
+		ed.MoveLeft()
+	case KeyRight:
+		ed.MoveRight()
+	case KeyCtrlLeft:
+		ed.MoveWordLeft()
+	case KeyCtrlRight:
+		ed.MoveWordRight()
+	case KeyUp:
+		ed.MoveUp()
+	case KeyDown:
+		ed.MoveDown()
+	case KeyHome, KeyCtrlA:
+		ed.MoveHome()
+	case KeyEnd:
+		ed.MoveEnd()
+	case KeyCtrlK:
+		ed.DeleteToEnd()
+	case KeyCtrlU:
+		ed.DeleteToStart()
+	case KeyCtrlW:
+		ed.DeleteWordLeft()
+	case KeyCtrlZ:
+		ed.Undo()
+	case KeyEsc:
+		a.focus = FocusResults
+	case KeyRune:
+		ed.InsertRune(ev.Rune)
+	}
+}
+
+func (a *App) handleResultsKey(ev Event) {
+	tab := a.activeTab()
+	g := tab.Grid
+
+	if g.Filtering {
+		switch ev.Key {
+		case KeyEsc:
+			g.Filtering = false
+			g.Filter = ""
+			g.rebuildView()
+		case KeyEnter:
+			g.Filtering = false
+		case KeyBackspace:
+			if len(g.Filter) > 0 {
+				r := []rune(g.Filter)
+				g.Filter = string(r[:len(r)-1])
+				g.rebuildView()
+			}
+		case KeyUp:
+			g.MoveRow(-1)
+		case KeyDown:
+			g.MoveRow(1)
+		case KeyRune:
+			g.Filter += string(ev.Rune)
+			g.rebuildView()
+		}
+		return
+	}
+
+	// Scrolling for Explain & JSON subviews
+	if tab.SubView == SubViewExplain {
+		switch ev.Key {
+		case KeyTab:
+			a.cycleFocus()
+		case KeyUp:
+			if tab.ExplainScroll > 0 {
+				tab.ExplainScroll--
+			}
+		case KeyDown:
+			tab.ExplainScroll++
+		case KeyPgUp:
+			tab.ExplainScroll = maxInt(0, tab.ExplainScroll-12)
+		case KeyPgDn:
+			tab.ExplainScroll += 12
+		case KeyRune:
+			switch ev.Rune {
+			case '1':
+				tab.SubView = SubViewData
+			case '2':
+				tab.SubView = SubViewExplain
+			case '3':
+				a.switchToJSONView(tab)
+			case 'j':
+				tab.ExplainScroll++
+			case 'k':
+				if tab.ExplainScroll > 0 {
+					tab.ExplainScroll--
+				}
+			case '?':
+				a.modal = ModalHelp
+				a.modalScroll = 0
+			}
+		}
+		return
+	}
+
+	if tab.SubView == SubViewJSON {
+		switch ev.Key {
+		case KeyTab:
+			a.cycleFocus()
+		case KeyUp:
+			if tab.JSONScroll > 0 {
+				tab.JSONScroll--
+			}
+		case KeyDown:
+			tab.JSONScroll++
+		case KeyPgUp:
+			tab.JSONScroll = maxInt(0, tab.JSONScroll-15)
+		case KeyPgDn:
+			tab.JSONScroll += 15
+		case KeyHome:
+			tab.JSONScroll = 0
+		case KeyEnd:
+			tab.JSONScroll = maxInt(0, len(tab.JSONLines)-10)
+		case KeyRune:
+			switch ev.Rune {
+			case '1':
+				tab.SubView = SubViewData
+			case '2':
+				tab.SubView = SubViewExplain
+			case '3':
+				a.switchToJSONView(tab)
+			case 'j':
+				tab.JSONScroll++
+			case 'k':
+				if tab.JSONScroll > 0 {
+					tab.JSONScroll--
+				}
+			case '?':
+				a.modal = ModalHelp
+				a.modalScroll = 0
+			}
+		}
+		return
+	}
+
+	// Data Grid navigation
+	switch ev.Key {
+	case KeyTab:
+		a.cycleFocus()
+	case KeyUp:
+		g.MoveRow(-1)
+	case KeyDown:
+		g.MoveRow(1)
+	case KeyLeft:
+		g.MoveCol(-1)
+	case KeyRight:
+		g.MoveCol(1)
+	case KeyPgUp:
+		g.MoveRow(-maxInt(1, a.resultsRect.h-4))
+	case KeyPgDn:
+		g.MoveRow(maxInt(1, a.resultsRect.h-4))
+	case KeyHome:
+		g.selRow = 0
+		g.scrollRow = 0
+	case KeyEnd:
+		if g.RowCount() > 0 {
+			g.selRow = g.RowCount() - 1
+		}
+	case KeyEnter:
+		if _, _, ok := g.SelectedRowData(); ok {
+			a.modal = ModalRowInspect
+			a.modalScroll = 0
+		}
+	case KeyEsc:
+		if g.Filter != "" {
+			g.Filter = ""
+			g.rebuildView()
+		}
+	case KeyRune:
+		switch ev.Rune {
+		case 'j':
+			g.MoveRow(1)
+		case 'k':
+			g.MoveRow(-1)
+		case 'h':
+			g.MoveCol(-1)
+		case 'l':
+			g.MoveCol(1)
+		case 'g':
+			g.selRow = 0
+			g.scrollRow = 0
+		case 'G':
+			if g.RowCount() > 0 {
+				g.selRow = g.RowCount() - 1
+			}
+		case 'o':
+			g.ToggleSort(g.selCol)
+		case '/':
+			g.Filtering = true
+		case 'v':
+			if _, _, ok := g.SelectedRowData(); ok {
+				a.modal = ModalRowInspect
+				a.modalScroll = 0
+			}
+		case '1':
+			tab.SubView = SubViewData
+		case '2':
+			tab.SubView = SubViewExplain
+		case '3':
+			a.switchToJSONView(tab)
+		case '[':
+			a.sidebarW = maxInt(18, a.sidebarW-3)
+		case ']':
+			a.sidebarW = minInt(55, a.sidebarW+3)
+		case '+':
+			a.editorHeight = minInt(22, a.editorHeight+2)
+		case '-':
+			a.editorHeight = maxInt(4, a.editorHeight-2)
+		case '?':
+			a.modal = ModalHelp
+			a.modalScroll = 0
+		}
+	}
+}
+
+func (a *App) switchToJSONView(tab *QueryTab) {
+	tab.SubView = SubViewJSON
+	if tab.JSONDirty && tab.Grid.Res != nil && len(tab.Grid.Res.Columns) > 0 {
+		// Cap preview at 2000 rows so UI stays instant even for 100k-row queries
+		res := tab.Grid.Res
+		preview := res
+		truncated := false
+		if len(res.Rows) > 2000 {
+			preview = &sandb.Result{Columns: res.Columns, Rows: res.Rows[:2000]}
+			truncated = true
+		}
+		if b, err := preview.ToJSONIndent(); err == nil {
+			lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+			if truncated {
+				lines = append(lines, fmt.Sprintf("// ... showing first 2000 of %d rows (use Ctrl-S to export full JSON)", len(res.Rows)))
+			}
+			tab.JSONLines = lines
+		}
+		tab.JSONDirty = false
+		tab.JSONScroll = 0
+	}
+}
+
+func (a *App) handleMouse(ev Event) {
+	if a.modal != ModalNone {
+		if ev.MouseBtn == MouseWheelUp {
+			if a.modalScroll > 0 {
+				a.modalScroll -= 3
+				if a.modalScroll < 0 {
+					a.modalScroll = 0
+				}
+			}
+		} else if ev.MouseBtn == MouseWheelDown {
+			a.modalScroll += 3
+		}
+		return
+	}
+
+	mx, my := ev.MouseX, ev.MouseY
+
+	// Mouse wheel scrolling over any pane
+	if ev.MouseBtn == MouseWheelUp || ev.MouseBtn == MouseWheelDown {
+		delta := -3
+		if ev.MouseBtn == MouseWheelDown {
+			delta = 3
+		}
+		if a.showSidebar && a.sidebarRect.contains(mx, my) {
+			a.schema.Scroll(delta)
+		} else if a.editorRect.contains(mx, my) {
+			a.activeTab().Editor.Scroll(delta)
+		} else if a.resultsRect.contains(mx, my) {
+			tab := a.activeTab()
+			switch tab.SubView {
+			case SubViewData:
+				tab.Grid.ScrollRows(delta)
+			case SubViewExplain:
+				tab.ExplainScroll = maxInt(0, tab.ExplainScroll+delta)
+			case SubViewJSON:
+				tab.JSONScroll = maxInt(0, tab.JSONScroll+delta)
+			}
+		}
+		return
+	}
+
+	if ev.MouseBtn != MouseLeft || ev.MouseAction != MousePress {
+		return
+	}
+
+	now := time.Now()
+	isDouble := now.Sub(a.lastClickTime) < 400*time.Millisecond && a.lastClickX == mx && a.lastClickY == my
+	a.lastClickTime = now
+	a.lastClickX = mx
+	a.lastClickY = my
+
+	// Click on Timezone badge in top bar
+	if a.tzBadgeRect.contains(mx, my) {
+		a.modal = ModalTimezone
+		a.modalInput = ""
+		a.modalSel = 0
+		return
+	}
+
+	// Click on Query Tab bar
+	if a.tabBarRect.contains(mx, my) {
+		for _, span := range a.tabHitSpans {
+			if mx >= span.startX && mx <= span.endX {
+				if span.idx == -1 {
+					nt := newQueryTab(a.nextID, "")
+					a.nextID++
+					a.tabs = append(a.tabs, nt)
+					a.curTab = len(a.tabs) - 1
+					a.focus = FocusEditor
+				} else if span.idx >= 0 && span.idx < len(a.tabs) {
+					a.curTab = span.idx
+				}
+				return
+			}
+		}
+		return
+	}
+
+	// Click inside Sidebar
+	if a.showSidebar && a.sidebarRect.contains(mx, my) {
+		a.focus = FocusSidebar
+		relY := my - (a.sidebarRect.y + 1)
+		if relY >= 0 {
+			hasFilter := a.schema.Filtering || a.schema.Filter != ""
+			if tblName, isTbl, ok := a.schema.Click(relY, hasFilter); ok {
+				if isDouble && isTbl {
+					q := fmt.Sprintf("SELECT * FROM %s LIMIT 500;", quoteIdentIfNeeded(tblName))
+					a.activeTab().Editor.SetText(q)
+					a.startQuery(q, false)
+					a.focus = FocusResults
+				} else if isTbl && mx <= a.sidebarRect.x+4 {
+					a.schema.ToggleExpand()
+				}
+			}
+		}
+		return
+	}
+
+	// Click inside SQL Editor
+	if a.editorRect.contains(mx, my) {
+		a.focus = FocusEditor
+		ed := a.activeTab().Editor
+		gutterW := len(fmt.Sprintf("%d", maxInt(len(ed.lines), 9))) + 2
+		ed.Click(mx-(a.editorRect.x+1), my-(a.editorRect.y+1), gutterW)
+		return
+	}
+
+	// Click on Results sub-tab header bar
+	if a.resSubRect.contains(mx, my) {
+		a.focus = FocusResults
+		tab := a.activeTab()
+		relX := mx - a.resSubRect.x
+		if relX >= 2 && relX <= 11 {
+			tab.SubView = SubViewData
+		} else if relX >= 13 && relX <= 24 {
+			tab.SubView = SubViewExplain
+		} else if relX >= 26 && relX <= 35 {
+			a.switchToJSONView(tab)
+		}
+		return
+	}
+
+	// Click inside Results Grid
+	if a.resultsRect.contains(mx, my) {
+		a.focus = FocusResults
+		tab := a.activeTab()
+		if tab.SubView == SubViewData {
+			isHdr, rIdx, cIdx := tab.Grid.HitTest(mx, my-(a.resultsRect.y+1))
+			if isHdr && cIdx >= 0 {
+				tab.Grid.ToggleSort(cIdx)
+			} else if rIdx >= 0 {
+				tab.Grid.selRow = rIdx
+				if cIdx >= 0 {
+					tab.Grid.selCol = cIdx
+				}
+				if isDouble {
+					a.modal = ModalRowInspect
+					a.modalScroll = 0
+				}
+			}
+		}
+	}
+}
+
+// Render paints the entire TUI into the Screen back-buffer.
+func (a *App) Render() {
+	sc := a.screen
+	th := a.theme
+	w, h := sc.Size()
+
+	sc.Clear(th.Base)
+	sc.HideCursor()
+
+	if w < 24 || h < 10 {
+		sc.DrawText(1, 1, w-2, "Terminal too small (need >= 24x10)", th.ErrorText)
+		return
+	}
+
+	// 1. Top Telemetry & Status Bar (row 0)
+	a.topBarRect = rect{0, 0, w, 1}
+	a.renderTopBar(sc, w)
+
+	// 2. Compute main workspace geometry (rows 1 .. h-2)
+	bodyY := 1
+	bodyH := h - 2
+	sideW := 0
+	if a.showSidebar {
+		sideW = minInt(a.sidebarW, maxInt(18, w/3))
+	}
+	rightX := sideW
+	rightW := w - sideW
+
+	// Sidebar
+	if a.showSidebar {
+		a.sidebarRect = rect{0, bodyY, sideW, bodyH}
+		bSt, tSt := th.Border, th.Title
+		if a.focus == FocusSidebar {
+			bSt, tSt = th.BorderActive, th.TitleActive
+		}
+		sc.DrawBox(0, bodyY, sideW, bodyH, "Schema", fmt.Sprintf("%d tbls", len(a.schema.Tables)), bSt, tSt)
+		a.schema.Render(sc, th, 1, bodyY+1, sideW-2, bodyH-2, a.focus == FocusSidebar)
+	} else {
+		a.sidebarRect = rect{}
+	}
+
+	// Right side: Query Tab Bar (1 row) + Editor Box + Results Box
+	a.tabBarRect = rect{rightX, bodyY, rightW, 1}
+	a.renderTabBar(sc, rightX, bodyY, rightW)
+
+	remY := bodyY + 1
+	remH := bodyH - 1
+	edH := minInt(a.editorHeight, maxInt(4, remH/2))
+	if remH-edH < 5 {
+		edH = maxInt(4, remH-5)
+	}
+	resH := remH - edH
+
+	// SQL Editor Pane
+	a.editorRect = rect{rightX, remY, rightW, edH}
+	edBorder, edTitle := th.Border, th.Title
+	if a.focus == FocusEditor {
+		edBorder, edTitle = th.BorderActive, th.TitleActive
+	}
+	edRightHint := "F5 Run | Tab Complete"
+	if a.running {
+		edRightHint = fmt.Sprintf("%c Running %.1fs (Esc cancel)", spinnerFrames[a.runSpinner], time.Since(a.runStart).Seconds())
+	}
+	sc.DrawBox(rightX, remY, rightW, edH, "SQL Editor", edRightHint, edBorder, edTitle)
+	a.activeTab().Editor.Render(sc, th, rightX+1, remY+1, rightW-2, edH-2, a.focus == FocusEditor && a.modal == ModalNone)
+
+	// Results Pane
+	resY := remY + edH
+	a.resultsRect = rect{rightX, resY, rightW, resH}
+	a.resSubRect = rect{rightX, resY, rightW, 1}
+	a.renderResultsPane(sc, rightX, resY, rightW, resH)
+
+	// 3. Bottom Context Keybind Bar (row h-1)
+	a.renderBottomBar(sc, w, h-1)
+
+	// 4. Active Modal Overlay (on top of everything)
+	if a.modal != ModalNone {
+		a.renderModal(sc)
+	}
+}
+
+func (a *App) renderTopBar(sc *Screen, w int) {
+	th := a.theme
+	sc.FillRect(0, 0, w, 1, ' ', th.TopBar)
+
+	x := 0
+	x += sc.DrawText(x, 0, 12, " sandb TUI ", th.TopBarBadge)
+	x += sc.DrawText(x, 0, 1, " ", th.TopBar)
+
+	dbLabel := a.dbPath
+	if len(dbLabel) > 28 {
+		dbLabel = "…" + dbLabel[len(dbLabel)-27:]
+	}
+	x += sc.DrawText(x, 0, 32, dbLabel, th.TopBar)
+
+	// Right-aligned live DB stats, TZ badge, and TX badge
+	stats := a.db.Stats()
+	totalReads := stats.CacheHits + stats.CacheMisses
+	hitPct := 100.0
+	if totalReads > 0 {
+		hitPct = (float64(stats.CacheHits) / float64(totalReads)) * 100.0
+	}
+	rx := w - 1
+
+	tzTag := fmt.Sprintf(" TZ:%s ", a.timezone)
+	tzLen := utf8.RuneCountInString(tzTag)
+	if rx-tzLen > x+2 {
+		rx -= tzLen
+		sc.DrawText(rx, 0, tzLen, tzTag, th.TopBarTZ)
+		a.tzBadgeRect = rect{rx, 0, tzLen, 1}
+		rx--
+	} else {
+		a.tzBadgeRect = rect{}
+	}
+
+	if a.sess.InTx() {
+		txTag := " TX ACTIVE "
+		txLen := len(txTag)
+		if rx-txLen > x+2 {
+			rx -= txLen
+			sc.DrawText(rx, 0, txLen, txTag, th.TopBarTx)
+			rx--
+		}
+	}
+
+	metaStr := fmt.Sprintf("BP:%.0f%% (%dp) | WAL:%dKB ", hitPct, stats.TotalPages, stats.WALSizeBytes/1024)
+	metaLen := utf8.RuneCountInString(metaStr)
+	if rx-metaLen > x+2 {
+		rx -= metaLen
+		sc.DrawText(rx, 0, metaLen, metaStr, th.TopBar)
+	}
+}
+
+func (a *App) renderTabBar(sc *Screen, x, y, w int) {
+	th := a.theme
+	sc.FillRect(x, y, w, 1, ' ', th.TabInactive)
+	a.tabHitSpans = a.tabHitSpans[:0]
+
+	cx := x + 1
+	for i, t := range a.tabs {
+		label := fmt.Sprintf(" %d:%s ", i+1, t.Title)
+		l := utf8.RuneCountInString(label)
+		if cx+l >= x+w-5 {
+			break
+		}
+		st := th.TabInactive
+		if i == a.curTab {
+			st = th.TabActive
+		}
+		sc.DrawText(cx, y, l, label, st)
+		a.tabHitSpans = append(a.tabHitSpans, tabHitSpan{idx: i, startX: cx, endX: cx + l - 1})
+		cx += l + 1
+	}
+	if cx+4 < x+w {
+		sc.DrawText(cx, y, 5, " + ", th.KeyCap)
+		a.tabHitSpans = append(a.tabHitSpans, tabHitSpan{idx: -1, startX: cx, endX: cx + 2})
+	}
+}
+
+func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
+	th := a.theme
+	tab := a.activeTab()
+
+	resBorder, resTitle := th.Border, th.Title
+	if a.focus == FocusResults {
+		resBorder, resTitle = th.BorderActive, th.TitleActive
+	}
+
+	rightStatus := tab.StatusMsg
+	if tab.ErrMsg != "" {
+		rightStatus = "ERROR"
+	} else if a.running {
+		rightStatus = fmt.Sprintf("%c Running...", spinnerFrames[a.runSpinner])
+	}
+	sc.DrawBox(x, y, w, h, "", rightStatus, resBorder, resTitle)
+
+	// Sub-tab pills embedded in the top border of Results pane
+	subTabs := []struct {
+		sv    SubView
+		label string
+	}{
+		{SubViewData, " 1:Data "},
+		{SubViewExplain, " 2:Explain "},
+		{SubViewJSON, " 3:JSON "},
+	}
+	cx := x + 2
+	for _, stItem := range subTabs {
+		st := th.TabInactive
+		if tab.SubView == stItem.sv {
+			st = th.TabActive
+		}
+		l := utf8.RuneCountInString(stItem.label)
+		if cx+l < x+w-2 {
+			sc.DrawText(cx, y, l, stItem.label, st)
+			cx += l + 1
+		}
+	}
+
+	inX, inY, inW, inH := x+1, y+1, w-2, h-2
+	if inW <= 0 || inH <= 0 {
+		return
+	}
+
+	if tab.ErrMsg != "" {
+		sc.FillRect(inX, inY, inW, inH, ' ', th.Base)
+		lines := wrapRunes("SQL Error: "+tab.ErrMsg, inW-2)
+		for i, ln := range lines {
+			if i >= inH {
+				break
+			}
+			sc.DrawText(inX+1, inY+i, inW-2, ln, th.ErrorText)
+		}
+		return
+	}
+
+	switch tab.SubView {
+	case SubViewData:
+		if tab.Grid.Res == nil || len(tab.Grid.Res.Columns) == 0 {
+			sc.FillRect(inX, inY, inW, inH, ' ', th.Base)
+			msg := tab.StatusMsg
+			if msg == "" {
+				msg = "Press F5 or Ctrl-E to run SQL, or select a table in the Schema sidebar."
+			}
+			sc.DrawTextEllipsis(inX+1, inY, inW-2, msg, th.SuccessText)
+			return
+		}
+		tab.Grid.Render(sc, th, inX, inY, inW, inH, a.focus == FocusResults && a.modal == ModalNone)
+
+	case SubViewExplain:
+		sc.FillRect(inX, inY, inW, inH, ' ', th.Base)
+		if len(tab.ExplainLines) == 0 {
+			sc.DrawTextEllipsis(inX+1, inY, inW-2, "Press F6 for EXPLAIN or F7 for EXPLAIN ANALYZE.", th.BadgeDim)
+			return
+		}
+		maxS := maxInt(0, len(tab.ExplainLines)-inH)
+		if tab.ExplainScroll > maxS {
+			tab.ExplainScroll = maxS
+		}
+		for i := 0; i < inH && tab.ExplainScroll+i < len(tab.ExplainLines); i++ {
+			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, tab.ExplainLines[tab.ExplainScroll+i], th.SynFunc)
+		}
+
+	case SubViewJSON:
+		sc.FillRect(inX, inY, inW, inH, ' ', th.Base)
+		if len(tab.JSONLines) == 0 {
+			sc.DrawTextEllipsis(inX+1, inY, inW-2, "(no JSON rows)", th.BadgeDim)
+			return
+		}
+		maxS := maxInt(0, len(tab.JSONLines)-inH)
+		if tab.JSONScroll > maxS {
+			tab.JSONScroll = maxS
+		}
+		for i := 0; i < inH && tab.JSONScroll+i < len(tab.JSONLines); i++ {
+			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, tab.JSONLines[tab.JSONScroll+i], th.SynString)
+		}
+	}
+}
+
+func (a *App) renderBottomBar(sc *Screen, w, y int) {
+	th := a.theme
+	sc.FillRect(0, y, w, 1, ' ', th.BottomBar)
+
+	type hint struct{ k, d string }
+	var hints []hint
+	switch a.focus {
+	case FocusSidebar:
+		hints = []hint{
+			{"Enter", "Preview"}, {"Space", "Expand"}, {"d", "Describe"},
+			{"i", "Indexes"}, {"c", "Constraints"}, {"s", "Template"},
+			{"/", "Filter"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+		}
+	case FocusEditor:
+		hints = []hint{
+			{"F5/Ctrl-E", "Run"}, {"F6/F7", "Explain"}, {"Tab", "Complete"},
+			{"Ctrl-R", "History"}, {"Ctrl-T", "NewTab"}, {"Ctrl-S", "Export"},
+			{"F4", "TZ"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+		}
+	case FocusResults:
+		hints = []hint{
+			{"Enter", "Inspect"}, {"o", "Sort"}, {"/", "Filter"},
+			{"1/2/3", "Data/Plan/JSON"}, {"Ctrl-S", "Export"}, {"F4", "TZ"},
+			{"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+		}
+	}
+
+	cx := 1
+	for _, h := range hints {
+		need := len(h.k) + len(h.d) + 3
+		if cx+need >= w {
+			break
+		}
+		cx += sc.DrawText(cx, y, len(h.k), h.k, th.KeyCap)
+		cx += sc.DrawText(cx, y, 1, ":", th.BottomBar)
+		cx += sc.DrawText(cx, y, len(h.d), h.d, th.KeyDesc)
+		cx += sc.DrawText(cx, y, 2, "  ", th.BottomBar)
+	}
+}
+
+// --- Persistent Query History (~/.sandb_history, shared with CLI REPL) ---
+
+func (a *App) loadHistory() {
+	if a.histPath == "" {
+		return
+	}
+	data, err := os.ReadFile(a.histPath)
+	if err != nil {
+		return
+	}
+	for _, ln := range strings.Split(string(data), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			a.history = append(a.history, ln)
+		}
+	}
+	if len(a.history) > 1000 {
+		a.history = a.history[len(a.history)-1000:]
+	}
+}
+
+func (a *App) appendHistory(q string) {
+	oneLine := strings.Join(strings.Fields(q), " ")
+	if oneLine == "" {
+		return
+	}
+	if len(a.history) > 0 && a.history[len(a.history)-1] == oneLine {
+		return
+	}
+	a.history = append(a.history, oneLine)
+	if len(a.history) > 1000 {
+		a.history = a.history[len(a.history)-1000:]
+	}
+	if a.histPath != "" {
+		if f, err := os.OpenFile(a.histPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+			_, _ = f.WriteString(oneLine + "\n")
+			_ = f.Close()
+		}
+	}
+}
+
+func formatDur(d time.Duration) string {
+	if d < time.Millisecond {
+		return fmt.Sprintf("%dµs", d.Microseconds())
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%.1fms", float64(d.Microseconds())/1000.0)
+	}
+	return fmt.Sprintf("%.2fs", d.Seconds())
+}

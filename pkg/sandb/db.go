@@ -130,6 +130,58 @@ func (db *DB) Begin() (*Tx, error) {
 	return &Tx{eng: db.eng, sess: sess}, nil
 }
 
+// Session represents a stateful SQL session supporting session-scoped SET TIME ZONE
+// and explicit BEGIN / COMMIT / ROLLBACK transactions.
+type Session struct {
+	eng  *engine.Engine
+	sess *engine.Session
+}
+
+// NewSession opens a new stateful SQL session on db.
+func (db *DB) NewSession() *Session {
+	return &Session{eng: db.eng, sess: engine.NewSession()}
+}
+
+// Exec executes query inside this session.
+func (s *Session) Exec(query string, args ...any) (*Result, error) {
+	return s.ExecContext(context.Background(), query, args...)
+}
+
+// ExecContext executes query inside this session with cancellation support.
+func (s *Session) ExecContext(ctx context.Context, query string, args ...any) (*Result, error) {
+	params, err := convertArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.eng.Exec(ctx, s.sess, query, params)
+	if err != nil {
+		return nil, err
+	}
+	return wrapResult(r), nil
+}
+
+// Query executes a SELECT query inside this session.
+func (s *Session) Query(query string, args ...any) (*Result, error) {
+	return s.ExecContext(context.Background(), query, args...)
+}
+
+// QueryContext executes a SELECT query inside this session with cancellation support.
+func (s *Session) QueryContext(ctx context.Context, query string, args ...any) (*Result, error) {
+	return s.ExecContext(ctx, query, args...)
+}
+
+// InTx reports whether the session currently has an active uncommitted transaction.
+func (s *Session) InTx() bool {
+	return s.sess != nil && s.sess.InTx()
+}
+
+// Close rolls back any active transaction held by the session.
+func (s *Session) Close() {
+	if s.sess != nil {
+		s.sess.Close(s.eng)
+	}
+}
+
 // Checkpoint flushes all dirty buffer pool pages durably to disk and truncates the WAL.
 func (db *DB) Checkpoint() error {
 	return db.eng.Checkpoint()

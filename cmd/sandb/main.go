@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"sandb/internal/tui"
 	"sandb/pkg/sandb"
 )
 
@@ -22,6 +23,7 @@ func main() {
 	exportJSON := flag.String("export-json", "", "Export entire database snapshot to JSON file (use '-' for stdout)")
 	exportCSVDir := flag.String("export-csv-dir", "", "Export all tables in database as CSV files into directory")
 	listenAddr := flag.String("listen", "", "Listen address for PostgreSQL wire protocol server (e.g. :5432)")
+	launchTUI := flag.Bool("tui", false, "Launch interactive full-screen Terminal UI (TUI)")
 	runBench := flag.Bool("bench", false, "Run built-in OLTP & analytical benchmark suite")
 	flag.Parse()
 
@@ -125,6 +127,14 @@ func main() {
 		}
 		cfg := &replConfig{mode: formatMode, timing: true, nullDisp: "NULL"}
 		if !runAndPrintCfg(db, nil, string(data), cfg) {
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *launchTUI {
+		if err := tui.Run(db, *dbPath); err != nil {
+			fmt.Fprintf(os.Stderr, "tui error: %v\n", err)
 			os.Exit(1)
 		}
 		return

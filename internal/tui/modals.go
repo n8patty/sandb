@@ -1,0 +1,588 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"sandb/pkg/sandb"
+)
+
+type ModalKind uint8
+
+const (
+	ModalNone ModalKind = iota
+	ModalHelp
+	ModalHistory
+	ModalExport
+	ModalTimezone
+	ModalRowInspect
+)
+
+var presetTimezones = []string{
+	"UTC",
+	"LOCAL",
+	"America/New_York",
+	"America/Chicago",
+	"America/Denver",
+	"America/Phoenix",
+	"America/Los_Angeles",
+	"Europe/London",
+	"Europe/Berlin",
+	"Asia/Tokyo",
+	"Australia/Sydney",
+}
+
+var exportFormats = []struct {
+	Label string
+	Key   string
+	Ext   string
+}{
+	{"CSV (RFC 4180)", "csv", ".csv"},
+	{"JSON (Compact)", "json", ".json"},
+	{"JSON (Pretty)", "json-pretty", ".json"},
+	{"JSON Lines (NDJSON)", "jsonl", ".jsonl"},
+	{"Full DB Snapshot (JSON)", "db-json", ".json"},
+}
+
+func (a *App) renderModal(sc *Screen) {
+	switch a.modal {
+	case ModalHelp:
+		a.renderHelpModal(sc)
+	case ModalHistory:
+		a.renderHistoryModal(sc)
+	case ModalExport:
+		a.renderExportModal(sc)
+	case ModalTimezone:
+		a.renderTimezoneModal(sc)
+	case ModalRowInspect:
+		a.renderRowInspectModal(sc)
+	}
+}
+
+func (a *App) handleModalKey(ev Event) {
+	switch a.modal {
+	case ModalHelp:
+		if ev.Key == KeyEsc || ev.Key == KeyEnter || ev.Key == KeyF1 || (ev.Key == KeyRune && (ev.Rune == 'q' || ev.Rune == '?')) {
+			a.modal = ModalNone
+		} else if ev.Key == KeyDown || (ev.Key == KeyRune && ev.Rune == 'j') {
+			a.modalScroll++
+		} else if ev.Key == KeyUp || (ev.Key == KeyRune && ev.Rune == 'k') {
+			if a.modalScroll > 0 {
+				a.modalScroll--
+			}
+		}
+
+	case ModalHistory:
+		switch ev.Key {
+		case KeyEsc:
+			a.modal = ModalNone
+		case KeyUp:
+			if a.modalSel > 0 {
+				a.modalSel--
+			}
+		case KeyDown:
+			if a.modalSel+1 < len(a.filteredHistory()) {
+				a.modalSel++
+			}
+		case KeyPgUp:
+			a.modalSel = maxInt(0, a.modalSel-10)
+		case KeyPgDn:
+			fh := a.filteredHistory()
+			a.modalSel = minInt(maxInt(0, len(fh)-1), a.modalSel+10)
+		case KeyBackspace:
+			if len(a.modalInput) > 0 {
+				r := []rune(a.modalInput)
+				a.modalInput = string(r[:len(r)-1])
+				a.modalSel = 0
+			}
+		case KeyEnter:
+			fh := a.filteredHistory()
+			if a.modalSel >= 0 && a.modalSel < len(fh) {
+				a.activeTab().Editor.SetText(fh[a.modalSel])
+				a.focus = FocusEditor
+			}
+			a.modal = ModalNone
+		case KeyRune:
+			a.modalInput += string(ev.Rune)
+			a.modalSel = 0
+		}
+
+	case ModalTimezone:
+		switch ev.Key {
+		case KeyEsc:
+			a.modal = ModalNone
+		case KeyUp:
+			if a.modalSel > 0 {
+				a.modalSel--
+			}
+		case KeyDown:
+			zones := a.filteredZones()
+			if a.modalSel+1 < len(zones) {
+				a.modalSel++
+			}
+		case KeyBackspace:
+			if len(a.modalInput) > 0 {
+				r := []rune(a.modalInput)
+				a.modalInput = string(r[:len(r)-1])
+				a.modalSel = 0
+			}
+		case KeyEnter:
+			zones := a.filteredZones()
+			chosen := strings.TrimSpace(a.modalInput)
+			if a.modalSel >= 0 && a.modalSel < len(zones) {
+				chosen = zones[a.modalSel]
+			}
+			if chosen != "" {
+				a.applyTimezone(chosen)
+			}
+			a.modal = ModalNone
+		case KeyRune:
+			a.modalInput += string(ev.Rune)
+			a.modalSel = 0
+		}
+
+	case ModalExport:
+		switch ev.Key {
+		case KeyEsc:
+			a.modal = ModalNone
+		case KeyUp:
+			if a.modalSel > 0 {
+				a.modalSel--
+				a.updateExportExt()
+			}
+		case KeyDown:
+			if a.modalSel+1 < len(exportFormats) {
+				a.modalSel++
+				a.updateExportExt()
+			}
+		case KeyBackspace:
+			if len(a.modalInput) > 0 {
+				r := []rune(a.modalInput)
+				a.modalInput = string(r[:len(r)-1])
+			}
+		case KeyCtrlU:
+			a.modalInput = ""
+		case KeyEnter:
+			path := strings.TrimSpace(a.modalInput)
+			if path != "" {
+				a.executeExport(exportFormats[a.modalSel].Key, path)
+			}
+			a.modal = ModalNone
+		case KeyRune:
+			a.modalInput += string(ev.Rune)
+		}
+
+	case ModalRowInspect:
+		tab := a.activeTab()
+		switch ev.Key {
+		case KeyEsc, KeyEnter:
+			a.modal = ModalNone
+		case KeyUp:
+			if a.modalScroll > 0 {
+				a.modalScroll--
+			}
+		case KeyDown:
+			a.modalScroll++
+		case KeyPgUp:
+			a.modalScroll = maxInt(0, a.modalScroll-10)
+		case KeyPgDn:
+			a.modalScroll += 10
+		case KeyLeft:
+			tab.Grid.MoveRow(-1)
+			a.modalScroll = 0
+		case KeyRight:
+			tab.Grid.MoveRow(1)
+			a.modalScroll = 0
+		case KeyRune:
+			switch ev.Rune {
+			case 'q', 'v':
+				a.modal = ModalNone
+			case 'j':
+				a.modalScroll++
+			case 'k':
+				if a.modalScroll > 0 {
+					a.modalScroll--
+				}
+			case 'n':
+				tab.Grid.MoveRow(1)
+				a.modalScroll = 0
+			case 'p':
+				tab.Grid.MoveRow(-1)
+				a.modalScroll = 0
+			}
+		}
+	}
+}
+
+func (a *App) updateExportExt() {
+	if a.modalSel < 0 || a.modalSel >= len(exportFormats) {
+		return
+	}
+	ext := exportFormats[a.modalSel].Ext
+	cur := strings.TrimSpace(a.modalInput)
+	if cur == "" {
+		a.modalInput = "export" + ext
+		return
+	}
+	base := strings.TrimSuffix(cur, filepath.Ext(cur))
+	a.modalInput = base + ext
+}
+
+func (a *App) executeExport(formatKey, path string) {
+	tab := a.activeTab()
+	if formatKey == "db-json" {
+		f, err := os.Create(path)
+		if err != nil {
+			tab.ErrMsg = fmt.Sprintf("Export failed: %v", err)
+			return
+		}
+		err = a.db.ExportJSON(f, true)
+		closeErr := f.Close()
+		if err != nil {
+			tab.ErrMsg = fmt.Sprintf("Export failed: %v", err)
+			return
+		}
+		if closeErr != nil {
+			tab.ErrMsg = fmt.Sprintf("Export close failed: %v", closeErr)
+			return
+		}
+		tab.ErrMsg = ""
+		tab.StatusMsg = fmt.Sprintf("Exported full database JSON snapshot to %s", path)
+		return
+	}
+
+	res := tab.Grid.Res
+	if res == nil || len(res.Columns) == 0 {
+		tab.ErrMsg = "No query result to export"
+		return
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		tab.ErrMsg = fmt.Sprintf("Export failed: %v", err)
+		return
+	}
+	switch formatKey {
+	case "csv":
+		err = res.WriteCSV(f)
+	case "json":
+		err = res.WriteJSON(f)
+	case "json-pretty":
+		err = res.WriteJSONIndent(f)
+	case "jsonl":
+		err = res.WriteJSONLines(f)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		tab.ErrMsg = fmt.Sprintf("Export failed: %v", err)
+		return
+	}
+	if closeErr != nil {
+		tab.ErrMsg = fmt.Sprintf("Export close failed: %v", closeErr)
+		return
+	}
+	tab.ErrMsg = ""
+	tab.StatusMsg = fmt.Sprintf("Exported %d rows (%s) to %s", len(res.Rows), formatKey, path)
+}
+
+func (a *App) filteredHistory() []string {
+	needle := strings.ToLower(strings.TrimSpace(a.modalInput))
+	var out []string
+	// Most recent first
+	for i := len(a.history) - 1; i >= 0; i-- {
+		q := a.history[i]
+		if needle == "" || strings.Contains(strings.ToLower(q), needle) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func (a *App) filteredZones() []string {
+	needle := strings.ToLower(strings.TrimSpace(a.modalInput))
+	var out []string
+	for _, z := range presetTimezones {
+		if needle == "" || strings.Contains(strings.ToLower(z), needle) {
+			out = append(out, z)
+		}
+	}
+	if needle != "" && len(out) == 0 {
+		out = append(out, strings.TrimSpace(a.modalInput))
+	}
+	return out
+}
+
+func (a *App) renderHelpModal(sc *Screen) {
+	sw, sh := sc.Size()
+	mw := minInt(78, sw-4)
+	mh := minInt(28, sh-2)
+	mx := (sw - mw) / 2
+	my := (sh - mh) / 2
+
+	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
+	sc.DrawBox(mx, my, mw, mh, "sandb TUI — Keyboard & Mouse Shortcuts", "Esc to close", a.theme.ModalBorder, a.theme.TitleActive)
+
+	lines := []struct {
+		key  string
+		desc string
+		hdr  bool
+	}{
+		{"GLOBAL", "", true},
+		{"F5 / Ctrl-E / Alt-Enter", "Execute SQL in active query tab", false},
+		{"F6 / F7", "Run EXPLAIN / EXPLAIN ANALYZE on current SQL", false},
+		{"F2 / Shift-Tab", "Cycle focus: Schema Sidebar → SQL Editor → Results", false},
+		{"Ctrl-T / Ctrl-W", "New query tab / Close current tab (Alt-1..9 switch)", false},
+		{"Ctrl-B / [ / ]", "Toggle Schema Sidebar / Narrow or Widen sidebar", false},
+		{"Ctrl-R / Ctrl-H", "Fuzzy-search persistent query history", false},
+		{"Ctrl-S", "Export results or full DB (CSV, JSON, JSON-Pretty, JSONL)", false},
+		{"F4 / Ctrl-G", "Switch active session timezone (SET TIME ZONE)", false},
+		{"F1 / Ctrl-Q", "Toggle Help / Quit TUI", false},
+		{"", "", false},
+		{"SCHEMA SIDEBAR", "", true},
+		{"Enter / Click", "Preview table rows (SELECT * FROM tbl LIMIT 500)", false},
+		{"Space / Left / Right", "Expand or collapse table columns (PK/FK/UQ badges)", false},
+		{"d / i / c", "DESCRIBE table / SHOW INDEXES / SHOW CONSTRAINTS", false},
+		{"s / /", "Insert SELECT template into Editor / Fuzzy filter tables", false},
+		{"", "", false},
+		{"SQL EDITOR", "", true},
+		{"Tab / Ctrl-Space", "Schema-aware autocomplete (tables, aliases.col, SQL)", false},
+		{"Ctrl-Z", "Undo last edit", false},
+		{"Home/End / Ctrl-A/K/U/W", "Line start / end / kill to end / kill to start / kill word", false},
+		{"", "", false},
+		{"RESULTS GRID", "", true},
+		{"Arrows / hjkl / PgUp/Dn", "Virtual scroll rows & horizontal columns", false},
+		{"Enter / v / Double-Click", "Open Row Inspector modal (n/p steps rows)", false},
+		{"o / Click Header", "Sort column ASC / DESC / None in-place", false},
+		{"/ / 1 / 2 / 3", "Live filter rows / Switch Data, EXPLAIN, JSON views", false},
+	}
+
+	viewH := mh - 2
+	maxScroll := maxInt(0, len(lines)-viewH)
+	if a.modalScroll > maxScroll {
+		a.modalScroll = maxScroll
+	}
+	for i := 0; i < viewH && a.modalScroll+i < len(lines); i++ {
+		ln := lines[a.modalScroll+i]
+		ry := my + 1 + i
+		if ln.hdr {
+			sc.DrawTextEllipsis(mx+2, ry, mw-4, ln.key, a.theme.TitleActive)
+		} else if ln.key != "" {
+			sc.DrawTextEllipsis(mx+3, ry, 25, ln.key, a.theme.KeyCap)
+			sc.DrawTextEllipsis(mx+29, ry, mw-31, ln.desc, a.theme.ModalBg)
+		}
+	}
+}
+
+func (a *App) renderHistoryModal(sc *Screen) {
+	sw, sh := sc.Size()
+	mw := minInt(90, sw-4)
+	mh := minInt(24, sh-2)
+	mx := (sw - mw) / 2
+	my := (sh - mh) / 2
+
+	fh := a.filteredHistory()
+	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
+	sc.DrawBox(mx, my, mw, mh, "Query History (Enter to load)", fmt.Sprintf("%d matches", len(fh)), a.theme.ModalBorder, a.theme.TitleActive)
+
+	// Search bar
+	searchY := my + 1
+	sc.FillRect(mx+1, searchY, mw-2, 1, ' ', a.theme.TopBar)
+	prompt := "Search: " + a.modalInput
+	sc.DrawTextEllipsis(mx+2, searchY, mw-4, prompt, a.theme.TopBar)
+	sc.ShowCursor(minInt(mx+mw-2, mx+2+utf8.RuneCountInString(prompt)), searchY)
+
+	listY := my + 2
+	listH := mh - 3
+	if len(fh) == 0 {
+		sc.DrawText(mx+2, listY, mw-4, "(no matching history entries)", a.theme.BadgeDim)
+		return
+	}
+	if a.modalSel >= len(fh) {
+		a.modalSel = len(fh) - 1
+	}
+	start := 0
+	if a.modalSel >= listH {
+		start = a.modalSel - listH + 1
+	}
+	for i := 0; i < listH && start+i < len(fh); i++ {
+		idx := start + i
+		ry := listY + i
+		st := a.theme.ModalBg
+		if idx == a.modalSel {
+			st = a.theme.Selected
+			sc.FillRect(mx+1, ry, mw-2, 1, ' ', st)
+		}
+		oneLine := strings.Join(strings.Fields(fh[idx]), " ")
+		sc.DrawTextEllipsis(mx+2, ry, mw-4, oneLine, st)
+	}
+}
+
+func (a *App) renderTimezoneModal(sc *Screen) {
+	sw, sh := sc.Size()
+	mw := minInt(56, sw-4)
+	mh := minInt(18, sh-2)
+	mx := (sw - mw) / 2
+	my := (sh - mh) / 2
+
+	zones := a.filteredZones()
+	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
+	sc.DrawBox(mx, my, mw, mh, "Set Session Timezone", "Active: "+a.timezone, a.theme.ModalBorder, a.theme.TitleActive)
+
+	searchY := my + 1
+	sc.FillRect(mx+1, searchY, mw-2, 1, ' ', a.theme.TopBar)
+	prompt := "Zone/Offset: " + a.modalInput
+	sc.DrawTextEllipsis(mx+2, searchY, mw-4, prompt, a.theme.TopBar)
+	sc.ShowCursor(minInt(mx+mw-2, mx+2+utf8.RuneCountInString(prompt)), searchY)
+
+	listY := my + 2
+	listH := mh - 3
+	if a.modalSel >= len(zones) {
+		a.modalSel = maxInt(0, len(zones)-1)
+	}
+	for i := 0; i < listH && i < len(zones); i++ {
+		ry := listY + i
+		st := a.theme.ModalBg
+		if i == a.modalSel {
+			st = a.theme.Selected
+			sc.FillRect(mx+1, ry, mw-2, 1, ' ', st)
+		}
+		mark := "  "
+		if strings.EqualFold(zones[i], a.timezone) {
+			mark = "● "
+		}
+		sc.DrawTextEllipsis(mx+2, ry, mw-4, mark+zones[i], st)
+	}
+}
+
+func (a *App) renderExportModal(sc *Screen) {
+	sw, sh := sc.Size()
+	mw := minInt(64, sw-4)
+	mh := minInt(13, sh-2)
+	mx := (sw - mw) / 2
+	my := (sh - mh) / 2
+
+	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
+	sc.DrawBox(mx, my, mw, mh, "Export Query Result / Database", "Enter to write", a.theme.ModalBorder, a.theme.TitleActive)
+
+	sc.DrawText(mx+2, my+1, mw-4, "Select Format (Up/Down):", a.theme.Title)
+	for i, ef := range exportFormats {
+		ry := my + 2 + i
+		st := a.theme.ModalBg
+		prefix := "  ○ "
+		if i == a.modalSel {
+			st = a.theme.Selected
+			prefix = "  ● "
+			sc.FillRect(mx+1, ry, mw-2, 1, ' ', st)
+		}
+		sc.DrawTextEllipsis(mx+2, ry, mw-4, prefix+ef.Label, st)
+	}
+
+	pathY := my + 8
+	sc.DrawText(mx+2, pathY, mw-4, "Output File Path:", a.theme.Title)
+	inputY := my + 9
+	sc.FillRect(mx+2, inputY, mw-4, 1, ' ', a.theme.TopBar)
+	sc.DrawTextEllipsis(mx+3, inputY, mw-6, a.modalInput, a.theme.TopBar)
+	sc.ShowCursor(minInt(mx+mw-3, mx+3+utf8.RuneCountInString(a.modalInput)), inputY)
+}
+
+func (a *App) renderRowInspectModal(sc *Screen) {
+	tab := a.activeTab()
+	origIdx, row, ok := tab.Grid.SelectedRowData()
+	if !ok || tab.Grid.Res == nil {
+		a.modal = ModalNone
+		return
+	}
+
+	sw, sh := sc.Size()
+	mw := minInt(96, sw-4)
+	mh := minInt(sh-4, maxInt(12, len(tab.Grid.Res.Columns)+4))
+	mx := (sw - mw) / 2
+	my := (sh - mh) / 2
+
+	title := fmt.Sprintf("Row #%d Inspector (%d/%d)", origIdx+1, tab.Grid.selRow+1, tab.Grid.RowCount())
+	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
+	sc.DrawBox(mx, my, mw, mh, title, "←/→ prev/next row | Esc close", a.theme.ModalBorder, a.theme.TitleActive)
+
+	colNameW := 12
+	for _, c := range tab.Grid.Res.Columns {
+		if l := utf8.RuneCountInString(c); l > colNameW {
+			colNameW = l
+		}
+	}
+	if colNameW > mw/3 {
+		colNameW = mw / 3
+	}
+	valW := mw - colNameW - 7
+	if valW < 10 {
+		valW = 10
+	}
+
+	type kvLine struct {
+		col  string
+		val  string
+		st   Style
+		cont bool
+	}
+	var wrapped []kvLine
+	for ci, colName := range tab.Grid.Res.Columns {
+		var v sandb.Value
+		if ci < len(row) {
+			v = row[ci]
+		}
+		txt := formatGridCell(v)
+		st := cellStyleForValue(v, a.theme)
+		st.BG = a.theme.ModalBg.BG
+		chunks := wrapRunes(txt, valW)
+		for li, ch := range chunks {
+			wrapped = append(wrapped, kvLine{
+				col:  colName,
+				val:  ch,
+				st:   st,
+				cont: li > 0,
+			})
+		}
+	}
+
+	viewH := mh - 2
+	maxScroll := maxInt(0, len(wrapped)-viewH)
+	if a.modalScroll > maxScroll {
+		a.modalScroll = maxScroll
+	}
+	for i := 0; i < viewH && a.modalScroll+i < len(wrapped); i++ {
+		ln := wrapped[a.modalScroll+i]
+		ry := my + 1 + i
+		if !ln.cont {
+			sc.DrawRightAligned(mx+2, ry, colNameW, ln.col, a.theme.TitleActive)
+			sc.DrawText(mx+2+colNameW, ry, 3, " │ ", a.theme.ModalBorder)
+		} else {
+			sc.DrawText(mx+2+colNameW, ry, 3, " │ ", a.theme.ModalBorder)
+		}
+		sc.DrawText(mx+5+colNameW, ry, valW, ln.val, ln.st)
+	}
+}
+
+func wrapRunes(s string, width int) []string {
+	if width <= 0 {
+		return []string{s}
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	var out []string
+	for _, para := range strings.Split(s, "\n") {
+		rs := []rune(para)
+		if len(rs) == 0 {
+			out = append(out, "")
+			continue
+		}
+		for len(rs) > width {
+			out = append(out, string(rs[:width]))
+			rs = rs[width:]
+		}
+		out = append(out, string(rs))
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}

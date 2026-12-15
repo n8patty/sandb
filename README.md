@@ -29,18 +29,27 @@ A high-performance, ACID-compliant relational database written in pure Go (**Go 
   - **Cost-Based Optimizer**: Constant folding, predicate pushdown, column projection pushdown (late materialization), Primary Key point lookups & range scans, Secondary & **Covering Index** scans, index-ordered `ORDER BY` sort elimination, **Hash Join** (automatic build-side selection), **Index Nested Loop Join**, **Top-N Heap Sort** (`O(N log K)`), and thread-safe immutable query plan caching.
   - **Batched Pull Executor** (256-row batches) with compact 32-byte unboxed `Value` representation and zero-map integer-indexed column evaluation.
 
-- **Access Interfaces & Serialization (`pkg/sandb`, `cmd/sandb`)**
-  - Direct embedded Go API (`sandb.Open`, `Exec`, `Query`, `Prepare`, `Begin`) plus JSON, JSON Lines (NDJSON), and RFC 4180 CSV serialization (`Result.ToJSON`, `Result.WriteJSON`, `Result.ToJSONLines`, `Result.ToCSV`, `DB.ExportTableJSON`, `DB.ExportTableCSV`, `DB.ExportJSON`, `DB.ExportCSVDir`).
+- **Access Interfaces & Serialization (`pkg/sandb`, `cmd/sandb`, `cmd/sandb-tui`, `internal/tui`)**
+  - Direct embedded Go API (`sandb.Open`, `Exec`, `Query`, `Prepare`, `Begin`, `NewSession`) plus JSON, JSON Lines (NDJSON), and RFC 4180 CSV serialization (`Result.ToJSON`, `Result.WriteJSON`, `Result.ToJSONLines`, `Result.ToCSV`, `DB.ExportTableJSON`, `DB.ExportTableCSV`, `DB.ExportJSON`, `DB.ExportCSVDir`).
   - PostgreSQL-style SQL `COPY <table|(SELECT ...)> TO '<file>'|STDOUT WITH (FORMAT csv|json|jsonl, HEADER true|false, DELIMITER ',', PRETTY true|false)`.
   - Standard Go `database/sql/driver` (`import _ "sandb/pkg/sandb"`).
   - **PostgreSQL v3 Wire Protocol** TCP server (`-listen :5432`, compatible with `psql` and standard PG clients).
-  - Full-featured interactive SQL REPL (pure Go raw terminal line editor with **Up/Down** persistent history in `~/.sandb_history`, **Left/Right/Home/End/word** editing, **Ctrl-R** reverse incremental search, **Tab** schema-aware autocompletion for SQL keywords/tables/columns/commands, Unicode box-drawing tables with color & right-aligned numbers, `psql`-style `\dt`/`\d`/`\di`/`\dc`/`\q` shortcuts, `.mode` & `.export`), batch `-format` / `-export-json` / `-export-csv-dir` flags, and built-in benchmark runner.
+  - **Full-Screen Terminal UI (`-tui` or standalone `sandb-tui`)**: Pure-Go zero-dependency TUI featuring a flicker-free double-buffered ANSI diff renderer (synchronized output), SGR mouse & keyboard navigation, collapsible/filterable Schema Explorer with `PK`/`FK`/`UQ` badges, multi-tab SQL Editor with live syntax highlighting, undo, bracketed paste & alias-aware schema autocomplete, virtualized 100k+ row Results Grid with sticky headers, in-place column sorting, live filtering, `EXPLAIN`/JSON tabs, Row Inspector modal, persistent History search (`Ctrl-R`), Timezone switcher (`F4`), Export modal (`Ctrl-S`), and non-blocking async query execution with `Esc`/`Ctrl-C` cancellation.
+  - Full-featured interactive SQL REPL (pure Go raw terminal line editor with **Up/Down** persistent history in `~/.sandb_history`, **Left/Right/Home/End/word** editing, **Ctrl-R** reverse incremental search, **Tab** schema-aware autocompletion for SQL keywords/tables/columns/commands, Unicode box-drawing tables with color & right-aligned numbers, `psql`-style `\dt`/`\d`/`\di`/`\dc`/`\q` shortcuts, `.mode`, `.export`, and `.tui`), batch `-format` / `-export-json` / `-export-csv-dir` flags, and built-in benchmark runner.
 
 ## Quick Start
 
 ### Build (Go 1.22+, zero external dependencies)
 ```bash
 go build -o sandb ./cmd/sandb
+go build -o sandb-tui ./cmd/sandb-tui
+```
+
+### Interactive Terminal UI (TUI)
+```bash
+# Launch via standalone binary or -tui flag (or run .tui inside the REPL)
+./sandb-tui hitachi_storage.sdb
+./sandb -db hitachi_storage.sdb -tui
 ```
 
 ### Interactive SQL Shell
