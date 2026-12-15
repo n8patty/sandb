@@ -187,7 +187,7 @@ func Run(db *sandb.DB, dbPath string) error {
 
 	// Always restore terminal state cleanly even on panic
 	cleanup := func() {
-		_, _ = os.Stdout.WriteString("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l")
+		_, _ = os.Stdout.WriteString("\x1b[0 q\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l")
 		restoreRaw(os.Stdin, origState)
 	}
 	defer cleanup()
@@ -486,8 +486,12 @@ func (a *App) HandleEvent(ev Event) {
 		a.quit = true
 		return
 	case KeyCtrlC:
-		// If filtering or completing, cancel that first; otherwise quit hint / quit on double Ctrl-C
+		// In Vim Editor (Insert/Visual/Search/Pending/Complete), Ctrl-C returns to Normal mode like real Vim!
 		tab := a.activeTab()
+		if a.focus == FocusEditor && tab.Editor.HasPendingOrModalState() {
+			tab.Editor.HandleKey(ev, a.schema.Tables)
+			return
+		}
 		if tab.Editor.compOpen {
 			tab.Editor.compOpen = false
 			return
@@ -512,6 +516,11 @@ func (a *App) HandleEvent(ev Event) {
 		return
 	case KeyF2, KeyBackTab:
 		a.cycleFocus()
+		return
+	case KeyF3, KeyCtrlH:
+		a.modal = ModalHistory
+		a.modalInput = ""
+		a.modalSel = 0
 		return
 	case KeyF4, KeyCtrlG:
 		a.modal = ModalTimezone
@@ -548,7 +557,12 @@ func (a *App) HandleEvent(ev Event) {
 	case KeyCtrlL:
 		a.screen.ForceFullRedraw()
 		return
-	case KeyCtrlR, KeyCtrlH:
+	case KeyCtrlR:
+		// In Vim Normal mode, Ctrl-R performs Redo; outside Editor Normal mode it opens History.
+		if a.focus == FocusEditor && a.activeTab().Editor.Mode() == ModeNormal && !a.activeTab().Editor.IsSearching() {
+			a.activeTab().Editor.HandleKey(ev, a.schema.Tables)
+			return
+		}
 		a.modal = ModalHistory
 		a.modalInput = ""
 		a.modalSel = 0
@@ -566,17 +580,18 @@ func (a *App) HandleEvent(ev Event) {
 		a.focus = FocusEditor
 		return
 	case KeyCtrlW:
-		if a.focus == FocusEditor && len(a.tabs) == 1 {
-			a.activeTab().Editor.DeleteWordLeft()
+		if a.focus == FocusEditor && a.activeTab().Editor.Mode() == ModeInsert {
+			a.activeTab().Editor.HandleKey(ev, a.schema.Tables)
 			return
 		}
-		if len(a.tabs) > 1 && a.focus != FocusEditor {
+		if len(a.tabs) > 1 {
 			a.tabs = append(a.tabs[:a.curTab], a.tabs[a.curTab+1:]...)
 			if a.curTab >= len(a.tabs) {
 				a.curTab = len(a.tabs) - 1
 			}
 			return
 		}
+		return
 	case KeyAltDigit:
 		idx := int(ev.Rune - '1')
 		if idx >= 0 && idx < len(a.tabs) {
@@ -756,69 +771,12 @@ func (a *App) handleSidebarKey(ev Event) {
 
 func (a *App) handleEditorKey(ev Event) {
 	ed := a.activeTab().Editor
-
-	// Handle open autocomplete popup navigation
-	if ed.compOpen {
-		switch ev.Key {
-		case KeyEsc:
-			ed.compOpen = false
-			return
-		case KeyUp:
-			if ed.compSel > 0 {
-				ed.compSel--
-			} else {
-				ed.compSel = len(ed.compItems) - 1
-			}
-			return
-		case KeyDown:
-			ed.compSel = (ed.compSel + 1) % len(ed.compItems)
-			return
-		case KeyEnter, KeyTab:
-			ed.AcceptCompletion()
-			return
-		default:
-			ed.compOpen = false
-		}
+	// Tab in clean Normal mode cycles pane focus (Tab in Insert mode triggers SQL autocomplete)
+	if ev.Key == KeyTab && ed.Mode() == ModeNormal && !ed.HasPendingOrModalState() {
+		a.cycleFocus()
+		return
 	}
-
-	switch ev.Key {
-	case KeyTab, KeyCtrlSpace:
-		ed.TriggerCompletion(a.schema.Tables)
-	case KeyEnter:
-		ed.InsertNewline()
-	case KeyBackspace:
-		ed.Backspace()
-	case KeyDelete:
-		ed.Delete()
-	case KeyLeft:
-		ed.MoveLeft()
-	case KeyRight:
-		ed.MoveRight()
-	case KeyCtrlLeft:
-		ed.MoveWordLeft()
-	case KeyCtrlRight:
-		ed.MoveWordRight()
-	case KeyUp:
-		ed.MoveUp()
-	case KeyDown:
-		ed.MoveDown()
-	case KeyHome, KeyCtrlA:
-		ed.MoveHome()
-	case KeyEnd:
-		ed.MoveEnd()
-	case KeyCtrlK:
-		ed.DeleteToEnd()
-	case KeyCtrlU:
-		ed.DeleteToStart()
-	case KeyCtrlW:
-		ed.DeleteWordLeft()
-	case KeyCtrlZ:
-		ed.Undo()
-	case KeyEsc:
-		a.focus = FocusResults
-	case KeyRune:
-		ed.InsertRune(ev.Rune)
-	}
+	ed.HandleKey(ev, a.schema.Tables)
 }
 
 func (a *App) handleResultsKey(ev Event) {
@@ -1288,17 +1246,48 @@ func (a *App) Render() {
 	resH := remH - edH
 
 	// SQL Editor Pane
+	ed := a.activeTab().Editor
 	a.editorRect = rect{rightX, remY, rightW, edH}
 	edBorder, edTitle := th.Border, th.Title
 	if a.focus == FocusEditor || a.dragMode == dragEditorResults {
 		edBorder, edTitle = th.BorderActive, th.TitleActive
 	}
-	edRightHint := "F8 Run | Tab Complete | Alt+↑↓/Drag Resize"
-	if a.running {
+	var edRightHint string
+	switch {
+	case a.running:
 		edRightHint = fmt.Sprintf("%c Running %.1fs (Esc cancel)", spinnerFrames[a.runSpinner], time.Since(a.runStart).Seconds())
+	case ed.Mode() == ModeInsert:
+		edRightHint = "F8 Run | Tab Complete | Esc Normal"
+	case ed.Mode() == ModeVisual || ed.Mode() == ModeVisualLine:
+		edRightHint = "d/c/y/u/U Selection | Esc Normal"
+	default:
+		edRightHint = "F8 Run | i Insert | Alt+↑↓/Drag Resize"
 	}
 	sc.DrawBox(rightX, remY, rightW, edH, "SQL Editor", edRightHint, edBorder, edTitle)
-	// Centered drag handle indicator on the Editor/Results horizontal divider
+	// Vim mode badge right beside the Editor title
+	modeTag := " " + ed.ModeLabel() + " "
+	modeW := utf8.RuneCountInString(modeTag)
+	if rightW > 16+modeW {
+		modeStyle := th.TopBarBadge
+		switch ed.Mode() {
+		case ModeInsert:
+			modeStyle = NewStyle(234, 114, AttrBold)
+		case ModeVisual, ModeVisualLine:
+			modeStyle = th.TopBarTZ
+		}
+		if a.focus != FocusEditor {
+			modeStyle = th.TabInactive
+		}
+		sc.DrawText(rightX+15, remY, modeW, modeTag, modeStyle)
+	}
+	// Bottom border: active in-buffer search prompt or pending Vim operator/count, plus drag grip
+	if ed.IsSearching() {
+		prompt := " " + ed.SearchPrompt() + "_ "
+		sc.DrawTextEllipsis(rightX+2, remY+edH-1, maxInt(1, rightW/2-3), prompt, th.MatchHi)
+	} else if pend := ed.PendingDisplay(); pend != "" {
+		tag := " " + pend + " "
+		sc.DrawTextEllipsis(rightX+2, remY+edH-1, maxInt(1, rightW/2-3), tag, th.TopBarTZ)
+	}
 	if rightW >= 18 {
 		grip := " ═ ↕ ═ "
 		gripW := utf8.RuneCountInString(grip)
@@ -1309,7 +1298,7 @@ func (a *App) Render() {
 		}
 		sc.DrawText(gx, remY+edH-1, gripW, grip, gripStyle)
 	}
-	a.activeTab().Editor.Render(sc, th, rightX+1, remY+1, rightW-2, edH-2, a.focus == FocusEditor && a.modal == ModalNone)
+	ed.Render(sc, th, rightX+1, remY+1, rightW-2, edH-2, a.focus == FocusEditor && a.modal == ModalNone)
 
 	// Results Pane
 	resY := remY + edH
@@ -1517,10 +1506,25 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 			{"/", "Filter"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 		}
 	case FocusEditor:
-		hints = []hint{
-			{"F8/Ctrl-E", "Run"}, {"F6/F7", "Explain"}, {"Tab", "Complete"},
-			{"Alt+↑↓", "Resize"}, {"Ctrl-R", "History"}, {"Ctrl-T", "NewTab"},
-			{"Ctrl-S", "Export"}, {"F4", "TZ"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+		switch a.activeTab().Editor.Mode() {
+		case ModeInsert:
+			hints = []hint{
+				{"Esc", "Normal"}, {"F8", "Run"}, {"Tab/Ctrl-N", "Complete"},
+				{"Ctrl-W", "DelWord"}, {"Ctrl-U", "DelLine"}, {"Alt+↑↓", "Resize"},
+				{"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+			}
+		case ModeVisual, ModeVisualLine:
+			hints = []hint{
+				{"Esc", "Normal"}, {"d/c", "Del/Chg"}, {"y/p", "Yank/Put"},
+				{"u/U/~", "Case"}, {">/<", "Indent"}, {"o", "Swap"},
+				{"F8", "Run"}, {"F1", "Help"},
+			}
+		default:
+			hints = []hint{
+				{"F8", "Run"}, {"i/a/o", "Insert"}, {"v/V", "Visual"},
+				{"d/c/y/p", "Edit"}, {"u/Ctrl-R", "Undo/Redo"}, {"/", "Search"},
+				{"Alt+↑↓", "Resize"}, {"F3", "History"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+			}
 		}
 	case FocusResults:
 		hints = []hint{

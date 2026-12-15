@@ -480,3 +480,216 @@ func TestAppResizeEditorResultsAndSidebar(t *testing.T) {
 		t.Fatalf("expected sidebar width 45 after dragging border to col 44, got %d", app.sidebarRect.w)
 	}
 }
+
+func feedVim(ed *SQLEditor, seq string, tables []TableMeta) {
+	for _, r := range seq {
+		switch r {
+		case '\x1b':
+			ed.HandleKey(Event{IsKey: true, Key: KeyEsc}, tables)
+		case '\n':
+			ed.HandleKey(Event{IsKey: true, Key: KeyEnter}, tables)
+		default:
+			ed.HandleKey(Event{IsKey: true, Key: KeyRune, Rune: r}, tables)
+		}
+	}
+}
+
+func TestVimSQLEditorMotionsOperatorsTextObjectsAndModes(t *testing.T) {
+	// 1. Insert entry (i/a/A/o/O), Esc to Normal, grouped Insert Undo (u) & Redo (Ctrl-R)
+	ed := NewSQLEditor("SELECT * FROM site")
+	if ed.Mode() != ModeNormal {
+		t.Fatalf("expected initial ModeNormal, got %v", ed.Mode())
+	}
+	feedVim(ed, "0", nil)
+	if ed.col != 0 {
+		t.Fatalf("expected col 0 after '0', got %d", ed.col)
+	}
+	// Append semicolon at EOL with A;<Esc>, then open line below with o
+	feedVim(ed, "A;\x1b", nil)
+	if ed.Mode() != ModeNormal || ed.Text() != "SELECT * FROM site;" {
+		t.Fatalf("after A;<Esc>: mode=%v text=%q", ed.Mode(), ed.Text())
+	}
+	feedVim(ed, "oWHERE site_id = 1;\x1b", nil)
+	if ed.Text() != "SELECT * FROM site;\nWHERE site_id = 1;" {
+		t.Fatalf("after o...<Esc>: got %q", ed.Text())
+	}
+	// Entire 'o...<Esc>' session must undo in ONE 'u' press!
+	feedVim(ed, "u", nil)
+	if ed.Text() != "SELECT * FROM site;" {
+		t.Fatalf("expected single 'u' to undo whole insert session, got %q", ed.Text())
+	}
+	// Ctrl-R redoes it!
+	ed.HandleKey(Event{IsKey: true, Key: KeyCtrlR}, nil)
+	if ed.Text() != "SELECT * FROM site;\nWHERE site_id = 1;" {
+		t.Fatalf("expected Ctrl-R to redo, got %q", ed.Text())
+	}
+
+	// 2. Word motions (w/b/e), cw quirk (keeps trailing space & handles 1-char word), dw, d2w
+	ed2 := NewSQLEditor("SELECT a, foo FROM bar")
+	feedVim(ed2, "0w", nil) // cursor on 'a'
+	if ed2.col != 7 {
+		t.Fatalf("expected 'w' to land on 'a' (col 7), got col %d", ed2.col)
+	}
+	// cw on 1-char word 'a' must ONLY replace 'a', preserving ','!
+	feedVim(ed2, "cwcol1\x1b", nil)
+	if ed2.Text() != "SELECT col1, foo FROM bar" {
+		t.Fatalf("cw on 1-char word mismatch: got %q", ed2.Text())
+	}
+	// Change word 'foo' -> 'col2' using ciw, keeping spaces on both sides
+	feedVim(ed2, "2wciwcol2\x1b", nil)
+	if ed2.Text() != "SELECT col1, col2 FROM bar" {
+		t.Fatalf("ciw mismatch: got %q", ed2.Text())
+	}
+
+	// 3. Text objects: ci', di(, da(, % matching nested parens
+	ed3 := NewSQLEditor("SELECT * FROM site WHERE code = 'DC1-EAST' AND id IN (1, (2 + 3), 4);")
+	feedVim(ed3, "0ci'DC2-WEST\x1b", nil)
+	if !strings.Contains(ed3.Text(), "code = 'DC2-WEST'") {
+		t.Fatalf("ci' forward-seek mismatch: got %q", ed3.Text())
+	}
+	// Forward-seek ci( replaces inside outer IN (...) even with nested (2 + 3)!
+	feedVim(ed3, "ci(10, 20\x1b", nil)
+	if !strings.HasSuffix(ed3.Text(), "IN (10, 20);") {
+		t.Fatalf("ci( nested parens mismatch: got %q", ed3.Text())
+	}
+	// % jumps between matching '(' and ')'
+	feedVim(ed3, "0f(", nil)
+	openCol := ed3.col
+	feedVim(ed3, "%", nil)
+	if ed3.lines[0][ed3.col] != ')' || ed3.col <= openCol {
+		t.Fatalf("expected %% to jump to matching ')', openCol=%d curCol=%d", openCol, ed3.col)
+	}
+	feedVim(ed3, "%", nil)
+	if ed3.col != openCol {
+		t.Fatalf("expected second %% to jump back to '(', want %d got %d", openCol, ed3.col)
+	}
+
+	// 4. Linewise dd / yy / p / P, J join, >> / << indent, r replace, ~ toggle case
+	ed4 := NewSQLEditor("line1\nline2\nline3")
+	feedVim(ed4, "ggyyjp", nil) // yank line1, down to line2, put line1 below line2
+	if ed4.Text() != "line1\nline2\nline1\nline3" {
+		t.Fatalf("ggyyjp mismatch: got %q", ed4.Text())
+	}
+	feedVim(ed4, "dd", nil) // delete pasted line1
+	if ed4.Text() != "line1\nline2\nline3" {
+		t.Fatalf("dd mismatch: got %q", ed4.Text())
+	}
+	feedVim(ed4, "gg2>>", nil) // indent 2 lines
+	if ed4.Text() != "  line1\n  line2\nline3" {
+		t.Fatalf("2>> mismatch: got %q", ed4.Text())
+	}
+	feedVim(ed4, "gg2<<J", nil) // dedent 2 lines then join line1 & line2
+	if ed4.Text() != "line1 line2\nline3" {
+		t.Fatalf("2<<J mismatch: got %q", ed4.Text())
+	}
+	feedVim(ed4, "0rL", nil)
+	if ed4.Text() != "Line1 line2\nline3" {
+		t.Fatalf("rL mismatch: got %q", ed4.Text())
+	}
+
+	// 5. Visual & Visual-Line modes (U uppercase SQL keywords, d delete selection)
+	ed5 := NewSQLEditor("select id\nfrom users\nwhere active = true")
+	feedVim(ed5, "ggviwU", nil) // uppercase 'select' -> 'SELECT'
+	if !strings.HasPrefix(ed5.Text(), "SELECT id") {
+		t.Fatalf("visual viwU mismatch: got %q", ed5.Text())
+	}
+	feedVim(ed5, "jVd", nil) // V-Line delete second line ('from users')
+	if ed5.Text() != "SELECT id\nwhere active = true" {
+		t.Fatalf("V-Line Vd mismatch: got %q", ed5.Text())
+	}
+
+	// 6. Dot-repeat (.) on Insert sessions and Normal edits
+	ed6 := NewSQLEditor("col_a\ncol_b\ncol_c")
+	feedVim(ed6, "ggA,\x1bj.j.", nil)
+	if ed6.Text() != "col_a,\ncol_b,\ncol_c," {
+		t.Fatalf("dot-repeat A,<Esc> mismatch: got %q", ed6.Text())
+	}
+
+	// 7. Inline find f/t + ;/, repeat and in-buffer / search + n/N + *
+	ed7 := NewSQLEditor("alpha beta gamma alpha delta")
+	feedVim(ed7, "0fa;", nil) // find first 'a' after col 0 (col 4), then ';' finds next 'a' in 'beta' (col 9)
+	if ed7.col != 9 {
+		t.Fatalf("expected 0fa; to land at col 9, got %d", ed7.col)
+	}
+	feedVim(ed7, "0/gamma\n", nil)
+	if ed7.col != 11 {
+		t.Fatalf("expected /gamma to land at col 11, got %d", ed7.col)
+	}
+	feedVim(ed7, "0*", nil) // search word under cursor ('alpha') -> jumps to second 'alpha' at col 17
+	if ed7.col != 17 {
+		t.Fatalf("expected 0* to jump to second 'alpha' at col 17, got %d", ed7.col)
+	}
+
+	// 8. Verify Emacs keybinds (Ctrl-A, Ctrl-K, Ctrl-Z) are NOT active in the Vim editor
+	ed8 := NewSQLEditor("SELECT 123")
+	ed8.row, ed8.col = 0, 7
+	ed8.HandleKey(Event{IsKey: true, Key: KeyCtrlA}, nil)
+	ed8.HandleKey(Event{IsKey: true, Key: KeyCtrlK}, nil)
+	ed8.HandleKey(Event{IsKey: true, Key: KeyCtrlZ}, nil)
+	if ed8.col != 7 || ed8.Text() != "SELECT 123" {
+		t.Fatalf("expected Emacs Ctrl-A/K/Z to be no-ops in Vim editor, got col=%d text=%q", ed8.col, ed8.Text())
+	}
+}
+
+func TestAppVimIntegrationAndCursorShapes(t *testing.T) {
+	db, err := sandb.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	app := NewApp(db, ":memory:")
+	defer app.sess.Close()
+	app.screen.Resize(120, 36)
+	app.focus = FocusEditor
+	ed := app.activeTab().Editor
+	ed.SetText("SELECT 1;")
+
+	// 1. Entering Insert mode via 'i', typing, and hitting Ctrl-C must return to Normal mode (NOT quit!)
+	app.HandleEvent(Event{IsKey: true, Key: KeyRune, Rune: 'A'})
+	if ed.Mode() != ModeInsert {
+		t.Fatalf("expected ModeInsert after 'A'")
+	}
+	app.Render()
+	var frameIns bytes.Buffer
+	_ = app.screen.Flush(&frameIns)
+	if !strings.Contains(frameIns.String(), "INSERT") || !strings.Contains(frameIns.String(), "\x1b[6 q") {
+		t.Fatalf("expected INSERT badge and bar cursor escape sequence (\\x1b[6 q)")
+	}
+
+	app.HandleEvent(Event{IsKey: true, Key: KeyRune, Rune: ' '})
+	app.HandleEvent(Event{IsKey: true, Key: KeyCtrlC})
+	if app.quit || ed.Mode() != ModeNormal {
+		t.Fatalf("expected Ctrl-C in Insert mode to exit to Normal mode without quitting (quit=%v mode=%v)", app.quit, ed.Mode())
+	}
+
+	app.Render()
+	var frameNorm bytes.Buffer
+	_ = app.screen.Flush(&frameNorm)
+	if !strings.Contains(frameNorm.String(), "NORMAL") || !strings.Contains(frameNorm.String(), "\x1b[2 q") {
+		t.Fatalf("expected NORMAL badge and block cursor escape sequence (\\x1b[2 q)")
+	}
+
+	// 2. Undo (u) and Redo (Ctrl-R) work inside Editor Normal mode (Ctrl-R must NOT open History modal!)
+	app.HandleEvent(Event{IsKey: true, Key: KeyRune, Rune: 'u'})
+	if ed.Text() != "SELECT 1;" {
+		t.Fatalf("expected 'u' to undo space, got %q", ed.Text())
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyCtrlR})
+	if app.modal != ModalNone || ed.Text() != "SELECT 1; " {
+		t.Fatalf("expected Ctrl-R in Normal mode to Redo without opening modal (modal=%v text=%q)", app.modal, ed.Text())
+	}
+
+	// 3. F3 opens History modal cleanly
+	app.HandleEvent(Event{IsKey: true, Key: KeyF3})
+	if app.modal != ModalHistory {
+		t.Fatalf("expected F3 to open ModalHistory, got %v", app.modal)
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyEsc})
+
+	// 4. Tab in clean Normal mode cycles focus out to Results
+	app.HandleEvent(Event{IsKey: true, Key: KeyTab})
+	if app.focus != FocusResults {
+		t.Fatalf("expected Tab in Normal mode to cycle focus to Results, got %v", app.focus)
+	}
+}

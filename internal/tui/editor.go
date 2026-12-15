@@ -18,8 +18,18 @@ type CompletionItem struct {
 	Kind string // "TBL", "COL", "KW", "FN"
 }
 
-// SQLEditor is a multi-line SQL editor with syntax highlighting, undo, mouse positioning,
-// and schema-aware popup autocompletion.
+// VimMode identifies the active modal editing state of SQLEditor.
+type VimMode uint8
+
+const (
+	ModeNormal VimMode = iota
+	ModeInsert
+	ModeVisual
+	ModeVisualLine
+)
+
+// SQLEditor is a multi-line Vim-modal SQL editor with syntax highlighting, undo/redo,
+// visual selection, text objects, dot-repeat, mouse positioning, and schema-aware popup autocompletion.
 type SQLEditor struct {
 	lines   [][]rune
 	row     int
@@ -27,6 +37,41 @@ type SQLEditor struct {
 	scrollY int
 	scrollX int
 	undo    []editorSnap
+	redo    []editorSnap
+
+	// Vim modal state
+	mode         VimMode
+	inInsertGrp  bool
+	visAnchorRow int
+	visAnchorCol int
+
+	// Pending Vim command state
+	countBuf   string
+	opCountBuf string
+	pendingOp  rune // 0, 'd', 'c', 'y', '>', '<'
+	pendingSub rune // 0, 'g', 'r', 'f', 'F', 't', 'T', 'i', 'a'
+
+	// Unnamed yank/delete register
+	regText     string
+	regLinewise bool
+
+	// Last inline character find (f/F/t/T) for ; / , repeat
+	lastFindKind rune
+	lastFindChar rune
+
+	// In-buffer search (/, ?, n, N, *, #)
+	searchActive  bool
+	searchBack    bool
+	searchInput   string
+	searchPattern string
+
+	// Dot-repeat (.) recording
+	recordingDot bool
+	curEditSeq   []Event
+	lastEditSeq  []Event
+	replayingDot bool
+
+	lastViewH int
 
 	// Autocomplete popup state
 	compOpen   bool
@@ -65,6 +110,10 @@ func (e *SQLEditor) SetText(s string) {
 	e.scrollY = 0
 	e.scrollX = 0
 	e.compOpen = false
+	e.mode = ModeNormal
+	e.inInsertGrp = false
+	e.clearPending()
+	e.searchActive = false
 }
 
 func (e *SQLEditor) pushUndo() {
@@ -73,27 +122,68 @@ func (e *SQLEditor) pushUndo() {
 		return
 	}
 	e.undo = append(e.undo, snap)
-	if len(e.undo) > 100 {
-		e.undo = e.undo[len(e.undo)-100:]
+	e.redo = nil
+	if len(e.undo) > 200 {
+		e.undo = e.undo[len(e.undo)-200:]
 	}
+}
+
+func (e *SQLEditor) pushUndoIfNeeded() {
+	if !e.inInsertGrp {
+		e.pushUndo()
+	}
+}
+
+func (e *SQLEditor) restoreSnap(s editorSnap) {
+	raw := strings.Split(s.text, "\n")
+	e.lines = make([][]rune, len(raw))
+	for i, ln := range raw {
+		e.lines[i] = []rune(ln)
+	}
+	if len(e.lines) == 0 {
+		e.lines = [][]rune{{}}
+	}
+	e.row = minInt(maxInt(s.row, 0), len(e.lines)-1)
+	e.col = minInt(maxInt(s.col, 0), len(e.lines[e.row]))
+	if e.mode == ModeNormal {
+		e.clampNormalCol()
+	}
+	e.compOpen = false
 }
 
 func (e *SQLEditor) Undo() bool {
 	if len(e.undo) == 0 {
 		return false
 	}
+	cur := editorSnap{text: e.Text(), row: e.row, col: e.col}
 	last := e.undo[len(e.undo)-1]
 	e.undo = e.undo[:len(e.undo)-1]
-	e.SetText(last.text)
-	e.row = minInt(last.row, len(e.lines)-1)
-	e.col = minInt(last.col, len(e.lines[e.row]))
-	e.compOpen = false
+	e.redo = append(e.redo, cur)
+	if len(e.redo) > 200 {
+		e.redo = e.redo[len(e.redo)-200:]
+	}
+	e.restoreSnap(last)
+	return true
+}
+
+func (e *SQLEditor) Redo() bool {
+	if len(e.redo) == 0 {
+		return false
+	}
+	cur := editorSnap{text: e.Text(), row: e.row, col: e.col}
+	next := e.redo[len(e.redo)-1]
+	e.redo = e.redo[:len(e.redo)-1]
+	e.undo = append(e.undo, cur)
+	e.restoreSnap(next)
 	return true
 }
 
 func (e *SQLEditor) InsertRune(r rune) {
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
 	nl := make([]rune, len(ln)+1)
 	copy(nl, ln[:e.col])
 	nl[e.col] = r
@@ -106,8 +196,11 @@ func (e *SQLEditor) InsertText(s string) {
 	if s == "" {
 		return
 	}
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	e.compOpen = false
+	if e.col > len(e.lines[e.row]) {
+		e.col = len(e.lines[e.row])
+	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	parts := strings.Split(s, "\n")
@@ -143,9 +236,12 @@ func (e *SQLEditor) InsertText(s string) {
 }
 
 func (e *SQLEditor) InsertNewline() {
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	e.compOpen = false
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
 	// Auto-indent: copy leading spaces from current line
 	indent := 0
 	for indent < e.col && indent < len(ln) && ln[indent] == ' ' {
@@ -172,9 +268,12 @@ func (e *SQLEditor) Backspace() {
 	if e.col == 0 && e.row == 0 {
 		return
 	}
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	if e.col > 0 {
 		ln := e.lines[e.row]
+		if e.col > len(ln) {
+			e.col = len(ln)
+		}
 		e.lines[e.row] = append(ln[:e.col-1], ln[e.col:]...)
 		e.col--
 		return
@@ -192,12 +291,12 @@ func (e *SQLEditor) Backspace() {
 func (e *SQLEditor) Delete() {
 	ln := e.lines[e.row]
 	if e.col < len(ln) {
-		e.pushUndo()
+		e.pushUndoIfNeeded()
 		e.lines[e.row] = append(ln[:e.col], ln[e.col+1:]...)
 		return
 	}
 	if e.row+1 < len(e.lines) {
-		e.pushUndo()
+		e.pushUndoIfNeeded()
 		merged := append(append([]rune(nil), ln...), e.lines[e.row+1]...)
 		e.lines[e.row] = merged
 		e.lines = append(e.lines[:e.row+1], e.lines[e.row+2:]...)
@@ -207,7 +306,7 @@ func (e *SQLEditor) Delete() {
 func (e *SQLEditor) DeleteToEnd() {
 	ln := e.lines[e.row]
 	if e.col < len(ln) {
-		e.pushUndo()
+		e.pushUndoIfNeeded()
 		e.lines[e.row] = append([]rune(nil), ln[:e.col]...)
 	} else if e.row+1 < len(e.lines) {
 		e.Delete()
@@ -218,8 +317,11 @@ func (e *SQLEditor) DeleteToStart() {
 	if e.col == 0 {
 		return
 	}
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
 	e.lines[e.row] = append([]rune(nil), ln[e.col:]...)
 	e.col = 0
 }
@@ -229,8 +331,11 @@ func (e *SQLEditor) DeleteWordLeft() {
 		e.Backspace()
 		return
 	}
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
 	p := e.col
 	for p > 0 && unicode.IsSpace(ln[p-1]) {
 		p--
@@ -345,6 +450,12 @@ func (e *SQLEditor) Click(relX, relY, gutterW int) {
 		targetCol = len(e.lines[e.row])
 	}
 	e.col = targetCol
+	if e.mode == ModeVisual || e.mode == ModeVisualLine {
+		e.mode = ModeNormal
+	}
+	if e.mode == ModeNormal {
+		e.clampNormalCol()
+	}
 }
 
 func (e *SQLEditor) ensureVisible(viewW, viewH int) {
@@ -474,7 +585,7 @@ func (e *SQLEditor) AcceptCompletion() bool {
 	}
 	chosen := e.compItems[e.compSel].Text
 	prefRunes := len([]rune(e.compPrefix))
-	e.pushUndo()
+	e.pushUndoIfNeeded()
 	ln := e.lines[e.row]
 	start := maxInt(0, e.col-prefRunes)
 	ins := []rune(chosen)
@@ -537,6 +648,7 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 	if w <= 0 || h <= 0 {
 		return
 	}
+	e.lastViewH = h
 	sc.FillRect(x, y, w, h, ' ', th.Base)
 
 	gutterDigits := len(fmt.Sprintf("%d", maxInt(len(e.lines), 9)))
@@ -546,7 +658,26 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 		gutterW = 0
 		textW = w
 	}
+
+	dispCol := e.col
+	if e.mode != ModeInsert && len(e.lines[e.row]) > 0 && dispCol >= len(e.lines[e.row]) {
+		dispCol = len(e.lines[e.row]) - 1
+	}
+	savedCol := e.col
+	e.col = dispCol
 	e.ensureVisible(textW, h)
+	e.col = savedCol
+
+	// Compute visual selection bounds if in Visual / Visual-Line mode
+	hasVis := e.mode == ModeVisual || e.mode == ModeVisualLine
+	var visS, visE editorPos
+	if hasVis {
+		visS, visE = e.visualBounds()
+	}
+	searchNeedle := ""
+	if e.searchActive && e.searchInput != "" {
+		searchNeedle = strings.ToLower(e.searchInput)
+	}
 
 	for vy := 0; vy < h; vy++ {
 		lineIdx := e.scrollY + vy
@@ -577,6 +708,31 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 			rowBG = th.RowAlt.BG
 			sc.FillRect(x+gutterW, sy, textW, 1, ' ', th.RowAlt)
 		}
+		if hasVis && e.mode == ModeVisualLine && lineIdx >= visS.row && lineIdx <= visE.row {
+			sc.FillRect(x+gutterW, sy, textW, 1, ' ', th.Selected)
+		}
+
+		// Optional live search match mask on this line
+		var matchMask []bool
+		if searchNeedle != "" && len(ln) > 0 {
+			lowerLn := strings.ToLower(string(ln))
+			nRunes := len([]rune(searchNeedle))
+			for idx := 0; idx < len(lowerLn); {
+				pos := strings.Index(lowerLn[idx:], searchNeedle)
+				if pos < 0 {
+					break
+				}
+				if matchMask == nil {
+					matchMask = make([]bool, len(ln))
+				}
+				rStart := len([]rune(lowerLn[:idx+pos]))
+				for k := rStart; k < rStart+nRunes && k < len(ln); k++ {
+					matchMask[k] = true
+				}
+				idx += pos + len(searchNeedle)
+			}
+		}
+
 		for vx := 0; vx < textW; vx++ {
 			ci := e.scrollX + vx
 			if ci >= len(ln) {
@@ -584,21 +740,31 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 			}
 			st := styles[ci]
 			st.BG = rowBG
+			if hasVis && e.cellInVisual(lineIdx, ci, visS, visE) {
+				st = th.Selected
+			} else if matchMask != nil && matchMask[ci] {
+				st = th.MatchHi
+			}
 			sc.SetCell(x+gutterW+vx, sy, ln[ci], st)
 		}
 	}
 
 	if focused {
-		curX := x + gutterW + (e.col - e.scrollX)
+		curX := x + gutterW + (dispCol - e.scrollX)
 		curY := y + (e.row - e.scrollY)
 		if curX >= x+gutterW && curX < x+w && curY >= y && curY < y+h {
+			if e.mode == ModeInsert {
+				sc.SetCursorShape(CursorBar)
+			} else {
+				sc.SetCursorShape(CursorBlock)
+			}
 			sc.ShowCursor(curX, curY)
 		}
 	}
 
 	// Render floating autocomplete popup if open
 	if focused && e.compOpen && len(e.compItems) > 0 {
-		e.renderCompletionPopup(sc, th, x+gutterW+(e.col-e.scrollX), y+(e.row-e.scrollY), x, y, w, h)
+		e.renderCompletionPopup(sc, th, x+gutterW+(dispCol-e.scrollX), y+(e.row-e.scrollY), x, y, w, h)
 	}
 }
 

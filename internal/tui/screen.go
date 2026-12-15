@@ -156,16 +156,28 @@ type Cell struct {
 
 // Screen is a zero-flicker double-buffered 2D terminal cell grid.
 type Screen struct {
-	w, h        int
-	front       []Cell
-	back        []Cell
-	forceFull   bool
-	cursorVis   bool
-	cursorX     int
-	cursorY     int
-	outBuf      bytes.Buffer
-	lastFlushNS int64
+	w, h      int
+	front     []Cell
+	back      []Cell
+	forceFull bool
+	cursorVis bool
+	cursorX   int
+	cursorY   int
+	// Cursor shape (DECSCUSR)
+	cursorShape     CursorShape
+	lastCursorShape CursorShape
+	outBuf          bytes.Buffer
+	lastFlushNS     int64
 }
+
+// CursorShape controls hardware terminal cursor style (DECSCUSR).
+type CursorShape uint8
+
+const (
+	CursorDefault CursorShape = 0
+	CursorBlock   CursorShape = 2
+	CursorBar     CursorShape = 6
+)
 
 func NewScreen(w, h int) *Screen {
 	s := &Screen{}
@@ -343,6 +355,10 @@ func (s *Screen) ShowCursor(x, y int) {
 	s.cursorY = y
 }
 
+func (s *Screen) SetCursorShape(shape CursorShape) {
+	s.cursorShape = shape
+}
+
 func (s *Screen) HideCursor() {
 	s.cursorVis = false
 }
@@ -392,6 +408,12 @@ func (s *Screen) Flush(w io.Writer) error {
 
 	// Position & reveal hardware cursor if requested (e.g. inside SQL editor or modal prompt)
 	if s.cursorVis && s.cursorX >= 0 && s.cursorX < s.w && s.cursorY >= 0 && s.cursorY < s.h {
+		if s.cursorShape != s.lastCursorShape {
+			buf.WriteString("\x1b[")
+			buf.WriteString(strconv.Itoa(int(s.cursorShape)))
+			buf.WriteString(" q")
+			s.lastCursorShape = s.cursorShape
+		}
 		writeMoveCursor(buf, s.cursorX, s.cursorY)
 		buf.WriteString("\x1b[?25h")
 	}
