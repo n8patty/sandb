@@ -330,11 +330,12 @@ func (a *App) renderHelpModal(sc *Screen) {
 		hdr  bool
 	}{
 		{"GLOBAL", "", true},
-		{"F5 / Ctrl-E / Alt-Enter", "Execute SQL in active query tab", false},
+		{"F8 / Ctrl-E / Alt-Enter", "Execute SQL in active query tab", false},
 		{"F6 / F7", "Run EXPLAIN / EXPLAIN ANALYZE on current SQL", false},
 		{"F2 / Shift-Tab", "Cycle focus: Schema Sidebar → SQL Editor → Results", false},
+		{"Ctrl/Alt+↑↓ / Drag", "Resize SQL Editor & Results panes (+ / - outside Editor)", false},
+		{"Alt+←→ / [ ] / Drag", "Resize Schema Sidebar width (Ctrl-B toggle sidebar)", false},
 		{"Ctrl-T / Ctrl-W", "New query tab / Close current tab (Alt-1..9 switch)", false},
-		{"Ctrl-B / [ / ]", "Toggle Schema Sidebar / Narrow or Widen sidebar", false},
 		{"Ctrl-R / Ctrl-H", "Fuzzy-search persistent query history", false},
 		{"Ctrl-S", "Export results or full DB (CSV, JSON, JSON-Pretty, JSONL)", false},
 		{"F4 / Ctrl-G", "Switch active session timezone (SET TIME ZONE)", false},

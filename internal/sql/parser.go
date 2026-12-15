@@ -985,24 +985,63 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 		}
 	case KwDROP:
 		p.advance()
-		if _, err := p.expect(KwCONSTRAINT); err != nil {
-			return nil, err
-		}
-		ifExists := false
-		if p.cur.Kind == KwIF {
+		if p.cur.Kind == KwCONSTRAINT {
 			p.advance()
-			if _, err := p.expect(KwEXISTS); err != nil {
+			ifExists := false
+			if p.cur.Kind == KwIF {
+				p.advance()
+				if _, err := p.expect(KwEXISTS); err != nil {
+					return nil, err
+				}
+				ifExists = true
+			}
+			cname, err := p.expectIdent()
+			if err != nil {
 				return nil, err
 			}
-			ifExists = true
+			cascade := false
+			if p.cur.Kind == TokIdent {
+				if strings.EqualFold(p.cur.Text, "CASCADE") {
+					cascade = true
+					p.advance()
+				} else if strings.EqualFold(p.cur.Text, "RESTRICT") {
+					p.advance()
+				}
+			}
+			stmt.Action = AlterDropConstraint
+			stmt.ConstraintName = cname
+			stmt.IfExists = ifExists
+			stmt.Cascade = cascade
+		} else {
+			if p.cur.Kind == KwCOLUMN {
+				p.advance()
+			}
+			ifExists := false
+			if p.cur.Kind == KwIF {
+				p.advance()
+				if _, err := p.expect(KwEXISTS); err != nil {
+					return nil, err
+				}
+				ifExists = true
+			}
+			colName, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			cascade := false
+			if p.cur.Kind == TokIdent {
+				if strings.EqualFold(p.cur.Text, "CASCADE") {
+					cascade = true
+					p.advance()
+				} else if strings.EqualFold(p.cur.Text, "RESTRICT") {
+					p.advance()
+				}
+			}
+			stmt.Action = AlterDropColumn
+			stmt.ColumnName = colName
+			stmt.IfExists = ifExists
+			stmt.Cascade = cascade
 		}
-		cname, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		stmt.Action = AlterDropConstraint
-		stmt.ConstraintName = cname
-		stmt.IfExists = ifExists
 	case KwRENAME:
 		p.advance()
 		if _, err := p.expect(KwTO); err != nil {

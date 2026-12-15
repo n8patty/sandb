@@ -58,12 +58,21 @@ func TestInputParserKeysAndSGRMouse(t *testing.T) {
 		r    rune
 	}{
 		{"up", []byte("\x1b[A"), KeyUp, 0},
+		{"ctrl-up", []byte("\x1b[1;5A"), KeyCtrlUp, 0},
+		{"ctrl-down", []byte("\x1b[1;5B"), KeyCtrlDown, 0},
 		{"ctrl-right", []byte("\x1b[1;5C"), KeyCtrlRight, 0},
+		{"alt-up-csi", []byte("\x1b[1;3A"), KeyAltUp, 0},
+		{"alt-down-csi", []byte("\x1b[1;3B"), KeyAltDown, 0},
+		{"alt-right-csi", []byte("\x1b[1;3C"), KeyAltRight, 0},
+		{"alt-left-csi", []byte("\x1b[1;3D"), KeyAltLeft, 0},
+		{"alt-up-esc2", []byte("\x1b\x1b[A"), KeyAltUp, 0},
+		{"alt-down-esc2", []byte("\x1b\x1b[B"), KeyAltDown, 0},
 		{"shift-tab", []byte("\x1b[Z"), KeyBackTab, 0},
 		{"f1-ss3", []byte("\x1bOP"), KeyF1, 0},
 		{"f5", []byte("\x1b[15~"), KeyF5, 0},
 		{"f6", []byte("\x1b[17~"), KeyF6, 0},
 		{"f7", []byte("\x1b[18~"), KeyF7, 0},
+		{"f8", []byte("\x1b[19~"), KeyF8, 0},
 		{"ctrl-enter-kitty", []byte("\x1b[13;5u"), KeyCtrlEnter, 0},
 		{"ctrl-enter-xterm", []byte("\x1b[27;5;13~"), KeyCtrlEnter, 0},
 		{"alt-enter", []byte("\x1b\r"), KeyAltEnter, 0},
@@ -84,10 +93,18 @@ func TestInputParserKeysAndSGRMouse(t *testing.T) {
 		t.Fatalf("expected standalone ESC to signal needMore=true")
 	}
 
-	// SGR Mouse click & wheel
+	// SGR Mouse click, drag, release & wheel
 	ev, n, needMore := ParseInputEvent([]byte("\x1b[<0;15;8M"))
 	if needMore || n == 0 || !ev.IsMouse || ev.MouseBtn != MouseLeft || ev.MouseAction != MousePress || ev.MouseX != 14 || ev.MouseY != 7 {
 		t.Fatalf("SGR left click parse mismatch: %+v n=%d", ev, n)
+	}
+	ev, _, _ = ParseInputEvent([]byte("\x1b[<32;15;14M"))
+	if !ev.IsMouse || ev.MouseBtn != MouseLeft || ev.MouseAction != MouseDrag || ev.MouseX != 14 || ev.MouseY != 13 {
+		t.Fatalf("SGR drag parse mismatch: %+v", ev)
+	}
+	ev, _, _ = ParseInputEvent([]byte("\x1b[<0;15;14m"))
+	if !ev.IsMouse || ev.MouseBtn != MouseLeft || ev.MouseAction != MouseRelease || ev.MouseX != 14 || ev.MouseY != 13 {
+		t.Fatalf("SGR release parse mismatch: %+v", ev)
 	}
 	ev, _, _ = ParseInputEvent([]byte("\x1b[<65;10;5M"))
 	if !ev.IsMouse || ev.MouseBtn != MouseWheelDown {
@@ -264,9 +281,9 @@ func TestAppEndToEndWorkflowWithSandb(t *testing.T) {
 		t.Fatalf("expected SchemaTree to detect FK badge on block_array.site_id")
 	}
 
-	// 2. Run SQL query asynchronously via F5 and await completion
+	// 2. Run SQL query asynchronously via F8 and await completion
 	app.activeTab().Editor.SetText("SELECT a.array_name, s.site_code, s.created_at FROM block_array a JOIN site s ON a.site_id = s.site_id ORDER BY a.array_id;")
-	app.HandleEvent(Event{IsKey: true, Key: KeyF5})
+	app.HandleEvent(Event{IsKey: true, Key: KeyF8})
 	select {
 	case qm := <-app.queryDoneCh:
 		app.handleQueryDone(qm)
@@ -343,7 +360,7 @@ func TestAppEndToEndWorkflowWithSandb(t *testing.T) {
 		t.Fatalf("expected 2 tabs with tab 1 active")
 	}
 	app.activeTab().Editor.SetText("BEGIN;")
-	app.HandleEvent(Event{IsKey: true, Key: KeyF5})
+	app.HandleEvent(Event{IsKey: true, Key: KeyF8})
 	qm := <-app.queryDoneCh
 	app.handleQueryDone(qm)
 	if !app.sess.InTx() {
@@ -356,5 +373,110 @@ func TestAppEndToEndWorkflowWithSandb(t *testing.T) {
 	}
 	if !strings.Contains(frame.String(), "TX ACTIVE") || !strings.Contains(frame.String(), "TZ:America/Chicago") {
 		t.Fatalf("expected TX ACTIVE and TZ:America/Chicago badges in rendered frame")
+	}
+}
+
+func TestAppResizeEditorResultsAndSidebar(t *testing.T) {
+	db, err := sandb.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	app := NewApp(db, ":memory:")
+	defer app.sess.Close()
+	app.screen.Resize(120, 36)
+	app.Render()
+
+	initEdH := app.editorRect.h
+	initResH := app.resultsRect.h
+	initSideW := app.sidebarRect.w
+
+	// 1. Keyboard resize Editor/Results works even while SQL Editor is focused (Ctrl/Alt+Down grows past 50% height!)
+	app.focus = FocusEditor
+	for i := 0; i < 14; i++ {
+		app.HandleEvent(Event{IsKey: true, Key: KeyCtrlDown})
+	}
+	app.Render()
+	if app.editorRect.h != initEdH+14 {
+		t.Fatalf("expected editor to grow by 14 rows past 50%% cap (want %d, got %d)", initEdH+14, app.editorRect.h)
+	}
+	if app.resultsRect.h != initResH-14 {
+		t.Fatalf("expected results pane to shrink by 14 rows (want %d, got %d)", initResH-14, app.resultsRect.h)
+	}
+
+	// Shrink back with Alt+Up down to minimum (4 rows)
+	for i := 0; i < 30; i++ {
+		app.HandleEvent(Event{IsKey: true, Key: KeyAltUp})
+	}
+	app.Render()
+	if app.editorRect.h != 4 {
+		t.Fatalf("expected editor clamped to min height 4, got %d", app.editorRect.h)
+	}
+	if app.resultsRect.h != (36-3)-4 {
+		t.Fatalf("expected results pane to take remaining height %d, got %d", (36-3)-4, app.resultsRect.h)
+	}
+
+	// 2. Keyboard resize Sidebar globally via Alt+Right / Alt+Left
+	app.HandleEvent(Event{IsKey: true, Key: KeyAltRight})
+	app.HandleEvent(Event{IsKey: true, Key: KeyAltRight})
+	app.Render()
+	if app.sidebarRect.w != initSideW+6 {
+		t.Fatalf("expected sidebar widened by 6 cols (want %d, got %d)", initSideW+6, app.sidebarRect.w)
+	}
+	app.HandleEvent(Event{IsKey: true, Key: KeyAltLeft})
+	app.Render()
+	if app.sidebarRect.w != initSideW+3 {
+		t.Fatalf("expected sidebar narrowed by 3 cols (want %d, got %d)", initSideW+3, app.sidebarRect.w)
+	}
+
+	// 3. Mouse drag on Editor bottom divider resizes Editor & Results smoothly
+	divY := app.editorRect.y + app.editorRect.h - 1
+	divX := app.editorRect.x + 10
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MousePress, MouseX: divX, MouseY: divY})
+	if app.dragMode != dragEditorResults {
+		t.Fatalf("expected dragEditorResults mode on Editor bottom border press")
+	}
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseDrag, MouseX: divX, MouseY: divY + 12})
+	app.Render()
+	if app.editorRect.h != 16 {
+		t.Fatalf("expected editor height 16 after dragging down 12 rows, got %d", app.editorRect.h)
+	}
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseRelease, MouseX: divX, MouseY: divY + 12})
+	if app.dragMode != dragNone {
+		t.Fatalf("expected dragMode cleared on release")
+	}
+
+	// 4. Clicking Results sub-tab pill (2:Explain) still switches views without initiating drag
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MousePress, MouseX: app.resSubRect.x + 15, MouseY: app.resSubRect.y})
+	if app.dragMode != dragNone || app.activeTab().SubView != SubViewExplain {
+		t.Fatalf("expected clicking 2:Explain pill to switch subview without dragging (drag=%v subview=%v)", app.dragMode, app.activeTab().SubView)
+	}
+
+	// 5. Dragging Results top border to the right of sub-tab pills ALSO resizes Editor/Results cleanly
+	resTopY := app.resultsRect.y
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MousePress, MouseX: app.resSubRect.x + 50, MouseY: resTopY})
+	if app.dragMode != dragEditorResults {
+		t.Fatalf("expected dragEditorResults on empty Results top border press")
+	}
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseDrag, MouseX: app.resSubRect.x + 50, MouseY: resTopY - 4})
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseRelease, MouseX: app.resSubRect.x + 50, MouseY: resTopY - 4})
+	app.Render()
+	if app.editorRect.h != 12 {
+		t.Fatalf("expected editor height 12 after dragging Results top border up 4 rows, got %d", app.editorRect.h)
+	}
+
+	// 6. Mouse drag on Sidebar vertical border resizes Sidebar width
+	sbEdgeX := app.sidebarRect.x + app.sidebarRect.w - 1
+	sbMidY := app.sidebarRect.y + 5
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MousePress, MouseX: sbEdgeX, MouseY: sbMidY})
+	if app.dragMode != dragSidebar {
+		t.Fatalf("expected dragSidebar mode on Sidebar right border press")
+	}
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseDrag, MouseX: 44, MouseY: sbMidY})
+	app.HandleEvent(Event{IsMouse: true, MouseBtn: MouseLeft, MouseAction: MouseRelease, MouseX: 44, MouseY: sbMidY})
+	app.Render()
+	if app.sidebarRect.w != 45 {
+		t.Fatalf("expected sidebar width 45 after dragging border to col 44, got %d", app.sidebarRect.w)
 	}
 }

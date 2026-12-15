@@ -717,6 +717,219 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConst
 	return nil
 }
 
+func containsInt(s []int, target int) bool {
+	for _, v := range s {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func shiftIndicesAfterDrop(s []int, dropIdx int) []int {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make([]int, len(s))
+	for i, v := range s {
+		if v > dropIdx {
+			out[i] = v - 1
+		} else {
+			out[i] = v
+		}
+	}
+	return out
+}
+
+// ValidateDropColumn checks whether colName can be dropped from tableName before mutating storage or WAL.
+// Returns (td, dropIdx, exists, err). When ifExists is true and the column does not exist, returns (td, -1, false, nil).
+func (c *Catalog) ValidateDropColumn(tableName, colName string, ifExists, cascade bool) (*TableDef, int, bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return nil, -1, false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	dropIdx := td.ColIndex(colName)
+	if dropIdx < 0 {
+		if ifExists {
+			return td, -1, false, nil
+		}
+		return nil, -1, false, fmt.Errorf("%w: %s on table %s", ErrColumnNotFound, colName, td.Name)
+	}
+	if len(td.Columns) <= 1 {
+		return nil, -1, false, fmt.Errorf("cannot drop the only column %q on table %q", td.Columns[dropIdx].Name, td.Name)
+	}
+	if !td.HasImplicitRowID && containsInt(td.PKCols, dropIdx) {
+		return nil, -1, false, fmt.Errorf("cannot drop PRIMARY KEY column %q on table %q", td.Columns[dropIdx].Name, td.Name)
+	}
+	if !cascade {
+		for _, other := range c.tables {
+			if other.ID == td.ID {
+				continue
+			}
+			for _, fk := range other.ForeignKeys {
+				if strings.EqualFold(fk.RefTable, td.Name) && containsInt(fk.RefColIndices, dropIdx) {
+					return nil, -1, false, fmt.Errorf("%w: cannot drop column %q on table %q because foreign key %q on table %q depends on it",
+						ErrForeignKeyDependency, td.Columns[dropIdx].Name, td.Name, fk.Name, other.Name)
+				}
+			}
+		}
+	}
+	return td, dropIdx, true, nil
+}
+
+// DropColumn removes colName from tableName's schema, drops dependent same-table indexes/checks/FKs
+// (and cross-table referencing FKs when cascade is true), shifts all remaining column indices, and
+// persists updated catalog entries. Caller must rewrite existing stored tuples beforehand.
+func (c *Catalog) DropColumn(tableName, colName string, ifExists, cascade bool, dropCheckNames []string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	dropIdx := td.ColIndex(colName)
+	if dropIdx < 0 {
+		if ifExists {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: %s on table %s", ErrColumnNotFound, colName, td.Name)
+	}
+	if len(td.Columns) <= 1 {
+		return false, fmt.Errorf("cannot drop the only column %q on table %q", td.Columns[dropIdx].Name, td.Name)
+	}
+	if !td.HasImplicitRowID && containsInt(td.PKCols, dropIdx) {
+		return false, fmt.Errorf("cannot drop PRIMARY KEY column %q on table %q", td.Columns[dropIdx].Name, td.Name)
+	}
+
+	// Pre-check cross-table FK dependencies before mutating any table.
+	if !cascade {
+		for _, other := range c.tables {
+			if other.ID == td.ID {
+				continue
+			}
+			for _, fk := range other.ForeignKeys {
+				if strings.EqualFold(fk.RefTable, td.Name) && containsInt(fk.RefColIndices, dropIdx) {
+					return false, fmt.Errorf("%w: cannot drop column %q on table %q because foreign key %q on table %q depends on it",
+						ErrForeignKeyDependency, td.Columns[dropIdx].Name, td.Name, fk.Name, other.Name)
+				}
+			}
+		}
+	}
+
+	// 1. Update or CASCADE-drop cross-table FKs referencing td.
+	for _, other := range c.tables {
+		if other.ID == td.ID {
+			continue
+		}
+		modified := false
+		kept := make([]ForeignKeyDef, 0, len(other.ForeignKeys))
+		for _, fk := range other.ForeignKeys {
+			if strings.EqualFold(fk.RefTable, td.Name) {
+				if containsInt(fk.RefColIndices, dropIdx) {
+					modified = true
+					continue // CASCADE drop referencing FK
+				}
+				fkCopy := fk
+				fkCopy.RefColIndices = shiftIndicesAfterDrop(fk.RefColIndices, dropIdx)
+				kept = append(kept, fkCopy)
+				modified = true
+			} else {
+				kept = append(kept, fk)
+			}
+		}
+		if modified {
+			other.ForeignKeys = kept
+			if err := c.persistTableLocked(other); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	// 2. Drop any secondary/UNIQUE indexes on td involving dropIdx, and shift remaining index ColIndices.
+	keptIndexes := make([]*IndexDef, 0, len(td.Indexes))
+	for _, idx := range td.Indexes {
+		if containsInt(idx.ColIndices, dropIdx) {
+			if it, ok := c.indexTrees[idx.ID]; ok {
+				_ = it.Drop()
+				delete(c.indexTrees, idx.ID)
+			}
+			delete(c.indexes, strings.ToLower(idx.Name))
+			delete(c.indexesByID, idx.ID)
+			continue
+		}
+		idx.ColIndices = shiftIndicesAfterDrop(idx.ColIndices, dropIdx)
+		keptIndexes = append(keptIndexes, idx)
+	}
+	td.Indexes = keptIndexes
+
+	// 3. Drop own FKs involving dropIdx (including self-references), and shift remaining FK indices.
+	keptFKs := make([]ForeignKeyDef, 0, len(td.ForeignKeys))
+	for _, fk := range td.ForeignKeys {
+		isSelf := strings.EqualFold(fk.RefTable, td.Name)
+		if containsInt(fk.ColIndices, dropIdx) || (isSelf && containsInt(fk.RefColIndices, dropIdx)) {
+			continue
+		}
+		fkCopy := fk
+		fkCopy.ColIndices = shiftIndicesAfterDrop(fk.ColIndices, dropIdx)
+		if isSelf {
+			fkCopy.RefColIndices = shiftIndicesAfterDrop(fk.RefColIndices, dropIdx)
+		}
+		keptFKs = append(keptFKs, fkCopy)
+	}
+	td.ForeignKeys = keptFKs
+
+	// 4. Drop CHECK constraints that referenced the dropped column.
+	if len(dropCheckNames) > 0 && len(td.Checks) > 0 {
+		dropSet := make(map[string]struct{}, len(dropCheckNames))
+		for _, cn := range dropCheckNames {
+			dropSet[strings.ToLower(cn)] = struct{}{}
+		}
+		keptChecks := make([]CheckConstraint, 0, len(td.Checks))
+		for _, chk := range td.Checks {
+			if _, drop := dropSet[strings.ToLower(chk.Name)]; !drop {
+				keptChecks = append(keptChecks, chk)
+			}
+		}
+		td.Checks = keptChecks
+	}
+
+	// 5. Remove column and shift PKCols, AutoIncCol, and ColStats.
+	newCols := make([]ColumnDef, 0, len(td.Columns)-1)
+	newCols = append(newCols, td.Columns[:dropIdx]...)
+	newCols = append(newCols, td.Columns[dropIdx+1:]...)
+	td.Columns = newCols
+	td.PKCols = shiftIndicesAfterDrop(td.PKCols, dropIdx)
+	if td.AutoIncCol == dropIdx {
+		td.AutoIncCol = -1
+	} else if td.AutoIncCol > dropIdx {
+		td.AutoIncCol--
+	}
+	td.NextRowIDVal = td.nextRowID.Load()
+	td.Stats.RowCount = td.rowCount.Load()
+	if len(td.Stats.ColStats) > dropIdx {
+		newStats := make([]ColumnStats, 0, len(td.Stats.ColStats)-1)
+		newStats = append(newStats, td.Stats.ColStats[:dropIdx]...)
+		newStats = append(newStats, td.Stats.ColStats[dropIdx+1:]...)
+		td.Stats.ColStats = newStats
+	}
+	stCopy := td.Stats
+	td.statsPtr.Store(&stCopy)
+	if tt, ok := c.tableTrees[td.ID]; ok {
+		td.RootPageID = tt.RootPageID()
+	}
+	td.refreshColumnCaches()
+
+	if err := c.persistTableLocked(td); err != nil {
+		return false, err
+	}
+	c.schemaVersion.Add(1)
+	return true, nil
+}
+
 func (c *Catalog) hasConstraintNameLocked(td *TableDef, name string) bool {
 	for _, existing := range td.Checks {
 		if strings.EqualFold(existing.Name, name) {

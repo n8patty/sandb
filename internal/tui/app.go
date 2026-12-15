@@ -28,6 +28,14 @@ const (
 	SubViewJSON
 )
 
+type DragMode uint8
+
+const (
+	dragNone DragMode = iota
+	dragEditorResults
+	dragSidebar
+)
+
 type rect struct {
 	x, y, w, h int
 }
@@ -104,10 +112,12 @@ type App struct {
 	modalSel    int
 	modalScroll int
 
-	// Mouse double-click tracking
+	// Mouse double-click & divider drag tracking
 	lastClickTime time.Time
 	lastClickX    int
 	lastClickY    int
+	dragMode      DragMode
+	dragOffset    int
 
 	// Cached layout rects for mouse hit-testing
 	topBarRect  rect
@@ -508,7 +518,7 @@ func (a *App) HandleEvent(ev Event) {
 		a.modalInput = ""
 		a.modalSel = 0
 		return
-	case KeyF5, KeyCtrlE, KeyCtrlEnter, KeyAltEnter:
+	case KeyF8, KeyCtrlE, KeyCtrlEnter, KeyAltEnter:
 		a.startQuery(a.activeTab().Editor.Text(), false)
 		return
 	case KeyF6:
@@ -516,6 +526,18 @@ func (a *App) HandleEvent(ev Event) {
 		return
 	case KeyF7:
 		a.startExplain(a.activeTab().Editor.Text(), true)
+		return
+	case KeyCtrlUp, KeyAltUp:
+		a.resizeEditor(-1)
+		return
+	case KeyCtrlDown, KeyAltDown:
+		a.resizeEditor(1)
+		return
+	case KeyAltLeft:
+		a.resizeSidebar(-3)
+		return
+	case KeyAltRight:
+		a.resizeSidebar(3)
 		return
 	case KeyCtrlB:
 		a.showSidebar = !a.showSidebar
@@ -572,6 +594,35 @@ func (a *App) HandleEvent(ev Event) {
 	case FocusResults:
 		a.handleResultsKey(ev)
 	}
+}
+
+func (a *App) maxEditorHeight() int {
+	_, h := a.screen.Size()
+	remH := h - 3 // top bar (1) + tab bar (1) + bottom bar (1)
+	if remH < 9 {
+		return 4
+	}
+	return remH - 5
+}
+
+func (a *App) resizeEditor(delta int) {
+	maxH := a.maxEditorHeight()
+	cur := minInt(maxInt(a.editorHeight, 4), maxH)
+	a.editorHeight = minInt(maxInt(cur+delta, 4), maxH)
+}
+
+func (a *App) maxSidebarWidth() int {
+	w, _ := a.screen.Size()
+	return maxInt(18, w-30)
+}
+
+func (a *App) resizeSidebar(delta int) {
+	if !a.showSidebar {
+		return
+	}
+	maxW := a.maxSidebarWidth()
+	cur := minInt(maxInt(a.sidebarW, 18), maxW)
+	a.sidebarW = minInt(maxInt(cur+delta, 18), maxW)
 }
 
 func (a *App) cycleFocus() {
@@ -654,9 +705,13 @@ func (a *App) handleSidebarKey(ev Event) {
 		case '/':
 			a.schema.Filtering = true
 		case '[':
-			a.sidebarW = maxInt(18, a.sidebarW-3)
+			a.resizeSidebar(-3)
 		case ']':
-			a.sidebarW = minInt(55, a.sidebarW+3)
+			a.resizeSidebar(3)
+		case '+', '=':
+			a.resizeEditor(2)
+		case '-':
+			a.resizeEditor(-2)
 		case '?':
 			a.modal = ModalHelp
 			a.modalScroll = 0
@@ -824,6 +879,14 @@ func (a *App) handleResultsKey(ev Event) {
 				if tab.ExplainScroll > 0 {
 					tab.ExplainScroll--
 				}
+			case '[':
+				a.resizeSidebar(-3)
+			case ']':
+				a.resizeSidebar(3)
+			case '+', '=':
+				a.resizeEditor(2)
+			case '-':
+				a.resizeEditor(-2)
 			case '?':
 				a.modal = ModalHelp
 				a.modalScroll = 0
@@ -864,6 +927,14 @@ func (a *App) handleResultsKey(ev Event) {
 				if tab.JSONScroll > 0 {
 					tab.JSONScroll--
 				}
+			case '[':
+				a.resizeSidebar(-3)
+			case ']':
+				a.resizeSidebar(3)
+			case '+', '=':
+				a.resizeEditor(2)
+			case '-':
+				a.resizeEditor(-2)
 			case '?':
 				a.modal = ModalHelp
 				a.modalScroll = 0
@@ -938,13 +1009,13 @@ func (a *App) handleResultsKey(ev Event) {
 		case '3':
 			a.switchToJSONView(tab)
 		case '[':
-			a.sidebarW = maxInt(18, a.sidebarW-3)
+			a.resizeSidebar(-3)
 		case ']':
-			a.sidebarW = minInt(55, a.sidebarW+3)
-		case '+':
-			a.editorHeight = minInt(22, a.editorHeight+2)
+			a.resizeSidebar(3)
+		case '+', '=':
+			a.resizeEditor(2)
 		case '-':
-			a.editorHeight = maxInt(4, a.editorHeight-2)
+			a.resizeEditor(-2)
 		case '?':
 			a.modal = ModalHelp
 			a.modalScroll = 0
@@ -1016,8 +1087,55 @@ func (a *App) handleMouse(ev Event) {
 		return
 	}
 
+	if ev.MouseAction == MouseRelease {
+		a.dragMode = dragNone
+		return
+	}
+
+	if ev.MouseAction == MouseDrag {
+		switch a.dragMode {
+		case dragEditorResults:
+			maxH := a.maxEditorHeight()
+			newH := (my - a.dragOffset) - a.editorRect.y + 1
+			a.editorHeight = minInt(maxInt(newH, 4), maxH)
+		case dragSidebar:
+			maxW := a.maxSidebarWidth()
+			newW := (mx - a.dragOffset) + 1
+			a.sidebarW = minInt(maxInt(newW, 18), maxW)
+		}
+		return
+	}
+
 	if ev.MouseBtn != MouseLeft || ev.MouseAction != MousePress {
 		return
+	}
+
+	// Start dragging Sidebar vertical border
+	if a.showSidebar && a.sidebarRect.w > 0 && my >= a.sidebarRect.y && my < a.sidebarRect.y+a.sidebarRect.h {
+		rightEdge := a.sidebarRect.x + a.sidebarRect.w - 1
+		if mx == rightEdge || (mx == rightEdge+1 && my > a.tabBarRect.y) {
+			a.dragMode = dragSidebar
+			a.dragOffset = mx - rightEdge
+			return
+		}
+	}
+
+	// Start dragging horizontal divider between SQL Editor and Results pane
+	if a.editorRect.w > 0 && a.editorRect.h > 0 && mx >= a.editorRect.x && mx < a.editorRect.x+a.editorRect.w {
+		if my == a.editorRect.y+a.editorRect.h-1 {
+			a.dragMode = dragEditorResults
+			a.dragOffset = 0
+			return
+		}
+		if a.resultsRect.h > 0 && my == a.resultsRect.y {
+			relX := mx - a.resSubRect.x
+			// Don't hijack clicks on the 1:Data / 2:Explain / 3:JSON sub-tab pills
+			if relX < 2 || relX > 35 {
+				a.dragMode = dragEditorResults
+				a.dragOffset = 1
+				return
+			}
+		}
 	}
 
 	now := time.Now()
@@ -1142,7 +1260,7 @@ func (a *App) Render() {
 	bodyH := h - 2
 	sideW := 0
 	if a.showSidebar {
-		sideW = minInt(a.sidebarW, maxInt(18, w/3))
+		sideW = minInt(maxInt(a.sidebarW, 18), a.maxSidebarWidth())
 	}
 	rightX := sideW
 	rightW := w - sideW
@@ -1151,7 +1269,7 @@ func (a *App) Render() {
 	if a.showSidebar {
 		a.sidebarRect = rect{0, bodyY, sideW, bodyH}
 		bSt, tSt := th.Border, th.Title
-		if a.focus == FocusSidebar {
+		if a.focus == FocusSidebar || a.dragMode == dragSidebar {
 			bSt, tSt = th.BorderActive, th.TitleActive
 		}
 		sc.DrawBox(0, bodyY, sideW, bodyH, "Schema", fmt.Sprintf("%d tbls", len(a.schema.Tables)), bSt, tSt)
@@ -1166,23 +1284,31 @@ func (a *App) Render() {
 
 	remY := bodyY + 1
 	remH := bodyH - 1
-	edH := minInt(a.editorHeight, maxInt(4, remH/2))
-	if remH-edH < 5 {
-		edH = maxInt(4, remH-5)
-	}
+	edH := minInt(maxInt(a.editorHeight, 4), maxInt(4, remH-5))
 	resH := remH - edH
 
 	// SQL Editor Pane
 	a.editorRect = rect{rightX, remY, rightW, edH}
 	edBorder, edTitle := th.Border, th.Title
-	if a.focus == FocusEditor {
+	if a.focus == FocusEditor || a.dragMode == dragEditorResults {
 		edBorder, edTitle = th.BorderActive, th.TitleActive
 	}
-	edRightHint := "F5 Run | Tab Complete"
+	edRightHint := "F8 Run | Tab Complete | Alt+↑↓/Drag Resize"
 	if a.running {
 		edRightHint = fmt.Sprintf("%c Running %.1fs (Esc cancel)", spinnerFrames[a.runSpinner], time.Since(a.runStart).Seconds())
 	}
 	sc.DrawBox(rightX, remY, rightW, edH, "SQL Editor", edRightHint, edBorder, edTitle)
+	// Centered drag handle indicator on the Editor/Results horizontal divider
+	if rightW >= 18 {
+		grip := " ═ ↕ ═ "
+		gripW := utf8.RuneCountInString(grip)
+		gx := rightX + (rightW-gripW)/2
+		gripStyle := edBorder
+		if a.dragMode == dragEditorResults {
+			gripStyle = th.TitleActive
+		}
+		sc.DrawText(gx, remY+edH-1, gripW, grip, gripStyle)
+	}
 	a.activeTab().Editor.Render(sc, th, rightX+1, remY+1, rightW-2, edH-2, a.focus == FocusEditor && a.modal == ModalNone)
 
 	// Results Pane
@@ -1340,7 +1466,7 @@ func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
 			sc.FillRect(inX, inY, inW, inH, ' ', th.Base)
 			msg := tab.StatusMsg
 			if msg == "" {
-				msg = "Press F5 or Ctrl-E to run SQL, or select a table in the Schema sidebar."
+				msg = "Press F8 or Ctrl-E to run SQL, or select a table in the Schema sidebar."
 			}
 			sc.DrawTextEllipsis(inX+1, inY, inW-2, msg, th.SuccessText)
 			return
@@ -1392,14 +1518,14 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 		}
 	case FocusEditor:
 		hints = []hint{
-			{"F5/Ctrl-E", "Run"}, {"F6/F7", "Explain"}, {"Tab", "Complete"},
-			{"Ctrl-R", "History"}, {"Ctrl-T", "NewTab"}, {"Ctrl-S", "Export"},
-			{"F4", "TZ"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+			{"F8/Ctrl-E", "Run"}, {"F6/F7", "Explain"}, {"Tab", "Complete"},
+			{"Alt+↑↓", "Resize"}, {"Ctrl-R", "History"}, {"Ctrl-T", "NewTab"},
+			{"Ctrl-S", "Export"}, {"F4", "TZ"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 		}
 	case FocusResults:
 		hints = []hint{
-			{"Enter", "Inspect"}, {"o", "Sort"}, {"/", "Filter"},
-			{"1/2/3", "Data/Plan/JSON"}, {"Ctrl-S", "Export"}, {"F4", "TZ"},
+			{"F8", "Run"}, {"Enter", "Inspect"}, {"o", "Sort"}, {"/", "Filter"},
+			{"1/2/3", "Data/Plan/JSON"}, {"Alt+↑↓/+/-", "Resize"}, {"Ctrl-S", "Export"},
 			{"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 		}
 	}

@@ -504,7 +504,7 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 	case *sql.DropIndexStmt:
 		return e.execDropIndex(s)
 	case *sql.AlterTableStmt:
-		return e.execAlterTable(s, e.effectiveLocation(sess))
+		return e.execAlterTable(sess, s, e.effectiveLocation(sess))
 
 	case *sql.SetTimeZoneStmt:
 		loc, err := types.LoadTimezone(s.Zone)

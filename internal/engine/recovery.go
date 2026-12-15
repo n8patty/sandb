@@ -170,6 +170,7 @@ const (
 	ddlCreateIndex    ddlWALKind = "create_index"
 	ddlDropIndex      ddlWALKind = "drop_index"
 	ddlAddColumn      ddlWALKind = "add_column"
+	ddlDropColumn     ddlWALKind = "drop_column"
 	ddlRenameTable    ddlWALKind = "rename_table"
 	ddlAddCheck       ddlWALKind = "add_check"
 	ddlAddForeignKey  ddlWALKind = "add_foreign_key"
@@ -184,6 +185,8 @@ type ddlWALPayload struct {
 	IndexName      string                    `json:"index_name,omitempty"`
 	NewName        string                    `json:"new_name,omitempty"`
 	Column         *catalog.ColumnDef        `json:"column,omitempty"`
+	ColumnName     string                    `json:"column_name,omitempty"`
+	DropCheckNames []string                  `json:"drop_check_names,omitempty"`
 	Checks         []catalog.CheckConstraint `json:"checks,omitempty"`
 	Check          *catalog.CheckConstraint  `json:"check,omitempty"`
 	ForeignKeys    []catalog.ForeignKeyDef   `json:"foreign_keys,omitempty"`
@@ -251,6 +254,17 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 	case ddlAddColumn:
 		if p.Column != nil {
 			_ = e.cat.AddColumn(p.TableName, *p.Column, p.Checks, p.ForeignKeys)
+		}
+	case ddlDropColumn:
+		if td, ok := e.cat.GetTable(p.TableName); ok {
+			if dropIdx := td.ColIndex(p.ColumnName); dropIdx >= 0 {
+				if err := e.rewriteTableDropColumn(td, dropIdx); err != nil {
+					return err
+				}
+				if _, err := e.cat.DropColumn(p.TableName, p.ColumnName, true, p.Cascade, p.DropCheckNames); err != nil {
+					return err
+				}
+			}
 		}
 	case ddlRenameTable:
 		_ = e.cat.RenameTable(p.TableName, p.NewName)

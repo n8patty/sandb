@@ -125,6 +125,7 @@ type AlterTableAction uint8
 
 const (
 	AlterAddColumn AlterTableAction = iota
+	AlterDropColumn
 	AlterRenameTable
 	AlterAddConstraint
 	AlterDropConstraint
@@ -134,10 +135,12 @@ type AlterTableStmt struct {
 	TableName      string
 	Action         AlterTableAction
 	NewColumn      ColumnSpec
+	ColumnName     string
 	NewName        string
 	Constraint     TableConstraint
 	ConstraintName string
 	IfExists       bool
+	Cascade        bool
 }
 
 func (*AlterTableStmt) stmtNode() {}

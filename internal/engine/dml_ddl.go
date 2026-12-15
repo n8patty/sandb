@@ -443,7 +443,7 @@ func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
 	return &Result{Message: fmt.Sprintf("DROP INDEX %s", stmt.Name)}, nil
 }
 
-func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt, loc *time.Location) (*Result, error) {
+func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *time.Location) (*Result, error) {
 	e.ddlMu.Lock()
 	defer e.ddlMu.Unlock()
 
@@ -558,6 +558,55 @@ func (e *Engine) execAlterTable(stmt *sql.AlterTableStmt, loc *time.Location) (*
 			}); err != nil {
 				return nil, err
 			}
+		}
+		return &Result{Message: "ALTER TABLE"}, nil
+
+	case sql.AlterDropColumn:
+		td, dropIdx, exists, err := e.cat.ValidateDropColumn(stmt.TableName, stmt.ColumnName, stmt.IfExists, stmt.Cascade)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return &Result{Message: "ALTER TABLE"}, nil
+		}
+		if sess != nil && sess.InTx() && sess.tx.TableWrites != nil {
+			if tb, ok := sess.tx.TableWrites[td.ID]; ok && len(tb.Ops) > 0 {
+				return nil, fmt.Errorf("cannot DROP COLUMN %q on table %q while uncommitted writes exist in current transaction", stmt.ColumnName, td.Name)
+			}
+		}
+
+		// Collect CHECK constraints on this table that reference the dropped column (PostgreSQL auto-drops them).
+		var dropCheckNames []string
+		for _, chk := range td.Checks {
+			if astExpr, perr := sql.ParseExpr(chk.ExprSQL); perr == nil {
+				if exprReferencesColumn(astExpr, td.Columns[dropIdx].Name) {
+					dropCheckNames = append(dropCheckNames, chk.Name)
+				}
+			}
+		}
+
+		colName := td.Columns[dropIdx].Name
+		payload, _ := json.Marshal(&ddlWALPayload{
+			Kind:           ddlDropColumn,
+			TableName:      td.Name,
+			ColumnName:     colName,
+			Cascade:        stmt.Cascade,
+			DropCheckNames: dropCheckNames,
+		})
+		_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+			e.ckptMu.RLock()
+			defer e.ckptMu.RUnlock()
+			if err := e.rewriteTableDropColumn(td, dropIdx); err != nil {
+				return err
+			}
+			if _, err := e.cat.DropColumn(td.Name, colName, stmt.IfExists, stmt.Cascade, dropCheckNames); err != nil {
+				return err
+			}
+			e.txMgr.SetFloorTS(lsn)
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		return &Result{Message: "ALTER TABLE"}, nil
 
@@ -1705,6 +1754,123 @@ func exprContainsSubquery(e sql.Expr) bool {
 	case *sql.CallExpr:
 		for _, a := range x.Args {
 			if exprContainsSubquery(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rewriteTableDropColumn physically removes column dropIdx from every live MVCC tuple
+// stored in td's clustered primary B+Tree, preserving tombstones and MVCC timestamps.
+func (e *Engine) rewriteTableDropColumn(td *catalog.TableDef, dropIdx int) error {
+	tree, ok := e.cat.GetTableTree(td.ID)
+	if !ok {
+		return nil
+	}
+	oldColTypes := td.ColTypes()
+	oldDefaults := td.Defaults()
+	oldN := len(oldColTypes)
+	if dropIdx < 0 || dropIdx >= oldN {
+		return nil
+	}
+
+	cur := tree.NewCursor(false)
+	if err := cur.SeekFirst(); err != nil {
+		return err
+	}
+
+	type rewriteKV struct {
+		key []byte
+		val []byte
+	}
+	var updates []rewriteKV
+	var batch []btree.KV
+	var decodeBuf []types.Value
+	newRow := make([]types.Value, oldN-1)
+
+	for cur.Valid() {
+		var err error
+		batch, err = cur.NextBatch(batch, 256, nil, false)
+		if err != nil {
+			return err
+		}
+		for _, kv := range batch {
+			if len(kv.Val) <= 1 || kv.Val[0] != mvccLive {
+				continue // Preserve tombstones unchanged
+			}
+			decodeBuf, err = types.DecodeTuple(kv.Val[1:], oldColTypes, oldDefaults, decodeBuf[:0])
+			if err != nil {
+				return fmt.Errorf("rewrite table %s dropping column %d: %w", td.Name, dropIdx, err)
+			}
+			dst := 0
+			for i := 0; i < oldN; i++ {
+				if i == dropIdx {
+					continue
+				}
+				newRow[dst] = decodeBuf[i]
+				dst++
+			}
+			enc := types.EncodeTuple(nil, newRow)
+			updates = append(updates, rewriteKV{
+				key: append([]byte(nil), kv.Key...),
+				val: encodeLiveVal(enc),
+			})
+		}
+	}
+
+	for _, u := range updates {
+		if err := tree.Put(u.key, u.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func exprReferencesColumn(e sql.Expr, colName string) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *sql.IdentExpr:
+		return strings.EqualFold(x.Name, colName)
+	case *sql.UnaryExpr:
+		return exprReferencesColumn(x.Expr, colName)
+	case *sql.BinaryExpr:
+		return exprReferencesColumn(x.Left, colName) || exprReferencesColumn(x.Right, colName)
+	case *sql.IsNullExpr:
+		return exprReferencesColumn(x.Expr, colName)
+	case *sql.BetweenExpr:
+		return exprReferencesColumn(x.Expr, colName) || exprReferencesColumn(x.Low, colName) || exprReferencesColumn(x.High, colName)
+	case *sql.InExpr:
+		if exprReferencesColumn(x.Expr, colName) {
+			return true
+		}
+		for _, item := range x.List {
+			if exprReferencesColumn(item, colName) {
+				return true
+			}
+		}
+	case *sql.LikeExpr:
+		return exprReferencesColumn(x.Expr, colName) || exprReferencesColumn(x.Pattern, colName)
+	case *sql.CastExpr:
+		return exprReferencesColumn(x.Expr, colName)
+	case *sql.AtTimeZoneExpr:
+		return exprReferencesColumn(x.Expr, colName) || exprReferencesColumn(x.Zone, colName)
+	case *sql.ExtractExpr:
+		return exprReferencesColumn(x.Expr, colName)
+	case *sql.CaseExpr:
+		if exprReferencesColumn(x.Operand, colName) || exprReferencesColumn(x.Else, colName) {
+			return true
+		}
+		for _, w := range x.Whens {
+			if exprReferencesColumn(w.When, colName) || exprReferencesColumn(w.Then, colName) {
+				return true
+			}
+		}
+	case *sql.CallExpr:
+		for _, a := range x.Args {
+			if exprReferencesColumn(a, colName) {
 				return true
 			}
 		}

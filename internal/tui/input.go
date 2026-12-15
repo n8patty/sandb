@@ -27,8 +27,14 @@ const (
 	KeyDown
 	KeyLeft
 	KeyRight
+	KeyCtrlUp
+	KeyCtrlDown
 	KeyCtrlLeft
 	KeyCtrlRight
+	KeyAltUp
+	KeyAltDown
+	KeyAltLeft
+	KeyAltRight
 	KeyHome
 	KeyEnd
 	KeyPgUp
@@ -308,6 +314,19 @@ func ParseInputEvent(data []byte) (Event, int, bool) {
 		case '\r', '\n':
 			return Event{IsKey: true, Key: KeyAltEnter}, 2, false
 		case 0x1b:
+			// Double-ESC CSI sequence used by macOS Terminal.app / legacy terminals for Alt+Arrow
+			if len(data) >= 4 && data[2] == '[' {
+				switch data[3] {
+				case 'A':
+					return Event{IsKey: true, Key: KeyAltUp}, 4, false
+				case 'B':
+					return Event{IsKey: true, Key: KeyAltDown}, 4, false
+				case 'C':
+					return Event{IsKey: true, Key: KeyAltRight}, 4, false
+				case 'D':
+					return Event{IsKey: true, Key: KeyAltLeft}, 4, false
+				}
+			}
 			return Event{IsKey: true, Key: KeyEsc}, 1, false
 		default:
 			if next >= '1' && next <= '9' {
@@ -463,17 +482,35 @@ func parseCSI(data []byte) (Event, int, bool) {
 
 	switch final {
 	case 'A':
+		if strings.HasSuffix(params, ";5") {
+			return Event{IsKey: true, Key: KeyCtrlUp}, consumed, false
+		}
+		if strings.HasSuffix(params, ";3") {
+			return Event{IsKey: true, Key: KeyAltUp}, consumed, false
+		}
 		return Event{IsKey: true, Key: KeyUp}, consumed, false
 	case 'B':
+		if strings.HasSuffix(params, ";5") {
+			return Event{IsKey: true, Key: KeyCtrlDown}, consumed, false
+		}
+		if strings.HasSuffix(params, ";3") {
+			return Event{IsKey: true, Key: KeyAltDown}, consumed, false
+		}
 		return Event{IsKey: true, Key: KeyDown}, consumed, false
 	case 'C':
-		if strings.HasSuffix(params, ";5") || strings.HasSuffix(params, ";3") {
+		if strings.HasSuffix(params, ";5") {
 			return Event{IsKey: true, Key: KeyCtrlRight}, consumed, false
+		}
+		if strings.HasSuffix(params, ";3") {
+			return Event{IsKey: true, Key: KeyAltRight}, consumed, false
 		}
 		return Event{IsKey: true, Key: KeyRight}, consumed, false
 	case 'D':
-		if strings.HasSuffix(params, ";5") || strings.HasSuffix(params, ";3") {
+		if strings.HasSuffix(params, ";5") {
 			return Event{IsKey: true, Key: KeyCtrlLeft}, consumed, false
+		}
+		if strings.HasSuffix(params, ";3") {
+			return Event{IsKey: true, Key: KeyAltLeft}, consumed, false
 		}
 		return Event{IsKey: true, Key: KeyLeft}, consumed, false
 	case 'H':
