@@ -2,11 +2,12 @@
 # 02_seed_hitachi_data.sh
 # Seeds the Enterprise Storage Operations schema in a sandb database with
 # realistic dual-site inventory across:
-#   - Sites (Ashburn VA / America/New_York & Phoenix AZ / America/Phoenix)
+#   - Sites (Ashburn VA / America/New_York & Phoenix AZ / America/Phoenix),
+#     Servers & Physical FC HBAs
 #   - Unified Replication Policies (Block GAD/HUR/HTI, NAS File Repl, Object Links)
 #   - Block Storage (Hitachi VSP / RAIDCOM: Arrays, Pools, Volumes/LDEVs,
 #     HORCM Instances [Mgmt, SI PVOL/SVOL, TrueCopy], V-VOLs, Ports,
-#     Host Groups, Host HBA WWPNs, LUN Mappings, Replication Pairs)
+#     Host Groups, Host-Group Server Members, Host HBA WWPNs, LUN Mappings, Pairs)
 #   - SAN Fibre Channel Fabrics (Cisco MDS: Switches w/ ISL Peers, VSANs, Ports, Smart Zones)
 #   - NAS / File Storage (Hitachi NAS: Clusters, EVSs, Storage Pools/Spans, System Drives,
 #     Filesystems, Virtual Volumes/ViVols, Quotas, CIFS/SMB Shares, NFS Exports)
@@ -46,6 +47,34 @@ BEGIN TRANSACTION;
 INSERT INTO site (site_id, site_code, name, city, state, timezone, tier_level, replication_role, ntp_server, created_at) VALUES
     (1, 'DC1-EAST', 'Ashburn Primary Data Center',     'Ashburn', 'VA', 'America/New_York', 'TIER-4', 'PRIMARY', '10.10.0.10', '2024-01-15 00:00:00-05:00'),
     (2, 'DC2-WEST', 'Phoenix DR & Active Peer Center', 'Phoenix', 'AZ', 'America/Phoenix',  'TIER-4', 'DR_PEER', '10.20.0.10', '2024-01-15 00:00:00-07:00');
+
+-- Servers & Physical FC HBAs
+INSERT INTO server (server_id, site_id, hostname, fqdn, server_role, os_family, os_version, cluster_name, environment, mgmt_ip, owner_team, multipath_policy, status) VALUES
+    (1, 1, 'esx01',       'esx01.dc1.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'PROD', '10.10.100.11', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
+    (2, 1, 'esx02',       'esx02.dc1.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'PROD', '10.10.100.12', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
+    (3, 1, 'ora01',       'ora01.dc1.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP RAC',           'PROD', '10.10.110.21', 'ERP Database Team',  'HDLM',        'ONLINE'),
+    (4, 1, 'ora02',       'ora02.dc1.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP RAC',           'PROD', '10.10.110.22', 'ERP Database Team',  'HDLM',        'ONLINE'),
+    (5, 1, 'hnas5300-n1', 'hnas5300-n1.dc1.corp.local', 'NAS_NODE',   'HNAS_OS',      '14.8',   'HNAS5300-DC1-CL01',            'PROD', '10.10.40.12',  'Storage Engineering','NATIVE',      'ONLINE'),
+    (6, 2, 'esx01',       'esx01.dc2.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'DR',   '10.20.100.11', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
+    (7, 2, 'esx02',       'esx02.dc2.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'DR',   '10.20.100.12', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
+    (8, 2, 'ora01',       'ora01.dc2.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP DR Standby',    'DR',   '10.20.110.21', 'ERP Database Team',  'HDLM',        'ONLINE'),
+    (9, 2, 'hnas5300-n1', 'hnas5300-n1.dc2.corp.local', 'NAS_NODE',   'HNAS_OS',      '14.8',   'HNAS5300-DC2-CL01',            'DR',   '10.20.40.12',  'Storage Engineering','NATIVE',      'ONLINE');
+
+INSERT INTO server_hba (hba_id, server_id, hba_slot, wwpn, wwnn, fabric_side, speed_gbps, vendor_model, status) VALUES
+    (101, 1, 'PCIe-1-P0', '21:00:00:24:ff:11:aa:01', '20:00:00:24:ff:11:aa:01', 'FABRIC-A', 32, 'QLogic QLE2772',  'ONLINE'),
+    (102, 1, 'PCIe-2-P0', '21:00:00:24:ff:11:aa:02', '20:00:00:24:ff:11:aa:02', 'FABRIC-B', 32, 'QLogic QLE2772',  'ONLINE'),
+    (103, 2, 'PCIe-1-P0', '21:00:00:24:ff:11:aa:11', '20:00:00:24:ff:11:aa:11', 'FABRIC-A', 32, 'QLogic QLE2772',  'ONLINE'),
+    (104, 2, 'PCIe-2-P0', '21:00:00:24:ff:11:aa:12', '20:00:00:24:ff:11:aa:12', 'FABRIC-B', 32, 'QLogic QLE2772',  'ONLINE'),
+    (105, 3, 'PCIe-1-P0', '21:00:00:24:ff:11:bb:01', '20:00:00:24:ff:11:bb:01', 'FABRIC-A', 32, 'Emulex LPe35002', 'ONLINE'),
+    (106, 4, 'PCIe-1-P0', '21:00:00:24:ff:11:bb:11', '20:00:00:24:ff:11:bb:11', 'FABRIC-A', 32, 'Emulex LPe35002', 'ONLINE'),
+    (107, 4, 'PCIe-2-P0', '21:00:00:24:ff:11:bb:12', '20:00:00:24:ff:11:bb:12', 'FABRIC-B', 32, 'Emulex LPe35002', 'ONLINE'),
+    (108, 5, 'FC-0',      '50:01:43:80:09:cc:01:00', '50:01:43:80:09:cc:01:ff', 'FABRIC-A', 32, 'Hitachi HNAS FC', 'ONLINE'),
+    (109, 6, 'PCIe-1-P0', '21:00:00:24:ff:22:aa:01', '20:00:00:24:ff:22:aa:01', 'FABRIC-A', 32, 'QLogic QLE2772',  'ONLINE'),
+    (110, 6, 'PCIe-2-P0', '21:00:00:24:ff:22:aa:02', '20:00:00:24:ff:22:aa:02', 'FABRIC-B', 32, 'QLogic QLE2772',  'ONLINE'),
+    (111, 7, 'PCIe-1-P0', '21:00:00:24:ff:22:aa:11', '20:00:00:24:ff:22:aa:11', 'FABRIC-A', 32, 'QLogic QLE2772',  'ONLINE'),
+    (112, 7, 'PCIe-2-P0', '21:00:00:24:ff:22:aa:12', '20:00:00:24:ff:22:aa:12', 'FABRIC-B', 32, 'QLogic QLE2772',  'ONLINE'),
+    (113, 8, 'PCIe-1-P0', '21:00:00:24:ff:22:bb:01', '20:00:00:24:ff:22:bb:01', 'FABRIC-A', 32, 'Emulex LPe35002', 'ONLINE'),
+    (114, 9, 'FC-0',      '50:01:43:80:09:dd:01:00', '50:01:43:80:09:dd:01:ff', 'FABRIC-A', 32, 'Hitachi HNAS FC', 'ONLINE');
 
 -- =============================================================================
 -- 2. Unified Cross-Site Replication Policies
@@ -182,19 +211,42 @@ INSERT INTO block_host_group (hg_id, array_id, port_id, gid, host_group_name, ho
     (3001, 101, 1101, 10, 'ESX_PROD_CL01_DC1', 'VMWARE_EX',  '54,63,114', 'VMware vSphere Metro Cluster'),
     (3002, 101, 1102, 10, 'ESX_PROD_CL01_DC1', 'VMWARE_EX',  '54,63,114', 'VMware vSphere Metro Cluster'),
     (3003, 101, 1101, 20, 'ORA_ERP_RAC_DC1',   'LINUX/IRIX', '2,13,22',   'Oracle 19c ERP RAC'),
+    (3009, 101, 1102, 20, 'ORA_ERP_RAC_DC1',   'LINUX/IRIX', '2,13,22',   'Oracle 19c ERP RAC'),
     (3004, 101, 1103, 30, 'HNAS5300_DC1_CL01', 'LINUX/IRIX', '2,54',      'Hitachi NAS DC1 Backend'),
     (3005, 201, 2101, 10, 'ESX_PROD_CL01_DC2', 'VMWARE_EX',  '54,63,114', 'VMware vSphere Metro Cluster'),
     (3006, 201, 2102, 10, 'ESX_PROD_CL01_DC2', 'VMWARE_EX',  '54,63,114', 'VMware vSphere Metro Cluster'),
     (3007, 201, 2101, 20, 'ORA_ERP_RAC_DC2',   'LINUX/IRIX', '2,13,22',   'Oracle 19c ERP DR Standby'),
     (3008, 201, 2103, 30, 'HNAS5300_DC2_CL01', 'LINUX/IRIX', '2,54',      'Hitachi NAS DC2 Backend');
 
-INSERT INTO block_host_wwpn (host_wwpn_id, array_id, hg_id, hba_wwpn, wwn_nickname, host_fqdn) VALUES
-    (3501, 101, 3001, '21:00:00:24:ff:11:aa:01', 'ESX01_DC1_HBA0',   'esx01.dc1.corp.local'),
-    (3502, 101, 3002, '21:00:00:24:ff:11:aa:02', 'ESX01_DC1_HBA1',   'esx01.dc1.corp.local'),
-    (3503, 101, 3003, '21:00:00:24:ff:11:bb:01', 'ORA01_DC1_HBA0',   'ora01.dc1.corp.local'),
-    (3504, 101, 3004, '50:01:43:80:09:cc:01:00', 'HNAS5300_DC1_FC0', 'hnas5300-n1.dc1.corp.local'),
-    (3505, 201, 3005, '21:00:00:24:ff:22:aa:01', 'ESX01_DC2_HBA0',   'esx01.dc2.corp.local'),
-    (3506, 201, 3008, '50:01:43:80:09:dd:01:00', 'HNAS5300_DC2_FC0', 'hnas5300-n1.dc2.corp.local');
+-- Servers connected to each Block Host Group
+INSERT INTO block_host_group_server (array_id, hg_id, server_id) VALUES
+    -- DC1 VSP5600-DC1-01
+    (101, 3001, 1), (101, 3001, 2), -- ESX_PROD_CL01_DC1 on CL1-A (Fabric-A)
+    (101, 3002, 1), (101, 3002, 2), -- ESX_PROD_CL01_DC1 on CL2-A (Fabric-B)
+    (101, 3003, 3), (101, 3003, 4), -- ORA_ERP_RAC_DC1   on CL1-A (Fabric-A): ora01 + ora02
+    (101, 3009, 4),                 -- ORA_ERP_RAC_DC1   on CL2-A (Fabric-B): ora02 only (ora01 is single-path!)
+    (101, 3004, 5),                 -- HNAS5300_DC1_CL01 on CL1-B
+    -- DC2 VSP5600-DC2-01
+    (201, 3005, 6), (201, 3005, 7), -- ESX_PROD_CL01_DC2 on CL1-A (Fabric-A)
+    (201, 3006, 6), (201, 3006, 7), -- ESX_PROD_CL01_DC2 on CL2-A (Fabric-B)
+    (201, 3007, 8),                 -- ORA_ERP_RAC_DC2   on CL1-A (Fabric-A)
+    (201, 3008, 9);                 -- HNAS5300_DC2_CL01 on CL1-B
+
+INSERT INTO block_host_wwpn (host_wwpn_id, array_id, hg_id, server_id, hba_id, hba_wwpn, wwn_nickname) VALUES
+    (3501, 101, 3001, 1, 101, '21:00:00:24:ff:11:aa:01', 'ESX01_DC1_HBA0'),
+    (3502, 101, 3002, 1, 102, '21:00:00:24:ff:11:aa:02', 'ESX01_DC1_HBA1'),
+    (3507, 101, 3001, 2, 103, '21:00:00:24:ff:11:aa:11', 'ESX02_DC1_HBA0'),
+    (3508, 101, 3002, 2, 104, '21:00:00:24:ff:11:aa:12', 'ESX02_DC1_HBA1'),
+    (3503, 101, 3003, 3, 105, '21:00:00:24:ff:11:bb:01', 'ORA01_DC1_HBA0'),
+    (3509, 101, 3003, 4, 106, '21:00:00:24:ff:11:bb:11', 'ORA02_DC1_HBA0'),
+    (3510, 101, 3009, 4, 107, '21:00:00:24:ff:11:bb:12', 'ORA02_DC1_HBA1'),
+    (3504, 101, 3004, 5, 108, '50:01:43:80:09:cc:01:00', 'HNAS5300_DC1_FC0'),
+    (3505, 201, 3005, 6, 109, '21:00:00:24:ff:22:aa:01', 'ESX01_DC2_HBA0'),
+    (3511, 201, 3006, 6, 110, '21:00:00:24:ff:22:aa:02', 'ESX01_DC2_HBA1'),
+    (3512, 201, 3005, 7, 111, '21:00:00:24:ff:22:aa:11', 'ESX02_DC2_HBA0'),
+    (3513, 201, 3006, 7, 112, '21:00:00:24:ff:22:aa:12', 'ESX02_DC2_HBA1'),
+    (3514, 201, 3007, 8, 113, '21:00:00:24:ff:22:bb:01', 'ORA01_DC2_HBA0'),
+    (3506, 201, 3008, 9, 114, '50:01:43:80:09:dd:01:00', 'HNAS5300_DC2_FC0');
 
 INSERT INTO block_lun_mapping (mapping_id, array_id, hg_id, volume_id, lun_id, mapped_at) VALUES
     (4001, 101, 3001, 10001, 0,   '2025-03-10T14:00:00Z'),
@@ -204,6 +256,8 @@ INSERT INTO block_lun_mapping (mapping_id, array_id, hg_id, volume_id, lun_id, m
     (4005, 101, 3002, 10002, 1,   '2025-03-10T14:06:00Z'),
     (4006, 101, 3003, 10003, 0,   '2025-04-02T09:15:00Z'),
     (4007, 101, 3003, 10004, 1,   '2025-04-02T09:16:00Z'),
+    (4023, 101, 3009, 10003, 0,   '2025-04-02T09:17:00Z'),
+    (4024, 101, 3009, 10004, 1,   '2025-04-02T09:18:00Z'),
     (4008, 101, 3004, 10006, 0,   '2025-02-18T11:30:00Z'),
     (4009, 101, 3004, 10007, 1,   '2025-02-18T11:32:00Z'),
     (4019, 101, 3004, 10010, 2,   '2025-02-18T11:34:00Z'),
@@ -532,7 +586,38 @@ ORDER BY a.array_id, h.instance_number;
 "
 
 echo ""
-echo "=== 9. Operations Change & Incident Log (UTC vs Each Site's Local Timezone) ==="
+echo "=== 9. Port Blast-Radius: Servers Affected by Storage Port CL1-A (with Path Redundancy Check) ==="
+"${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
+WITH server_port_counts AS (
+    SELECT m.server_id, hg.array_id, COUNT(DISTINCT hg.port_id) AS total_array_ports
+    FROM block_host_group_server m
+    JOIN block_host_group hg ON m.hg_id = hg.hg_id
+    GROUP BY m.server_id, hg.array_id
+),
+hg_lun_counts AS (
+    SELECT hg_id, COUNT(*) AS mapped_luns
+    FROM block_lun_mapping
+    GROUP BY hg_id
+)
+SELECT s.site_code, a.array_name, p.port_name, p.fabric_side,
+       hg.host_group_name, srv.fqdn, srv.server_role, srv.owner_team,
+       COALESCE(lc.mapped_luns, 0) AS luns,
+       spc.total_array_ports AS array_paths,
+       CASE WHEN spc.total_array_ports <= 1 THEN 'SINGLE_PATH_RISK' ELSE 'REDUNDANT' END AS path_status
+FROM block_port p
+JOIN block_array a             ON p.array_id = a.array_id
+JOIN site        s             ON a.site_id = s.site_id
+JOIN block_host_group hg       ON hg.port_id = p.port_id
+JOIN block_host_group_server m ON m.hg_id = hg.hg_id
+JOIN server srv                ON srv.server_id = m.server_id
+JOIN server_port_counts spc    ON spc.server_id = srv.server_id AND spc.array_id = a.array_id
+LEFT JOIN hg_lun_counts lc     ON lc.hg_id = hg.hg_id
+WHERE p.port_name = 'CL1-A'
+ORDER BY site_code, array_name, path_status DESC, fqdn;
+"
+
+echo ""
+echo "=== 10. Operations Change & Incident Log (UTC vs Each Site's Local Timezone) ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
 SELECT l.change_id, s.site_code, s.timezone, l.platform, l.ticket_ref, l.severity,
        l.executed_at AS utc_time,
