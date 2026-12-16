@@ -29,6 +29,9 @@ var liveIndexVal = []byte{mvccLive}
 // GetRowByPK fetches a single visible row by logical PK key, checking tx's write-buffer first
 // and then doing an O(log N) MVCC seek in the clustered primary B+Tree.
 func (e *Engine) GetRowByPK(tx *txn.Tx, td *catalog.TableDef, pkLogicalKey []byte, projCols []int) (types.Row, bool, error) {
+	if tx != nil {
+		tx.RecordPKRead(td.ID, pkLogicalKey)
+	}
 	// 1. Check transaction's own write-buffer (read-your-own-writes).
 	if tx != nil && tx.TableWrites != nil {
 		if tb, ok := tx.TableWrites[td.ID]; ok {
@@ -123,6 +126,9 @@ func (e *Engine) ScanTable(
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
 		return nil, fmt.Errorf("table tree not found for %s", td.Name)
+	}
+	if tx != nil {
+		tx.RecordTableScan(td.ID)
 	}
 
 	readTS := e.effectiveReadTS(tx)
@@ -442,6 +448,9 @@ func (e *Engine) ScanIndex(
 	itree, ok := e.cat.GetIndexTree(idx.ID)
 	if !ok {
 		return nil, fmt.Errorf("index tree not found for %s", idx.Name)
+	}
+	if tx != nil {
+		tx.RecordTableScan(td.ID)
 	}
 
 	it := &mvccIndexIter{

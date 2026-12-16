@@ -23,7 +23,91 @@ var (
 	ErrConstraintExists     = errors.New("constraint already exists")
 	ErrConstraintNotFound   = errors.New("constraint not found")
 	ErrForeignKeyDependency = errors.New("foreign key dependency")
+	ErrFunctionExists       = errors.New("function already exists")
+	ErrFunctionNotFound     = errors.New("function not found")
 )
+
+// FuncParamDef describes a single input parameter of a persisted custom SQL function.
+type FuncParamDef struct {
+	Name           string         `json:"name,omitempty"`
+	Type           types.DataType `json:"type"`
+	HasDefault     bool           `json:"has_default,omitempty"`
+	DefaultVal     types.Value    `json:"default_val,omitempty"`
+	DefaultExprSQL string         `json:"default_expr_sql,omitempty"`
+}
+
+// FuncReturnCol describes one column in a RETURNS TABLE (...) custom SQL function.
+type FuncReturnCol struct {
+	Name string         `json:"name"`
+	Type types.DataType `json:"type"`
+}
+
+// FunctionDef describes a persisted custom SQL function stored in the catalog.
+type FunctionDef struct {
+	Name        string          `json:"name"`
+	Params      []FuncParamDef  `json:"params,omitempty"`
+	ReturnType  types.DataType  `json:"return_type,omitempty"`
+	ReturnTable []FuncReturnCol `json:"return_table,omitempty"`
+	BodySQL     string          `json:"body_sql"`
+	Language    string          `json:"language"`
+	Strict      bool            `json:"strict,omitempty"`
+	Volatility  string          `json:"volatility,omitempty"`
+}
+
+// IsTableFunc reports whether this function returns a table (RETURNS TABLE (...)).
+func (f *FunctionDef) IsTableFunc() bool {
+	return len(f.ReturnTable) > 0
+}
+
+// MinArgs returns the minimum number of arguments required when calling f.
+func (f *FunctionDef) MinArgs() int {
+	n := 0
+	for _, p := range f.Params {
+		if !p.HasDefault {
+			n++
+		}
+	}
+	return n
+}
+
+// MaxArgs returns the maximum number of arguments accepted by f.
+func (f *FunctionDef) MaxArgs() int {
+	return len(f.Params)
+}
+
+// SignatureString formats the parameter list for SHOW FUNCTIONS display.
+func (f *FunctionDef) SignatureString() string {
+	parts := make([]string, len(f.Params))
+	for i, p := range f.Params {
+		var s string
+		if p.Name != "" {
+			s = p.Name + " " + p.Type.String()
+		} else {
+			s = p.Type.String()
+		}
+		if p.HasDefault {
+			if p.DefaultExprSQL != "" {
+				s += " DEFAULT " + p.DefaultExprSQL
+			} else {
+				s += " DEFAULT " + p.DefaultVal.String()
+			}
+		}
+		parts[i] = s
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ReturnString formats the return type or RETURNS TABLE signature for SHOW FUNCTIONS display.
+func (f *FunctionDef) ReturnString() string {
+	if len(f.ReturnTable) > 0 {
+		cols := make([]string, len(f.ReturnTable))
+		for i, c := range f.ReturnTable {
+			cols[i] = c.Name + " " + c.Type.String()
+		}
+		return "TABLE(" + strings.Join(cols, ", ") + ")"
+	}
+	return f.ReturnType.String()
+}
 
 // CheckConstraint describes a persisted PostgreSQL-style CHECK constraint on a table.
 type CheckConstraint struct {
@@ -275,6 +359,7 @@ type Catalog struct {
 	indexesByID   map[uint32]*IndexDef
 	tableTrees    map[uint32]*btree.BTree
 	indexTrees    map[uint32]*btree.BTree
+	functions     map[string]*FunctionDef
 	nextTableID   uint32
 	nextIndexID   uint32
 	schemaVersion atomic.Uint64
@@ -307,6 +392,7 @@ func OpenCatalog(bp *storage.BufferPool, catRoot storage.PageID, nextTableID, ne
 		indexesByID: make(map[uint32]*IndexDef),
 		tableTrees:  make(map[uint32]*btree.BTree),
 		indexTrees:  make(map[uint32]*btree.BTree),
+		functions:   make(map[string]*FunctionDef),
 		nextTableID: nextTableID,
 		nextIndexID: nextIndexID,
 	}
@@ -329,7 +415,18 @@ func (c *Catalog) loadFromTree() error {
 			return err
 		}
 		for _, kv := range batch {
-			if len(kv.Key) < 2 || kv.Key[0] != 'T' || kv.Key[1] != ':' {
+			if len(kv.Key) < 2 || kv.Key[1] != ':' {
+				continue
+			}
+			if kv.Key[0] == 'F' {
+				var fn FunctionDef
+				if err := json.Unmarshal(kv.Val, &fn); err != nil {
+					return fmt.Errorf("corrupt catalog function entry %q: %w", string(kv.Key), err)
+				}
+				c.functions[strings.ToLower(fn.Name)] = &fn
+				continue
+			}
+			if kv.Key[0] != 'T' {
 				continue
 			}
 			var td TableDef
@@ -372,6 +469,11 @@ func (c *Catalog) NextIDs() (uint32, uint32) {
 // SchemaVersion returns a monotonically increasing version bumped on every DDL change.
 func (c *Catalog) SchemaVersion() uint64 {
 	return c.schemaVersion.Load()
+}
+
+// BumpSchemaVersion increments the schema version to invalidate cached plans/functions.
+func (c *Catalog) BumpSchemaVersion() {
+	c.schemaVersion.Add(1)
 }
 
 // FlushMetadata syncs latest B+Tree RootPageIDs & NextRowIDs into the persistent catalog tree.
@@ -1261,6 +1363,104 @@ func (c *Catalog) ValidateRenameTable(oldName, newName string) error {
 	if _, dup := c.tables[strings.ToLower(newName)]; dup {
 		return fmt.Errorf("%w: %s", ErrTableExists, newName)
 	}
+	return nil
+}
+
+// --- Custom SQL Functions ---
+
+func (c *Catalog) persistFunctionLocked(fn *FunctionDef) error {
+	raw, err := json.Marshal(fn)
+	if err != nil {
+		return err
+	}
+	key := []byte("F:" + strings.ToLower(fn.Name))
+	return c.catTree.Put(key, raw)
+}
+
+func (c *Catalog) GetFunction(name string) (*FunctionDef, bool) {
+	c.mu.RLock()
+	fn, ok := c.functions[strings.ToLower(name)]
+	c.mu.RUnlock()
+	return fn, ok
+}
+
+func (c *Catalog) ListFunctions() []*FunctionDef {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*FunctionDef, 0, len(c.functions))
+	for _, fn := range c.functions {
+		out = append(out, fn)
+	}
+	return out
+}
+
+// ValidateCreateFunction checks whether fn name can be created before touching WAL.
+// Returns (skip, err): skip is true when ifNotExists is set and the function already exists.
+func (c *Catalog) ValidateCreateFunction(name string, orReplace, ifNotExists bool) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if _, exists := c.functions[strings.ToLower(name)]; exists {
+		if orReplace {
+			return false, nil
+		}
+		if ifNotExists {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: %s", ErrFunctionExists, name)
+	}
+	return false, nil
+}
+
+// CreateFunction persists a custom SQL function in the catalog.
+func (c *Catalog) CreateFunction(fn *FunctionDef, orReplace bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lname := strings.ToLower(fn.Name)
+	if _, exists := c.functions[lname]; exists && !orReplace {
+		return fmt.Errorf("%w: %s", ErrFunctionExists, fn.Name)
+	}
+	cp := *fn
+	cp.Params = append([]FuncParamDef(nil), fn.Params...)
+	cp.ReturnTable = append([]FuncReturnCol(nil), fn.ReturnTable...)
+	if err := c.persistFunctionLocked(&cp); err != nil {
+		return err
+	}
+	c.functions[lname] = &cp
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// ValidateDropFunction checks whether a custom SQL function can be dropped before touching WAL.
+func (c *Catalog) ValidateDropFunction(name string, ifExists bool) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if _, ok := c.functions[strings.ToLower(name)]; !ok {
+		if ifExists {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: %s", ErrFunctionNotFound, name)
+	}
+	return true, nil
+}
+
+// DropFunction removes a custom SQL function from the catalog.
+func (c *Catalog) DropFunction(name string, ifExists bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lname := strings.ToLower(name)
+	if _, ok := c.functions[lname]; !ok {
+		if ifExists {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrFunctionNotFound, name)
+	}
+	_, _ = c.catTree.Delete([]byte("F:" + lname))
+	delete(c.functions, lname)
+	c.schemaVersion.Add(1)
 	return nil
 }
 

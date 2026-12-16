@@ -1,6 +1,9 @@
 package txn
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,6 +11,42 @@ import (
 
 // DefaultLockTimeout prevents deadlocks on contended row locks.
 const DefaultLockTimeout = 2 * time.Second
+
+// Sentinel transaction errors.
+var (
+	ErrReadOnlyTx           = errors.New("cannot execute write statement in a read-only transaction")
+	ErrSerializationFailure = errors.New("could not serialize access due to read/write dependencies among transactions")
+	ErrSavepointNotFound    = errors.New("savepoint does not exist")
+)
+
+// IsolationLevel controls MVCC visibility and conflict detection semantics for a Tx.
+type IsolationLevel uint8
+
+const (
+	// IsolationRepeatableRead is the default MVCC Snapshot Isolation level (fixed ReadTS + first-committer-wins).
+	IsolationRepeatableRead IsolationLevel = iota
+	// IsolationReadCommitted refreshes ReadTS at the start of every statement inside the transaction.
+	IsolationReadCommitted
+	// IsolationSerializable enforces Snapshot Isolation plus commit-time read-write conflict (write-skew) detection.
+	IsolationSerializable
+)
+
+func (l IsolationLevel) String() string {
+	switch l {
+	case IsolationReadCommitted:
+		return "read committed"
+	case IsolationSerializable:
+		return "serializable"
+	default:
+		return "repeatable read"
+	}
+}
+
+// Savepoint captures a named rollback point within an active transaction.
+type Savepoint struct {
+	Name string
+	Snap WriteSnapshot
+}
 
 // TxState indicates the lifecycle state of a transaction.
 type TxState uint8
@@ -18,17 +57,26 @@ const (
 	TxAborted
 )
 
-// Tx represents an active MVCC Snapshot Isolation transaction.
+// Tx represents an active MVCC transaction.
 type Tx struct {
-	ID       uint64
-	ReadTS   uint64
-	CommitTS uint64
-	ReadOnly bool
-	State    TxState
+	ID              uint64
+	ReadTS          uint64
+	CommitTS        uint64
+	ReadOnly        bool
+	Isolation       IsolationLevel
+	HasExecutedStmt bool
+	State           TxState
 
 	// Buffered mutations (never touch shared B+Trees until Commit!)
 	TableWrites map[uint32]*TableWriteBuf
 	IndexWrites map[uint32]*IndexWriteBuf
+
+	// Nested savepoint stack for SAVEPOINT / ROLLBACK TO / RELEASE
+	Savepoints []Savepoint
+
+	// Read-set tracking (populated ONLY when Isolation == IsolationSerializable)
+	ReadPKs        map[uint32]map[string]struct{}
+	ReadTableScans map[uint32]struct{}
 
 	// Held row-level exclusive write locks
 	HeldLocks []LockKey
@@ -124,10 +172,89 @@ func (tx *Tx) SnapshotWrites() WriteSnapshot {
 	return snap
 }
 
+// Clone creates an independent copy of snap so repeated ROLLBACK TO SAVEPOINT calls
+// always restore the exact original state without mutating the saved snapshot.
+func (s WriteSnapshot) Clone() WriteSnapshot {
+	var cp WriteSnapshot
+	if len(s.tableWrites) > 0 {
+		cp.tableWrites = make(map[uint32]*TableWriteBuf, len(s.tableWrites))
+		for id, tb := range s.tableWrites {
+			cp.tableWrites[id] = tb.Clone()
+		}
+	}
+	if len(s.indexWrites) > 0 {
+		cp.indexWrites = make(map[uint32]*IndexWriteBuf, len(s.indexWrites))
+		for id, ib := range s.indexWrites {
+			cp.indexWrites[id] = ib.Clone()
+		}
+	}
+	return cp
+}
+
 // RestoreWrites rolls back a transaction's write buffers to a previously captured snapshot.
 func (tx *Tx) RestoreWrites(snap WriteSnapshot) {
 	tx.TableWrites = snap.tableWrites
 	tx.IndexWrites = snap.indexWrites
+}
+
+// Savepoint pushes a named savepoint onto tx's savepoint stack.
+func (tx *Tx) Savepoint(name string) {
+	tx.Savepoints = append(tx.Savepoints, Savepoint{
+		Name: name,
+		Snap: tx.SnapshotWrites(),
+	})
+}
+
+// RollbackToSavepoint restores write buffers to the most recent savepoint matching name,
+// keeps that savepoint active (PostgreSQL/SQL standard), and discards any newer savepoints.
+func (tx *Tx) RollbackToSavepoint(name string) error {
+	for i := len(tx.Savepoints) - 1; i >= 0; i-- {
+		if strings.EqualFold(tx.Savepoints[i].Name, name) {
+			tx.RestoreWrites(tx.Savepoints[i].Snap.Clone())
+			tx.Savepoints = tx.Savepoints[:i+1]
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrSavepointNotFound, name)
+}
+
+// ReleaseSavepoint destroys the most recent savepoint matching name (and any nested savepoints
+// created after it) while preserving all buffered writes.
+func (tx *Tx) ReleaseSavepoint(name string) error {
+	for i := len(tx.Savepoints) - 1; i >= 0; i-- {
+		if strings.EqualFold(tx.Savepoints[i].Name, name) {
+			tx.Savepoints = tx.Savepoints[:i]
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrSavepointNotFound, name)
+}
+
+// RecordPKRead records a point PK lookup for SERIALIZABLE read-write conflict detection.
+func (tx *Tx) RecordPKRead(tableID uint32, pk []byte) {
+	if tx == nil || tx.Isolation != IsolationSerializable {
+		return
+	}
+	if tx.ReadPKs == nil {
+		tx.ReadPKs = make(map[uint32]map[string]struct{})
+	}
+	m := tx.ReadPKs[tableID]
+	if m == nil {
+		m = make(map[string]struct{})
+		tx.ReadPKs[tableID] = m
+	}
+	m[string(pk)] = struct{}{}
+}
+
+// RecordTableScan records a table/index range scan for SERIALIZABLE write-skew detection.
+func (tx *Tx) RecordTableScan(tableID uint32) {
+	if tx == nil || tx.Isolation != IsolationSerializable {
+		return
+	}
+	if tx.ReadTableScans == nil {
+		tx.ReadTableScans = make(map[uint32]struct{})
+	}
+	tx.ReadTableScans[tableID] = struct{}{}
 }
 
 // Manager coordinates MVCC timestamps, active read snapshots, GC watermarks, and row locks.
@@ -153,8 +280,13 @@ func NewManager(initialTS uint64) *Manager {
 	return m
 }
 
-// Begin starts a new MVCC transaction with snapshot readTS = visibleTS.
+// Begin starts a new MVCC transaction with default REPEATABLE READ (Snapshot Isolation).
 func (m *Manager) Begin(readOnly bool) *Tx {
+	return m.BeginWithOptions(readOnly, IsolationRepeatableRead)
+}
+
+// BeginWithOptions starts a new MVCC transaction with explicit readOnly and isolation level.
+func (m *Manager) BeginWithOptions(readOnly bool, isolation IsolationLevel) *Tx {
 	id := m.nextTxID.Add(1)
 	m.activeMu.Lock()
 	readTS := m.visibleTS.Load()
@@ -162,12 +294,25 @@ func (m *Manager) Begin(readOnly bool) *Tx {
 	m.activeMu.Unlock()
 
 	return &Tx{
-		ID:       id,
-		ReadTS:   readTS,
-		ReadOnly: readOnly,
-		State:    TxActive,
-		mgr:      m,
+		ID:        id,
+		ReadTS:    readTS,
+		ReadOnly:  readOnly,
+		Isolation: isolation,
+		State:     TxActive,
+		mgr:       m,
 	}
+}
+
+// RefreshReadTS advances a READ COMMITTED transaction's snapshot to the latest committed visibleTS.
+func (m *Manager) RefreshReadTS(tx *Tx) {
+	if tx == nil || tx.State != TxActive {
+		return
+	}
+	m.activeMu.Lock()
+	readTS := m.visibleTS.Load()
+	tx.ReadTS = readTS
+	m.activeReads[tx.ID] = readTS
+	m.activeMu.Unlock()
 }
 
 // AllocCommitTS allocates the next strictly increasing commit timestamp.

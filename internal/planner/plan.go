@@ -420,3 +420,19 @@ func (p *SetOpPlan) ExplainLines(indent int, out *[]string) {
 	p.Left.ExplainLines(indent+1, out)
 	p.Right.ExplainLines(indent+1, out)
 }
+
+// TableFuncPlan executes a table-valued custom SQL function (RETURNS TABLE (...)) in FROM.
+type TableFuncPlan struct {
+	FuncName string
+	Args     []BoundExpr
+	Schema   []OutCol
+	Est      float64
+}
+
+func (*TableFuncPlan) planNode()                {}
+func (p *TableFuncPlan) OutputSchema() []OutCol { return p.Schema }
+func (p *TableFuncPlan) EstRows() float64       { return p.Est }
+func (p *TableFuncPlan) ExplainLines(indent int, out *[]string) {
+	*out = append(*out, fmt.Sprintf("%sTableFunction %s (args=%d, est_rows=%.0f)",
+		pad(indent), p.FuncName, len(p.Args), p.Est))
+}

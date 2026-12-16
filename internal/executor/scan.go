@@ -30,6 +30,49 @@ func (o *ValuesOp) NextBatch(*ExecCtx) (*Batch, error) {
 }
 func (*ValuesOp) Close() error { return nil }
 
+// --- TableFuncOp ---
+
+type TableFuncOp struct {
+	plan *planner.TableFuncPlan
+	done bool
+	rows []types.Row
+	pos  int
+}
+
+func (o *TableFuncOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
+	if !o.done {
+		o.done = true
+		if ctx == nil || ctx.Backend == nil {
+			return nil, nil
+		}
+		args := make([]types.Value, len(o.plan.Args))
+		for i, a := range o.plan.Args {
+			v, err := Eval(a, nil, ctx)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = v
+		}
+		rows, err := ctx.Backend.CallTableFunc(ctx, o.plan.FuncName, args)
+		if err != nil {
+			return nil, err
+		}
+		o.rows = rows
+	}
+	if o.pos >= len(o.rows) {
+		return nil, nil
+	}
+	end := o.pos + BatchSize
+	if end > len(o.rows) {
+		end = len(o.rows)
+	}
+	b := &Batch{Rows: o.rows[o.pos:end]}
+	o.pos = end
+	return b, nil
+}
+
+func (*TableFuncOp) Close() error { return nil }
+
 // --- TableScanOp ---
 
 type TableScanOp struct {

@@ -175,14 +175,18 @@ const (
 	ddlAddCheck       ddlWALKind = "add_check"
 	ddlAddForeignKey  ddlWALKind = "add_foreign_key"
 	ddlDropConstraint ddlWALKind = "drop_constraint"
+	ddlCreateFunction ddlWALKind = "create_function"
+	ddlDropFunction   ddlWALKind = "drop_function"
 )
 
 type ddlWALPayload struct {
 	Kind           ddlWALKind                `json:"kind"`
 	Table          *catalog.TableDef         `json:"table,omitempty"`
 	Index          *catalog.IndexDef         `json:"index,omitempty"`
+	Function       *catalog.FunctionDef      `json:"function,omitempty"`
 	TableName      string                    `json:"table_name,omitempty"`
 	IndexName      string                    `json:"index_name,omitempty"`
+	FunctionName   string                    `json:"function_name,omitempty"`
 	NewName        string                    `json:"new_name,omitempty"`
 	Column         *catalog.ColumnDef        `json:"column,omitempty"`
 	ColumnName     string                    `json:"column_name,omitempty"`
@@ -193,6 +197,7 @@ type ddlWALPayload struct {
 	ForeignKey     *catalog.ForeignKeyDef    `json:"foreign_key,omitempty"`
 	ConstraintName string                    `json:"constraint_name,omitempty"`
 	IfExists       bool                      `json:"if_exists,omitempty"`
+	OrReplace      bool                      `json:"or_replace,omitempty"`
 	Cascade        bool                      `json:"cascade,omitempty"`
 }
 
@@ -278,6 +283,12 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 		}
 	case ddlDropConstraint:
 		_ = e.cat.DropConstraint(p.TableName, p.ConstraintName, true)
+	case ddlCreateFunction:
+		if p.Function != nil {
+			_ = e.cat.CreateFunction(p.Function, true)
+		}
+	case ddlDropFunction:
+		_ = e.cat.DropFunction(p.FunctionName, true)
 	}
 	return nil
 }

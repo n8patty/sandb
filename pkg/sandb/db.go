@@ -3,9 +3,11 @@ package sandb
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"sandb/internal/engine"
 	"sandb/internal/storage"
+	"sandb/internal/txn"
 	"sandb/internal/types"
 )
 
@@ -23,6 +25,44 @@ type Value = types.Value
 type Row = types.Row
 type DataType = types.DataType
 type Stats = engine.EngineStats
+
+// IsolationLevel controls MVCC visibility and conflict detection semantics for a Tx.
+type IsolationLevel = txn.IsolationLevel
+
+const (
+	LevelRepeatableRead = txn.IsolationRepeatableRead // Default: MVCC Snapshot Isolation
+	LevelReadCommitted  = txn.IsolationReadCommitted  // Fresh snapshot per statement
+	LevelSerializable   = txn.IsolationSerializable   // Snapshot Isolation + write-skew detection
+)
+
+// TxOptions configures isolation level and read-only enforcement for DB.BeginTx.
+type TxOptions struct {
+	Isolation IsolationLevel
+	ReadOnly  bool
+}
+
+// Sentinel transaction errors returned by Exec/Commit/Savepoint operations.
+var (
+	ErrReadOnlyTx           = txn.ErrReadOnlyTx
+	ErrSerializationFailure = txn.ErrSerializationFailure
+	ErrSavepointNotFound    = txn.ErrSavepointNotFound
+)
+
+// ScalarFunc is a custom SQL scalar function implemented in Go and registered via DB.RegisterFunction.
+type ScalarFunc = engine.GoScalarFunc
+
+// Value constructors for building custom Go ScalarFunc return values without importing internal packages.
+var (
+	NullValue        = types.NullValue
+	BoolValue        = types.BoolValue
+	IntValue         = types.IntValue
+	FloatValue       = types.FloatValue
+	TextValue        = types.TextValue
+	BlobValue        = types.BlobValue
+	TimestampValue   = types.TimestampValue
+	TimestamptzValue = types.TimestamptzValue
+	ValueFromAny     = types.FromInterface
+)
 
 // Result holds query output rows or DML execution metadata.
 type Result struct {
@@ -121,13 +161,53 @@ func (db *DB) Prepare(query string) (*Stmt, error) {
 	return &Stmt{eng: db.eng, ps: ps}, nil
 }
 
-// Begin starts a new MVCC Snapshot Isolation transaction.
+// RegisterFunction registers a custom Go scalar function callable from SQL queries.
+// Pass numArgs < 0 to accept a variable number of arguments.
+func (db *DB) RegisterFunction(name string, numArgs int, fn ScalarFunc) error {
+	return db.eng.RegisterScalarFunc(name, numArgs, fn)
+}
+
+// UnregisterFunction removes a previously registered Go scalar function.
+func (db *DB) UnregisterFunction(name string) {
+	db.eng.UnregisterScalarFunc(name)
+}
+
+// Begin starts a new MVCC Snapshot Isolation (REPEATABLE READ) read-write transaction.
 func (db *DB) Begin() (*Tx, error) {
+	return db.BeginTx(context.Background(), TxOptions{Isolation: LevelRepeatableRead})
+}
+
+// BeginReadOnly starts a new read-only MVCC Snapshot Isolation transaction.
+func (db *DB) BeginReadOnly() (*Tx, error) {
+	return db.BeginTx(context.Background(), TxOptions{Isolation: LevelRepeatableRead, ReadOnly: true})
+}
+
+// BeginTx starts a new transaction with explicit IsolationLevel and ReadOnly options.
+func (db *DB) BeginTx(ctx context.Context, opts TxOptions) (*Tx, error) {
 	sess := engine.NewSession()
-	if _, err := db.eng.Exec(context.Background(), sess, "BEGIN", nil); err != nil {
+	sqlBegin := buildBeginSQL(opts)
+	if _, err := db.eng.Exec(ctx, sess, sqlBegin, nil); err != nil {
 		return nil, err
 	}
 	return &Tx{eng: db.eng, sess: sess}, nil
+}
+
+func buildBeginSQL(opts TxOptions) string {
+	var modes []string
+	switch opts.Isolation {
+	case LevelReadCommitted:
+		modes = append(modes, "ISOLATION LEVEL READ COMMITTED")
+	case LevelSerializable:
+		modes = append(modes, "ISOLATION LEVEL SERIALIZABLE")
+	default:
+		modes = append(modes, "ISOLATION LEVEL REPEATABLE READ")
+	}
+	if opts.ReadOnly {
+		modes = append(modes, "READ ONLY")
+	} else {
+		modes = append(modes, "READ WRITE")
+	}
+	return "BEGIN " + strings.Join(modes, ", ")
 }
 
 // Session represents a stateful SQL session supporting session-scoped SET TIME ZONE
@@ -173,6 +253,19 @@ func (s *Session) QueryContext(ctx context.Context, query string, args ...any) (
 // InTx reports whether the session currently has an active uncommitted transaction.
 func (s *Session) InTx() bool {
 	return s.sess != nil && s.sess.InTx()
+}
+
+// TxReadOnly reports whether the session's active transaction is READ ONLY.
+func (s *Session) TxReadOnly() bool {
+	return s.sess != nil && s.sess.TxReadOnly()
+}
+
+// TxIsolation returns the active transaction's isolation level (or session default).
+func (s *Session) TxIsolation() IsolationLevel {
+	if s.sess == nil {
+		return LevelRepeatableRead
+	}
+	return s.sess.TxIsolation()
 }
 
 // Close rolls back any active transaction held by the session.
@@ -280,6 +373,38 @@ func (t *Tx) Rollback() error {
 	}
 	_, err := t.eng.Exec(context.Background(), t.sess, "ROLLBACK", nil)
 	return err
+}
+
+// Savepoint creates a named savepoint inside this transaction.
+func (t *Tx) Savepoint(name string) error {
+	_, err := t.eng.Exec(context.Background(), t.sess, "SAVEPOINT "+quoteSQLIdent(name), nil)
+	return err
+}
+
+// RollbackTo rolls back all mutations since savepoint name while keeping the transaction and savepoint active.
+func (t *Tx) RollbackTo(name string) error {
+	_, err := t.eng.Exec(context.Background(), t.sess, "ROLLBACK TO SAVEPOINT "+quoteSQLIdent(name), nil)
+	return err
+}
+
+// ReleaseSavepoint destroys savepoint name (and any nested savepoints) while keeping all mutations.
+func (t *Tx) ReleaseSavepoint(name string) error {
+	_, err := t.eng.Exec(context.Background(), t.sess, "RELEASE SAVEPOINT "+quoteSQLIdent(name), nil)
+	return err
+}
+
+// Isolation returns the transaction's active IsolationLevel.
+func (t *Tx) Isolation() IsolationLevel {
+	return t.sess.TxIsolation()
+}
+
+// ReadOnly reports whether the transaction is READ ONLY.
+func (t *Tx) ReadOnly() bool {
+	return t.sess.TxReadOnly()
+}
+
+func quoteSQLIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
 func convertArgs(args []any) ([]types.Value, error) {

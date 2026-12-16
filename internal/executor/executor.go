@@ -31,11 +31,13 @@ type RowIter interface {
 	Close() error
 }
 
-// StorageBackend abstracts MVCC storage reads so executor stays decoupled from engine internals.
+// StorageBackend abstracts MVCC storage reads and custom function dispatch so executor stays decoupled from engine internals.
 type StorageBackend interface {
 	GetRowByPK(tx *txn.Tx, td *catalog.TableDef, pkLogicalKey []byte, projCols []int) (types.Row, bool, error)
 	ScanTable(tx *txn.Tx, td *catalog.TableDef, startKey, endKey []byte, endInclusive, reverse bool, projCols []int, needPK bool) (RowIter, error)
 	ScanIndex(tx *txn.Tx, td *catalog.TableDef, idx *catalog.IndexDef, startKey, endKey []byte, endInclusive, reverse, covering bool, projCols []int, needPK bool) (RowIter, error)
+	CallScalarFunc(ctx *ExecCtx, name string, args []types.Value) (types.Value, error)
+	CallTableFunc(ctx *ExecCtx, name string, args []types.Value) ([]types.Row, error)
 }
 
 // ExecCtx holds per-execution state (parameters, MVCC transaction, timezone, subquery caches, outer rows).
@@ -46,6 +48,7 @@ type ExecCtx struct {
 	Params    []types.Value
 	Location  *time.Location // active session timezone (defaults to time.UTC)
 	OuterRows []types.Row    // index 0 = innermost outer row (OuterDepth=1), etc.
+	CallDepth int            // nested/recursive custom SQL function depth
 
 	// Per-query caches for uncorrelated subqueries (keyed by Bound*.SubID)
 	scalarCache map[int]types.Value
@@ -120,6 +123,7 @@ func (ec *ExecCtx) withOuterRow(row types.Row) *ExecCtx {
 		Params:      ec.Params,
 		Location:    ec.Loc(),
 		OuterRows:   outer,
+		CallDepth:   ec.CallDepth,
 		scalarCache: ec.scalarCache,
 		existsCache: ec.existsCache,
 		inCache:     ec.inCache,
@@ -228,6 +232,8 @@ func BuildOperator(plan planner.PlanNode) (Operator, error) {
 			return nil, err
 		}
 		return &SetOp{plan: p, left: left, right: right}, nil
+	case *planner.TableFuncPlan:
+		return &TableFuncOp{plan: p}, nil
 	default:
 		return nil, fmt.Errorf("unsupported plan node %T", plan)
 	}

@@ -13,9 +13,10 @@ import (
 
 // Planner converts parsed SQL statements into optimized, immutable physical PlanNodes.
 type Planner struct {
-	cat       *catalog.Catalog
-	nextSubID int
-	ctes      map[string]*sql.SelectStmt
+	cat         *catalog.Catalog
+	nextSubID   int
+	ctes        map[string]*sql.SelectStmt
+	pendingFunc *catalog.FunctionDef // optional function currently being validated (for self-recursion)
 }
 
 // New creates a Planner bound to catalog cat.
@@ -122,6 +123,44 @@ func (p *Planner) BindExprForTable(td *catalog.TableDef, alias string, expr sql.
 		return nil, err
 	}
 	return foldConstants(be), nil
+}
+
+// BindExprWithFuncParams binds a standalone SQL function expression body against fn's parameters.
+// Named parameters resolve at OuterDepth=0 (evaluated against row=argVals).
+func (p *Planner) BindExprWithFuncParams(expr sql.Expr, fn *catalog.FunctionDef) (BoundExpr, error) {
+	prev := p.pendingFunc
+	p.pendingFunc = fn
+	defer func() { p.pendingFunc = prev }()
+
+	sc := buildFuncParamScope(fn)
+	be, err := p.bindExpr(expr, sc)
+	if err != nil {
+		return nil, err
+	}
+	return foldConstants(be), nil
+}
+
+// PlanSelectWithFuncParams compiles a SQL function's SELECT body with fn's parameters in outer scope.
+// Named parameters resolve at OuterDepth=1 (evaluated against OuterRows[0]=argVals), while table columns take precedence at OuterDepth=0.
+func (p *Planner) PlanSelectWithFuncParams(stmt *sql.SelectStmt, fn *catalog.FunctionDef) (PlanNode, error) {
+	prev := p.pendingFunc
+	p.pendingFunc = fn
+	defer func() { p.pendingFunc = prev }()
+
+	sc := buildFuncParamScope(fn)
+	return p.planSelectWithOuter(stmt, sc)
+}
+
+func buildFuncParamScope(fn *catalog.FunctionDef) *scope {
+	cols := make([]OutCol, len(fn.Params))
+	for i, pm := range fn.Params {
+		cols[i] = OutCol{
+			Table: fn.Name,
+			Name:  pm.Name,
+			Type:  pm.Type,
+		}
+	}
+	return &scope{cols: cols}
 }
 
 func (p *Planner) planSelectWithOuter(stmt *sql.SelectStmt, outer *scope) (PlanNode, error) {
@@ -309,7 +348,7 @@ func (p *Planner) planSelectCore(stmt *sql.SelectStmt, outer *scope, topOrderBy 
 			}
 			node = &ProjectPlan{Child: node, Exprs: projExprs, Schema: outCols}
 			if stmt.Limit != nil || stmt.Offset != nil {
-				node, err = p.applyOrderAndLimit(node, nil, stmt.Limit, stmt.Offset, outer, true)
+				node, err = p.applyOrderAndLimit(node, nil, stmt.Limit, stmt.Offset, &scope{outer: outer}, true)
 				if err != nil {
 					return nil, err
 				}
@@ -470,6 +509,49 @@ func (p *Planner) planFrom(
 			Child:  subPlan,
 			Exprs:  identityExprs(subPlan.OutputSchema()),
 			Schema: realiased,
+		}, whereConjuncts, false, nil
+
+	case *sql.FuncTableRef:
+		fn, ok := p.cat.GetFunction(r.Name)
+		if !ok && p.pendingFunc != nil && strings.EqualFold(p.pendingFunc.Name, r.Name) {
+			fn = p.pendingFunc
+			ok = true
+		}
+		if !ok {
+			return nil, nil, false, fmt.Errorf("%w: %s", catalog.ErrFunctionNotFound, r.Name)
+		}
+		if !fn.IsTableFunc() {
+			return nil, nil, false, fmt.Errorf("function %q does not return a table (missing RETURNS TABLE)", fn.Name)
+		}
+		if len(r.Args) < fn.MinArgs() || len(r.Args) > fn.MaxArgs() {
+			if fn.MinArgs() == fn.MaxArgs() {
+				return nil, nil, false, fmt.Errorf("function %q expects %d arguments, got %d", fn.Name, fn.MaxArgs(), len(r.Args))
+			}
+			return nil, nil, false, fmt.Errorf("function %q expects %d to %d arguments, got %d", fn.Name, fn.MinArgs(), fn.MaxArgs(), len(r.Args))
+		}
+		// Wrap outer at depth=1 because TableFuncOp evaluates Args with row=nil (OuterRows[0] = outer row).
+		argScope := &scope{outer: outer}
+		boundArgs := make([]BoundExpr, len(r.Args))
+		for i, a := range r.Args {
+			be, err := p.bindExpr(a, argScope)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			boundArgs[i] = foldConstants(be)
+		}
+		alias := r.Alias
+		if alias == "" {
+			alias = fn.Name
+		}
+		schema := make([]OutCol, len(fn.ReturnTable))
+		for i, rc := range fn.ReturnTable {
+			schema[i] = OutCol{Table: alias, Name: rc.Name, Type: rc.Type}
+		}
+		return &TableFuncPlan{
+			FuncName: fn.Name,
+			Args:     boundArgs,
+			Schema:   schema,
+			Est:      10,
 		}, whereConjuncts, false, nil
 
 	case *sql.JoinTableRef:
@@ -1703,15 +1785,16 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 
 	var boundLim, boundOff BoundExpr
 	var err error
+	limScope := &scope{outer: outer}
 	if stmt.Limit != nil {
-		boundLim, err = p.bindExpr(stmt.Limit, outer)
+		boundLim, err = p.bindExpr(stmt.Limit, limScope)
 		if err != nil {
 			return nil, err
 		}
 		boundLim = foldConstants(boundLim)
 	}
 	if stmt.Offset != nil {
-		boundOff, err = p.bindExpr(stmt.Offset, outer)
+		boundOff, err = p.bindExpr(stmt.Offset, limScope)
 		if err != nil {
 			return nil, err
 		}
@@ -2225,6 +2308,12 @@ func planContainsOuterRef(n PlanNode) bool {
 		return containsOuterRef(x.Limit) || containsOuterRef(x.Offset) || planContainsOuterRef(x.Child)
 	case *SetOpPlan:
 		return planContainsOuterRef(x.Left) || planContainsOuterRef(x.Right)
+	case *TableFuncPlan:
+		for _, a := range x.Args {
+			if containsOuterRef(a) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -2377,6 +2466,10 @@ func collectReferencedCols(stmt *sql.SelectStmt) map[string]struct{} {
 				for k := range collectReferencedCols(r.Query) {
 					refs[k] = struct{}{}
 				}
+			}
+		case *sql.FuncTableRef:
+			for _, a := range r.Args {
+				walkExpr(a)
 			}
 		}
 	}
@@ -2591,6 +2684,12 @@ func collectTableAliases(ref sql.TableRef) map[string]struct{} {
 			if x.Alias != "" {
 				out[strings.ToLower(x.Alias)] = struct{}{}
 			}
+		case *sql.FuncTableRef:
+			if x.Alias != "" {
+				out[strings.ToLower(x.Alias)] = struct{}{}
+			} else {
+				out[strings.ToLower(x.Name)] = struct{}{}
+			}
 		case *sql.JoinTableRef:
 			walk(x.Left)
 			walk(x.Right)
@@ -2719,6 +2818,28 @@ func (p *Planner) refHasAllCols(ref sql.TableRef, cols []string) bool {
 		}
 		for _, c := range cols {
 			if td.ColIndex(c) < 0 {
+				return false
+			}
+		}
+		return true
+	case *sql.FuncTableRef:
+		fn, ok := p.cat.GetFunction(x.Name)
+		if !ok && p.pendingFunc != nil && strings.EqualFold(p.pendingFunc.Name, x.Name) {
+			fn = p.pendingFunc
+			ok = true
+		}
+		if !ok || !fn.IsTableFunc() {
+			return false
+		}
+		for _, c := range cols {
+			found := false
+			for _, rc := range fn.ReturnTable {
+				if strings.EqualFold(rc.Name, c) {
+					found = true
+					break
+				}
+			}
+			if !found {
 				return false
 			}
 		}

@@ -153,6 +153,10 @@ func TestIsStatementComplete(t *testing.T) {
 		{"SELECT 'it''s;ok'; -- trailing comment", true},
 		{"SELECT 1 /* unclosed ;", false},
 		{"SELECT 1 /* closed */ ;", true},
+		{"CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1;", false},
+		{"CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1; $$ LANGUAGE SQL;", true},
+		{"CREATE FUNCTION f(x INT) RETURNS INT AS $fn$ SELECT x; $fn$ LANGUAGE SQL", false},
+		{"CREATE FUNCTION f(x INT) RETURNS INT AS $fn$ SELECT x; $fn$ LANGUAGE SQL;", true},
 	}
 	for _, tc := range cases {
 		if got := isStatementComplete(tc.src); got != tc.want {

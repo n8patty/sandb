@@ -124,21 +124,28 @@ func (p *parser) parseStmt() (Stmt, error) {
 	case KwALTER:
 		return p.parseAlterTableStmt()
 	case KwBEGIN:
+		return p.parseBeginStmt()
+	case KwCOMMIT, KwEND:
 		p.advance()
-		if p.cur.Kind == KwTRANSACTION {
-			p.advance()
-		}
-		return &BeginStmt{}, nil
-	case KwCOMMIT:
-		p.advance()
-		if p.cur.Kind == KwTRANSACTION {
+		if p.cur.Kind == KwTRANSACTION || (p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "WORK")) {
 			p.advance()
 		}
 		return &CommitStmt{}, nil
 	case KwROLLBACK:
 		p.advance()
-		if p.cur.Kind == KwTRANSACTION {
+		if p.cur.Kind == KwTRANSACTION || (p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "WORK")) {
 			p.advance()
+		}
+		if p.cur.Kind == KwTO {
+			p.advance()
+			if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SAVEPOINT") {
+				p.advance()
+			}
+			sp, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &RollbackStmt{Savepoint: sp}, nil
 		}
 		return &RollbackStmt{}, nil
 	case KwEXPLAIN:
@@ -198,6 +205,22 @@ func (p *parser) parseStmt() (Stmt, error) {
 			}
 			return &ShowConstraintsStmt{TableName: tbl}, nil
 		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTIONS") {
+			p.advance()
+			return &ShowFunctionsStmt{}, nil
+		}
+		if p.cur.Kind == KwTRANSACTION {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ISOLATION") {
+				return nil, p.errorf("expected ISOLATION after SHOW TRANSACTION, got %q", p.cur.Text)
+			}
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "LEVEL") {
+				return nil, p.errorf("expected LEVEL after SHOW TRANSACTION ISOLATION, got %q", p.cur.Text)
+			}
+			p.advance()
+			return &ShowTransactionIsolationStmt{}, nil
+		}
 		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIME") {
 			p.advance()
 			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ZONE") {
@@ -210,7 +233,7 @@ func (p *parser) parseStmt() (Stmt, error) {
 			p.advance()
 			return &ShowTimeZoneStmt{}, nil
 		}
-		return nil, p.errorf("expected TABLES, INDEXES, CONSTRAINTS, or TIME ZONE after SHOW, got %q", p.cur.Text)
+		return nil, p.errorf("expected TABLES, INDEXES, CONSTRAINTS, FUNCTIONS, TRANSACTION ISOLATION LEVEL, or TIME ZONE after SHOW, got %q", p.cur.Text)
 	case KwSET:
 		return p.parseSetStmt()
 	case KwDESCRIBE:
@@ -222,16 +245,162 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return &DescribeStmt{TableName: tbl}, nil
 	case KwCOPY:
 		return p.parseCopyStmt()
+	case TokIdent:
+		switch strings.ToUpper(p.cur.Text) {
+		case "START":
+			p.advance()
+			if _, err := p.expect(KwTRANSACTION); err != nil {
+				return nil, err
+			}
+			iso, hasRO, ro, err := p.parseTxModes(false)
+			if err != nil {
+				return nil, err
+			}
+			return &BeginStmt{Isolation: iso, HasReadOnly: hasRO, ReadOnly: ro}, nil
+		case "SAVEPOINT":
+			p.advance()
+			sp, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &SavepointStmt{Name: sp}, nil
+		case "RELEASE":
+			p.advance()
+			if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SAVEPOINT") {
+				p.advance()
+			}
+			sp, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &ReleaseSavepointStmt{Name: sp}, nil
+		}
+		return nil, p.errorf("unexpected token %q at start of statement", p.cur.Text)
 	default:
 		return nil, p.errorf("unexpected token %q at start of statement", p.cur.Text)
 	}
 }
 
+func (p *parser) parseBeginStmt() (*BeginStmt, error) {
+	p.advance() // BEGIN
+	if p.cur.Kind == KwTRANSACTION || (p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "WORK")) {
+		p.advance()
+	}
+	iso, hasRO, ro, err := p.parseTxModes(false)
+	if err != nil {
+		return nil, err
+	}
+	return &BeginStmt{Isolation: iso, HasReadOnly: hasRO, ReadOnly: ro}, nil
+}
+
+// parseTxModes parses zero or more (or at least one if required) PostgreSQL transaction mode clauses:
+// ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SNAPSHOT | SERIALIZABLE},
+// READ ONLY, READ WRITE.
+func (p *parser) parseTxModes(required bool) (TxIsolationLevel, bool, bool, error) {
+	iso := TxIsolationDefault
+	hasRO := false
+	ro := false
+	parsed := 0
+
+	for p.cur.Kind != TokSemicolon && p.cur.Kind != TokEOF {
+		if parsed > 0 && p.cur.Kind == TokComma {
+			p.advance()
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "ISOLATION") {
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "LEVEL") {
+				return iso, hasRO, ro, p.errorf("expected LEVEL after ISOLATION, got %q", p.cur.Text)
+			}
+			p.advance()
+			if p.cur.Kind != TokIdent {
+				return iso, hasRO, ro, p.errorf("expected isolation level name, got %q", p.cur.Text)
+			}
+			w1 := strings.ToUpper(p.advance().Text)
+			switch w1 {
+			case "READ":
+				if p.cur.Kind != TokIdent {
+					return iso, hasRO, ro, p.errorf("expected COMMITTED or UNCOMMITTED after READ, got %q", p.cur.Text)
+				}
+				w2 := strings.ToUpper(p.advance().Text)
+				switch w2 {
+				case "COMMITTED", "UNCOMMITTED":
+					iso = TxIsolationReadCommitted
+				default:
+					return iso, hasRO, ro, p.errorf("expected COMMITTED or UNCOMMITTED after READ, got %q", w2)
+				}
+			case "REPEATABLE":
+				if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "READ") {
+					return iso, hasRO, ro, p.errorf("expected READ after REPEATABLE, got %q", p.cur.Text)
+				}
+				p.advance()
+				iso = TxIsolationRepeatableRead
+			case "SNAPSHOT":
+				iso = TxIsolationRepeatableRead
+			case "SERIALIZABLE":
+				iso = TxIsolationSerializable
+			default:
+				return iso, hasRO, ro, p.errorf("unknown isolation level %q", w1)
+			}
+			parsed++
+			continue
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "READ") {
+			p.advance()
+			if p.cur.Kind != TokIdent {
+				return iso, hasRO, ro, p.errorf("expected ONLY or WRITE after READ, got %q", p.cur.Text)
+			}
+			w2 := strings.ToUpper(p.advance().Text)
+			switch w2 {
+			case "ONLY":
+				hasRO = true
+				ro = true
+			case "WRITE":
+				hasRO = true
+				ro = false
+			default:
+				return iso, hasRO, ro, p.errorf("expected ONLY or WRITE after READ, got %q", w2)
+			}
+			parsed++
+			continue
+		}
+		if parsed == 0 && !required {
+			break
+		}
+		return iso, hasRO, ro, p.errorf("unexpected token %q in transaction mode", p.cur.Text)
+	}
+	if required && parsed == 0 {
+		return iso, hasRO, ro, p.errorf("expected transaction mode (ISOLATION LEVEL ..., READ ONLY, or READ WRITE)")
+	}
+	return iso, hasRO, ro, nil
+}
+
 func (p *parser) parseSetStmt() (Stmt, error) {
 	p.advance() // SET
-	// Optional SESSION keyword (PostgreSQL: SET SESSION TIME ZONE '...')
+	if p.cur.Kind == KwTRANSACTION {
+		p.advance()
+		iso, hasRO, ro, err := p.parseTxModes(true)
+		if err != nil {
+			return nil, err
+		}
+		return &SetTransactionStmt{Session: false, Isolation: iso, HasReadOnly: hasRO, ReadOnly: ro}, nil
+	}
+	// Optional SESSION keyword (PostgreSQL: SET SESSION TIME ZONE '...' | SET SESSION CHARACTERISTICS AS TRANSACTION ...)
 	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SESSION") {
 		p.advance()
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "CHARACTERISTICS") {
+			p.advance()
+			if _, err := p.expect(KwAS); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(KwTRANSACTION); err != nil {
+				return nil, err
+			}
+			iso, hasRO, ro, err := p.parseTxModes(true)
+			if err != nil {
+				return nil, err
+			}
+			return &SetTransactionStmt{Session: true, Isolation: iso, HasReadOnly: hasRO, ReadOnly: ro}, nil
+		}
 	}
 	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIME") {
 		p.advance()
@@ -242,7 +411,7 @@ func (p *parser) parseSetStmt() (Stmt, error) {
 	} else if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "TIMEZONE") {
 		p.advance()
 	} else {
-		return nil, p.errorf("expected TIME ZONE after SET, got %q", p.cur.Text)
+		return nil, p.errorf("expected TIME ZONE or TRANSACTION after SET, got %q", p.cur.Text)
 	}
 
 	// Optional '=' or 'TO'
@@ -436,10 +605,31 @@ func (p *parser) parseCopyStmt() (*CopyStmt, error) {
 
 func (p *parser) parseCreateStmt() (Stmt, error) {
 	p.advance() // CREATE
+	orReplace := false
+	if p.cur.Kind == KwOR {
+		p.advance()
+		if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "REPLACE") {
+			return nil, p.errorf("expected REPLACE after CREATE OR, got %q", p.cur.Text)
+		}
+		p.advance()
+		orReplace = true
+	}
 	unique := false
 	if p.cur.Kind == KwUNIQUE {
+		if orReplace {
+			return nil, p.errorf("OR REPLACE cannot precede UNIQUE")
+		}
 		unique = true
 		p.advance()
+	}
+	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTION") {
+		if unique {
+			return nil, p.errorf("UNIQUE cannot precede FUNCTION")
+		}
+		return p.parseCreateFunction(orReplace)
+	}
+	if orReplace {
+		return nil, p.errorf("expected FUNCTION after CREATE OR REPLACE, got %q", p.cur.Text)
 	}
 	switch p.cur.Kind {
 	case KwTABLE:
@@ -450,8 +640,294 @@ func (p *parser) parseCreateStmt() (Stmt, error) {
 	case KwINDEX:
 		return p.parseCreateIndex(unique)
 	default:
-		return nil, p.errorf("expected TABLE or INDEX after CREATE, got %q", p.cur.Text)
+		return nil, p.errorf("expected TABLE, INDEX, or FUNCTION after CREATE, got %q", p.cur.Text)
 	}
+}
+
+func (p *parser) parseCreateFunction(orReplace bool) (*CreateFunctionStmt, error) {
+	p.advance() // FUNCTION
+	stmt := &CreateFunctionStmt{
+		OrReplace:  orReplace,
+		Language:   "sql",
+		Volatility: "VOLATILE",
+	}
+	if p.cur.Kind == KwIF {
+		p.advance()
+		if _, err := p.expect(KwNOT); err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(KwEXISTS); err != nil {
+			return nil, err
+		}
+		stmt.IfNotExists = true
+	}
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Name = name
+
+	// Parameter list: ( [ [IN] [name] type [DEFAULT expr | = expr], ... ] )
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	seenDefault := false
+	seenParamNames := make(map[string]struct{})
+	if p.cur.Kind != TokRParen {
+		for {
+			// Optional PostgreSQL parameter mode IN
+			if p.cur.Kind == KwIN {
+				p.advance()
+			}
+			var ps FuncParamSpec
+			// Disambiguate "param_name param_type" vs unnamed "param_type"
+			if p.isNamedFuncParam() {
+				pname, err := p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+				lp := strings.ToLower(pname)
+				if _, dup := seenParamNames[lp]; dup {
+					return nil, p.errorf("duplicate parameter name %q", pname)
+				}
+				seenParamNames[lp] = struct{}{}
+				ps.Name = pname
+			}
+			dt, err := p.parseDataType()
+			if err != nil {
+				return nil, err
+			}
+			ps.Type = dt
+			if p.cur.Kind == KwDEFAULT || p.cur.Kind == TokEq {
+				p.advance()
+				defStart := p.cur.Pos
+				defExpr, err := p.parseExpr(precLowest)
+				if err != nil {
+					return nil, err
+				}
+				defEnd := p.cur.Pos
+				src := p.lex.Source()
+				defSQL := ""
+				if defStart >= 0 && defEnd >= defStart && defEnd <= len(src) {
+					defSQL = strings.TrimSpace(src[defStart:defEnd])
+				}
+				ps.HasDefault = true
+				ps.DefaultExpr = defExpr
+				ps.DefaultSQL = defSQL
+				seenDefault = true
+			} else if seenDefault {
+				return nil, p.errorf("input parameters after one with a default value must also have defaults")
+			}
+			stmt.Params = append(stmt.Params, ps)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+
+	// RETURNS <type> | RETURNS TABLE (col type, ...)
+	if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "RETURNS") {
+		return nil, p.errorf("expected RETURNS clause in CREATE FUNCTION, got %q", p.cur.Text)
+	}
+	p.advance() // RETURNS
+	if p.cur.Kind == KwTABLE {
+		p.advance() // TABLE
+		if _, err := p.expect(TokLParen); err != nil {
+			return nil, err
+		}
+		seenCols := make(map[string]struct{})
+		for {
+			cname, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			lc := strings.ToLower(cname)
+			if _, dup := seenCols[lc]; dup {
+				return nil, p.errorf("duplicate RETURNS TABLE column %q", cname)
+			}
+			seenCols[lc] = struct{}{}
+			cdt, err := p.parseDataType()
+			if err != nil {
+				return nil, err
+			}
+			stmt.ReturnTable = append(stmt.ReturnTable, FuncReturnColSpec{Name: cname, Type: cdt})
+			if p.cur.Kind == TokComma {
+				p.advance()
+				if p.cur.Kind == TokRParen {
+					break
+				}
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		if len(stmt.ReturnTable) == 0 {
+			return nil, p.errorf("RETURNS TABLE requires at least one column")
+		}
+	} else {
+		rt, err := p.parseDataType()
+		if err != nil {
+			return nil, err
+		}
+		stmt.ReturnType = rt
+	}
+
+	// Optional clauses in any order: AS 'body'|$$body$$, LANGUAGE SQL, RETURN expr,
+	// BEGIN ATOMIC ... END, STRICT / RETURNS NULL ON NULL INPUT / CALLED ON NULL INPUT,
+	// IMMUTABLE / STABLE / VOLATILE.
+	hasBody := false
+	for p.cur.Kind != TokSemicolon && p.cur.Kind != TokEOF {
+		switch {
+		case p.cur.Kind == KwAS:
+			p.advance()
+			if p.cur.Kind != TokString {
+				return nil, p.errorf("expected string literal (e.g. $$...$$ or '...') after AS in CREATE FUNCTION, got %q", p.cur.Text)
+			}
+			stmt.BodySQL = strings.TrimSpace(p.advance().Text)
+			hasBody = true
+
+		case p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "LANGUAGE"):
+			p.advance()
+			lang, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(lang, "SQL") {
+				return nil, p.errorf("unsupported function language %q (only LANGUAGE SQL is supported)", lang)
+			}
+			stmt.Language = "sql"
+
+		case p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "RETURN"):
+			p.advance()
+			bodyStart := p.cur.Pos
+			if _, err := p.parseExpr(precLowest); err != nil {
+				return nil, err
+			}
+			bodyEnd := p.cur.Pos
+			src := p.lex.Source()
+			if bodyStart >= 0 && bodyEnd >= bodyStart && bodyEnd <= len(src) {
+				stmt.BodySQL = strings.TrimSpace(src[bodyStart:bodyEnd])
+			}
+			hasBody = true
+
+		case p.cur.Kind == KwBEGIN:
+			p.advance()
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "ATOMIC") {
+				return nil, p.errorf("expected ATOMIC after BEGIN in CREATE FUNCTION, got %q", p.cur.Text)
+			}
+			p.advance() // ATOMIC
+			bodyStart := p.cur.Pos
+			if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "RETURN") {
+				p.advance()
+				bodyStart = p.cur.Pos
+				if _, err := p.parseExpr(precLowest); err != nil {
+					return nil, err
+				}
+			} else {
+				if _, err := p.parseSelectStmt(); err != nil {
+					return nil, err
+				}
+			}
+			bodyEnd := p.cur.Pos
+			src := p.lex.Source()
+			if bodyStart >= 0 && bodyEnd >= bodyStart && bodyEnd <= len(src) {
+				stmt.BodySQL = strings.TrimSpace(src[bodyStart:bodyEnd])
+			}
+			if p.cur.Kind == TokSemicolon {
+				p.advance()
+			}
+			if _, err := p.expect(KwEND); err != nil {
+				return nil, err
+			}
+			hasBody = true
+
+		case p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "STRICT"):
+			p.advance()
+			stmt.Strict = true
+
+		case p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "RETURNS"):
+			// RETURNS NULL ON NULL INPUT
+			p.advance()
+			if _, err := p.expect(KwNULL); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(KwON); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(KwNULL); err != nil {
+				return nil, err
+			}
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "INPUT") {
+				return nil, p.errorf("expected INPUT after RETURNS NULL ON NULL, got %q", p.cur.Text)
+			}
+			p.advance()
+			stmt.Strict = true
+
+		case p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "CALLED"):
+			// CALLED ON NULL INPUT
+			p.advance()
+			if _, err := p.expect(KwON); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(KwNULL); err != nil {
+				return nil, err
+			}
+			if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "INPUT") {
+				return nil, p.errorf("expected INPUT after CALLED ON NULL, got %q", p.cur.Text)
+			}
+			p.advance()
+			stmt.Strict = false
+
+		case p.cur.Kind == TokIdent && (strings.EqualFold(p.cur.Text, "IMMUTABLE") ||
+			strings.EqualFold(p.cur.Text, "STABLE") || strings.EqualFold(p.cur.Text, "VOLATILE")):
+			stmt.Volatility = strings.ToUpper(p.advance().Text)
+
+		default:
+			return nil, p.errorf("unexpected token %q in CREATE FUNCTION", p.cur.Text)
+		}
+	}
+	if !hasBody || stmt.BodySQL == "" {
+		return nil, p.errorf("CREATE FUNCTION %q requires a function body (AS $$...$$ or RETURN ...)", stmt.Name)
+	}
+	return stmt, nil
+}
+
+// isNamedFuncParam returns true when the current position looks like "<name> <type>" rather than unnamed "<type>".
+func (p *parser) isNamedFuncParam() bool {
+	isIdent := p.cur.Kind == TokIdent
+	if !isIdent {
+		switch p.cur.Kind {
+		case KwKEY, KwFIRST, KwLAST, KwTABLES, KwINDEXES, KwCONSTRAINTS, KwCOLUMN, KwTRANSACTION, KwOFFSET, KwANALYZE, KwVACUUM, KwCHECKPOINT, KwCOPY:
+			isIdent = true
+		}
+	}
+	if !isIdent {
+		return false
+	}
+	// If peek is punctuation, DEFAULT, =, or TIMESTAMP WITH/WITHOUT modifier, then cur is an unnamed type.
+	switch p.peek.Kind {
+	case TokComma, TokRParen, TokLParen, KwDEFAULT, TokEq, KwWITH:
+		return false
+	}
+	if p.peek.Kind != TokIdent {
+		return false
+	}
+	// Multi-word SQL type names without a parameter name: DOUBLE PRECISION, CHARACTER VARYING, TIMESTAMP WITHOUT TIME ZONE
+	curUp := strings.ToUpper(p.cur.Text)
+	peekUp := strings.ToUpper(p.peek.Text)
+	if (curUp == "DOUBLE" && peekUp == "PRECISION") ||
+		(curUp == "CHARACTER" && peekUp == "VARYING") ||
+		(curUp == "TIMESTAMP" && peekUp == "WITHOUT") {
+		return false
+	}
+	return true
 }
 
 func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
@@ -948,7 +1424,36 @@ func (p *parser) parseDropStmt() (Stmt, error) {
 		}
 		return &DropIndexStmt{Name: name, IfExists: ifExists}, nil
 	default:
-		return nil, p.errorf("expected TABLE or INDEX after DROP, got %q", p.cur.Text)
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTION") {
+			p.advance() // FUNCTION
+			ifExists := false
+			if p.cur.Kind == KwIF {
+				p.advance()
+				if _, err := p.expect(KwEXISTS); err != nil {
+					return nil, err
+				}
+				ifExists = true
+			}
+			name, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			// Optional PostgreSQL argument type list: DROP FUNCTION foo(INT, TEXT)
+			if p.cur.Kind == TokLParen {
+				p.advance()
+				depth := 1
+				for depth > 0 && p.cur.Kind != TokEOF {
+					if p.cur.Kind == TokLParen {
+						depth++
+					} else if p.cur.Kind == TokRParen {
+						depth--
+					}
+					p.advance()
+				}
+			}
+			return &DropFunctionStmt{Name: name, IfExists: ifExists}, nil
+		}
+		return nil, p.errorf("expected TABLE, INDEX, or FUNCTION after DROP, got %q", p.cur.Text)
 	}
 }
 
@@ -1571,6 +2076,33 @@ func (p *parser) parseTableFactor() (TableRef, error) {
 	name, err := p.expectIdent()
 	if err != nil {
 		return nil, err
+	}
+	// Table-valued function call in FROM: FROM func_name(arg1, arg2, ...) [AS alias]
+	if p.cur.Kind == TokLParen {
+		p.advance() // (
+		var args []Expr
+		if p.cur.Kind != TokRParen {
+			for {
+				a, err := p.parseExpr(precLowest)
+				if err != nil {
+					return nil, err
+				}
+				args = append(args, a)
+				if p.cur.Kind == TokComma {
+					p.advance()
+					continue
+				}
+				break
+			}
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		alias, err := p.parseOptionalAlias()
+		if err != nil {
+			return nil, err
+		}
+		return &FuncTableRef{Name: name, Args: args, Alias: alias}, nil
 	}
 	alias, err := p.parseOptionalAlias()
 	if err != nil {

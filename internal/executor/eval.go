@@ -812,12 +812,41 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		switch strings.ToLower(strings.TrimSpace(args[0].String())) {
 		case "timezone", "time_zone", "time zone":
 			return types.TextValue(ctx.Loc().String()), nil
+		case "transaction_isolation":
+			if ctx != nil && ctx.Tx != nil {
+				return types.TextValue(ctx.Tx.Isolation.String()), nil
+			}
+			return types.TextValue("repeatable read"), nil
+		case "transaction_read_only":
+			if ctx != nil && ctx.Tx != nil && ctx.Tx.ReadOnly {
+				return types.TextValue("on"), nil
+			}
+			return types.TextValue("off"), nil
 		default:
 			return types.NullValue(), fmt.Errorf("unrecognized configuration parameter %q", args[0].String())
 		}
 
 	default:
+		if ctx != nil && ctx.Backend != nil {
+			return ctx.Backend.CallScalarFunc(ctx, call.Name, args)
+		}
 		return types.NullValue(), fmt.Errorf("unknown function %q", call.Name)
+	}
+}
+
+// IsBuiltinFunction reports whether name collides with any built-in aggregate or scalar SQL function.
+func IsBuiltinFunction(name string) bool {
+	switch strings.ToUpper(name) {
+	case "COUNT", "SUM", "AVG", "MIN", "MAX",
+		"COALESCE", "IFNULL", "NULLIF",
+		"ABS", "ROUND", "FLOOR", "CEIL", "CEILING",
+		"UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "SUBSTR", "SUBSTRING",
+		"TRIM", "LTRIM", "RTRIM", "REPLACE", "CONCAT", "LEFT", "RIGHT",
+		"TYPEOF", "NOW", "CURRENT_TIMESTAMP", "TIMEZONE", "DATE_TRUNC",
+		"TO_TIMESTAMP", "CURRENT_SETTING":
+		return true
+	default:
+		return false
 	}
 }
 

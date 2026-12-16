@@ -430,7 +430,7 @@ func (a *App) handleQueryDone(qm queryResultMsg) {
 		strings.HasPrefix(upper, "ALTER") || strings.HasPrefix(upper, "ANALYZE") ||
 		strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "UPDATE") ||
 		strings.HasPrefix(upper, "DELETE") || strings.HasPrefix(upper, "COMMIT") ||
-		strings.HasPrefix(upper, "ROLLBACK") {
+		strings.HasPrefix(upper, "END") || strings.HasPrefix(upper, "ROLLBACK") {
 		_ = a.schema.Load(a.sess)
 	}
 	if strings.HasPrefix(upper, "SET") {
@@ -1351,6 +1351,9 @@ func (a *App) renderTopBar(sc *Screen, w int) {
 
 	if a.sess.InTx() {
 		txTag := " TX ACTIVE "
+		if a.sess.TxReadOnly() {
+			txTag = " TX READ ONLY "
+		}
 		txLen := len(txTag)
 		if rx-txLen > x+2 {
 			rx -= txLen

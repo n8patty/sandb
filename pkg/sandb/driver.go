@@ -137,8 +137,17 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
-func (c *sqlConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
-	if _, err := c.eng.Exec(ctx, c.sess, "BEGIN", nil); err != nil {
+func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	sandbOpts := TxOptions{ReadOnly: opts.ReadOnly}
+	switch sql.IsolationLevel(opts.Isolation) {
+	case sql.LevelReadUncommitted, sql.LevelReadCommitted:
+		sandbOpts.Isolation = LevelReadCommitted
+	case sql.LevelSerializable:
+		sandbOpts.Isolation = LevelSerializable
+	default:
+		sandbOpts.Isolation = LevelRepeatableRead
+	}
+	if _, err := c.eng.Exec(ctx, c.sess, buildBeginSQL(sandbOpts), nil); err != nil {
 		return nil, err
 	}
 	return &sqlTx{conn: c}, nil

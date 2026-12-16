@@ -121,6 +121,41 @@ type DropIndexStmt struct {
 
 func (*DropIndexStmt) stmtNode() {}
 
+type FuncParamSpec struct {
+	Name        string
+	Type        types.DataType
+	HasDefault  bool
+	DefaultExpr Expr
+	DefaultSQL  string
+}
+
+type FuncReturnColSpec struct {
+	Name string
+	Type types.DataType
+}
+
+type CreateFunctionStmt struct {
+	Name        string
+	OrReplace   bool
+	IfNotExists bool
+	Params      []FuncParamSpec
+	ReturnType  types.DataType      // scalar return type (when len(ReturnTable) == 0)
+	ReturnTable []FuncReturnColSpec // non-empty for RETURNS TABLE (...)
+	BodySQL     string              // SQL expression or SELECT statement body
+	Language    string              // "sql"
+	Strict      bool                // STRICT / RETURNS NULL ON NULL INPUT
+	Volatility  string              // "IMMUTABLE", "STABLE", or "VOLATILE"
+}
+
+func (*CreateFunctionStmt) stmtNode() {}
+
+type DropFunctionStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (*DropFunctionStmt) stmtNode() {}
+
 type AlterTableAction uint8
 
 const (
@@ -213,6 +248,14 @@ type SubqueryTableRef struct {
 
 func (*SubqueryTableRef) tableRefNode() {}
 
+type FuncTableRef struct {
+	Name  string
+	Args  []Expr
+	Alias string
+}
+
+func (*FuncTableRef) tableRefNode() {}
+
 type JoinType uint8
 
 const (
@@ -287,13 +330,51 @@ func (*SelectStmt) stmtNode() {}
 
 // --- Transaction & Utility Statements ---
 
-type BeginStmt struct{}
-type CommitStmt struct{}
-type RollbackStmt struct{}
+type TxIsolationLevel uint8
 
-func (*BeginStmt) stmtNode()    {}
-func (*CommitStmt) stmtNode()   {}
-func (*RollbackStmt) stmtNode() {}
+const (
+	TxIsolationDefault TxIsolationLevel = iota
+	TxIsolationReadCommitted
+	TxIsolationRepeatableRead
+	TxIsolationSerializable
+)
+
+type BeginStmt struct {
+	Isolation   TxIsolationLevel
+	HasReadOnly bool
+	ReadOnly    bool
+}
+
+type CommitStmt struct{}
+
+type RollbackStmt struct {
+	Savepoint string // non-empty for ROLLBACK TO [SAVEPOINT] name
+}
+
+type SavepointStmt struct {
+	Name string
+}
+
+type ReleaseSavepointStmt struct {
+	Name string
+}
+
+type SetTransactionStmt struct {
+	Session     bool // true for SET SESSION CHARACTERISTICS AS TRANSACTION ...
+	Isolation   TxIsolationLevel
+	HasReadOnly bool
+	ReadOnly    bool
+}
+
+type ShowTransactionIsolationStmt struct{}
+
+func (*BeginStmt) stmtNode()                    {}
+func (*CommitStmt) stmtNode()                   {}
+func (*RollbackStmt) stmtNode()                 {}
+func (*SavepointStmt) stmtNode()                {}
+func (*ReleaseSavepointStmt) stmtNode()         {}
+func (*SetTransactionStmt) stmtNode()           {}
+func (*ShowTransactionIsolationStmt) stmtNode() {}
 
 type ExplainStmt struct {
 	Analyze bool
@@ -324,6 +405,8 @@ type ShowConstraintsStmt struct {
 	TableName string
 }
 
+type ShowFunctionsStmt struct{}
+
 type SetTimeZoneStmt struct {
 	Zone string
 }
@@ -349,6 +432,7 @@ func (*ShowTablesStmt) stmtNode()      {}
 func (*DescribeStmt) stmtNode()        {}
 func (*ShowIndexesStmt) stmtNode()     {}
 func (*ShowConstraintsStmt) stmtNode() {}
+func (*ShowFunctionsStmt) stmtNode()   {}
 func (*SetTimeZoneStmt) stmtNode()     {}
 func (*ShowTimeZoneStmt) stmtNode()    {}
 func (*CopyStmt) stmtNode()            {}

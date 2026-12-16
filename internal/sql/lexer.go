@@ -279,15 +279,21 @@ func (l *Lexer) NextToken() Token {
 		return Token{Kind: TokParam, Text: fmt.Sprintf("%d", l.paramCount), Pos: startPos, Line: startLine, Col: startCol}
 	}
 	if ch == '$' {
-		l.advance()
-		numStart := l.pos
-		for l.pos < len(l.src) && isDigit(l.src[l.pos]) {
+		// Positional parameter ($1, $2, ...)
+		if l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1]) {
 			l.advance()
+			numStart := l.pos
+			for l.pos < len(l.src) && isDigit(l.src[l.pos]) {
+				l.advance()
+			}
+			return Token{Kind: TokParam, Text: l.src[numStart:l.pos], Pos: startPos, Line: startLine, Col: startCol}
 		}
-		if l.pos == numStart {
-			return Token{Kind: TokIllegal, Text: "$", Pos: startPos, Line: startLine, Col: startCol}
+		// PostgreSQL dollar-quoted string literal: $$...$$ or $tag$...$tag$
+		if tok, ok := l.tryScanDollarString(startPos, startLine, startCol); ok {
+			return tok
 		}
-		return Token{Kind: TokParam, Text: l.src[numStart:l.pos], Pos: startPos, Line: startLine, Col: startCol}
+		l.advance()
+		return Token{Kind: TokIllegal, Text: "$", Pos: startPos, Line: startLine, Col: startCol}
 	}
 	// Number literal
 	if isDigit(ch) || (ch == '.' && l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1])) {
@@ -401,6 +407,45 @@ func (l *Lexer) skipWhitespaceAndComments() {
 		}
 		break
 	}
+}
+
+func (l *Lexer) tryScanDollarString(startPos, startLine, startCol int) (Token, bool) {
+	// Check for $$ or $[a-zA-Z_][a-zA-Z0-9_]*$
+	endTag := l.pos + 1
+	if endTag >= len(l.src) {
+		return Token{}, false
+	}
+	if l.src[endTag] != '$' {
+		if !isIdentStart(l.src[endTag]) {
+			return Token{}, false
+		}
+		endTag++
+		for endTag < len(l.src) && isIdentPart(l.src[endTag]) {
+			endTag++
+		}
+		if endTag >= len(l.src) || l.src[endTag] != '$' {
+			return Token{}, false
+		}
+	}
+	delim := l.src[startPos : endTag+1]
+	// Advance past opening delimiter
+	for i := 0; i < len(delim); i++ {
+		l.advance()
+	}
+	bodyStart := l.pos
+	idx := strings.Index(l.src[bodyStart:], delim)
+	if idx < 0 {
+		for l.pos < len(l.src) {
+			l.advance()
+		}
+		return Token{Kind: TokIllegal, Text: "unterminated dollar-quoted string", Pos: startPos, Line: startLine, Col: startCol}, true
+	}
+	body := l.src[bodyStart : bodyStart+idx]
+	// Advance through body + closing delimiter so line/col remain accurate
+	for i := 0; i < idx+len(delim); i++ {
+		l.advance()
+	}
+	return Token{Kind: TokString, Text: body, Pos: startPos, Line: startLine, Col: startCol}, true
 }
 
 func (l *Lexer) scanString(startPos, startLine, startCol int) Token {

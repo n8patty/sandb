@@ -73,6 +73,16 @@ type Engine struct {
 	checkCacheMu sync.RWMutex
 	checkCache   map[uint32]cachedChecks
 
+	funcCacheMu sync.RWMutex
+	funcCache   map[string]compiledFunc
+
+	goFuncsMu sync.RWMutex
+	goFuncs   map[string]goFuncEntry
+
+	commitOrderMu sync.RWMutex
+	tableCommitMu sync.RWMutex
+	tableCommitTS map[uint32]uint64
+
 	defaultLoc atomic.Pointer[time.Location]
 
 	meta   storage.MetaState
@@ -137,14 +147,17 @@ func Open(opts Options) (*Engine, error) {
 	txMgr := txn.NewManager(max(meta.NextTxID, meta.CheckpointLSN))
 
 	eng := &Engine{
-		opts:       opts,
-		store:      store,
-		bp:         bp,
-		cat:        cat,
-		txMgr:      txMgr,
-		planCache:  planner.NewPlanCache(opts.PlanCacheSize),
-		checkCache: make(map[uint32]cachedChecks),
-		meta:       meta,
+		opts:          opts,
+		store:         store,
+		bp:            bp,
+		cat:           cat,
+		txMgr:         txMgr,
+		planCache:     planner.NewPlanCache(opts.PlanCacheSize),
+		checkCache:    make(map[uint32]cachedChecks),
+		funcCache:     make(map[string]compiledFunc),
+		goFuncs:       make(map[string]goFuncEntry),
+		tableCommitTS: make(map[uint32]uint64),
+		meta:          meta,
 	}
 	eng.defaultLoc.Store(time.UTC)
 
@@ -249,6 +262,57 @@ func (e *Engine) BeginTx(readOnly bool) *txn.Tx {
 	return e.txMgr.Begin(readOnly)
 }
 
+func (e *Engine) BeginTxWithOptions(readOnly bool, iso txn.IsolationLevel) *txn.Tx {
+	return e.txMgr.BeginWithOptions(readOnly, iso)
+}
+
+func (e *Engine) recordTableCommitTS(tblOps []walTableOp, commitTS uint64) {
+	if len(tblOps) == 0 {
+		return
+	}
+	e.tableCommitMu.Lock()
+	for _, op := range tblOps {
+		if commitTS > e.tableCommitTS[op.TableID] {
+			e.tableCommitTS[op.TableID] = commitTS
+		}
+	}
+	e.tableCommitMu.Unlock()
+}
+
+func (e *Engine) validateSerializableCommit(tx *txn.Tx) error {
+	e.tableCommitMu.RLock()
+	for tid := range tx.ReadTableScans {
+		if e.tableCommitTS[tid] > tx.ReadTS {
+			e.tableCommitMu.RUnlock()
+			return txn.ErrSerializationFailure
+		}
+	}
+	var pkCheckTables []uint32
+	for tid := range tx.ReadPKs {
+		if e.tableCommitTS[tid] > tx.ReadTS {
+			pkCheckTables = append(pkCheckTables, tid)
+		}
+	}
+	e.tableCommitMu.RUnlock()
+
+	for _, tid := range pkCheckTables {
+		tree, ok := e.cat.GetTableTree(tid)
+		if !ok {
+			continue
+		}
+		for pkStr := range tx.ReadPKs[tid] {
+			_, ts, exists, err := e.latestCommittedVersion(tree, []byte(pkStr))
+			if err != nil {
+				return err
+			}
+			if exists && ts > tx.ReadTS {
+				return txn.ErrSerializationFailure
+			}
+		}
+	}
+	return nil
+}
+
 func (e *Engine) CommitTx(tx *txn.Tx) error {
 	if tx == nil || tx.State != txn.TxActive {
 		return fmt.Errorf("transaction is not active")
@@ -258,6 +322,18 @@ func (e *Engine) CommitTx(tx *txn.Tx) error {
 		return nil
 	}
 
+	isSerial := tx.Isolation == txn.IsolationSerializable
+	if isSerial {
+		e.commitOrderMu.Lock()
+		if err := e.validateSerializableCommit(tx); err != nil {
+			e.commitOrderMu.Unlock()
+			_ = e.RollbackTx(tx)
+			return err
+		}
+	} else {
+		e.commitOrderMu.RLock()
+	}
+
 	// Build WAL payload + collect ops for ordered Group Commit apply!
 	payload, tblOps, idxOps := encodeTxnWAL(tx)
 
@@ -265,11 +341,17 @@ func (e *Engine) CommitTx(tx *txn.Tx) error {
 		e.ckptMu.RLock()
 		err := e.applyOpsAtTS(tblOps, idxOps, lsn, true)
 		if err == nil {
+			e.recordTableCommitTS(tblOps, lsn)
 			e.txMgr.SetFloorTS(lsn)
 		}
 		e.ckptMu.RUnlock()
 		return err
 	})
+	if isSerial {
+		e.commitOrderMu.Unlock()
+	} else {
+		e.commitOrderMu.RUnlock()
+	}
 	if err != nil {
 		e.txMgr.Finish(tx, false)
 		return err
@@ -291,6 +373,9 @@ func (e *Engine) RollbackTx(tx *txn.Tx) error {
 	}
 	tx.TableWrites = nil
 	tx.IndexWrites = nil
+	tx.Savepoints = nil
+	tx.ReadPKs = nil
+	tx.ReadTableScans = nil
 	e.txMgr.Finish(tx, false)
 	return nil
 }
@@ -304,10 +389,12 @@ func (e *Engine) effectiveReadTS(tx *txn.Tx) uint64 {
 
 // --- SQL Compilation & Execution ---
 
-// Session holds connection-scoped transaction and timezone state.
+// Session holds connection-scoped transaction, isolation defaults, and timezone state.
 type Session struct {
-	tx       *txn.Tx
-	location *time.Location
+	tx               *txn.Tx
+	location         *time.Location
+	defaultIsolation txn.IsolationLevel
+	defaultReadOnly  bool
 }
 
 func NewSession() *Session {
@@ -316,6 +403,23 @@ func NewSession() *Session {
 
 func (s *Session) InTx() bool {
 	return s != nil && s.tx != nil && s.tx.State == txn.TxActive
+}
+
+func (s *Session) TxReadOnly() bool {
+	if s.InTx() {
+		return s.tx.ReadOnly
+	}
+	return false
+}
+
+func (s *Session) TxIsolation() txn.IsolationLevel {
+	if s.InTx() {
+		return s.tx.Isolation
+	}
+	if s != nil {
+		return s.defaultIsolation
+	}
+	return txn.IsolationRepeatableRead
 }
 
 // effectiveLocation returns the session's timezone, falling back to the engine default (UTC).
@@ -472,7 +576,15 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		if sess.InTx() {
 			return nil, fmt.Errorf("transaction already active")
 		}
-		sess.tx = e.BeginTx(false)
+		iso := sess.defaultIsolation
+		if s.Isolation != sql.TxIsolationDefault {
+			iso = sqlIsolationToTxn(s.Isolation)
+		}
+		readOnly := sess.defaultReadOnly
+		if s.HasReadOnly {
+			readOnly = s.ReadOnly
+		}
+		sess.tx = e.BeginTxWithOptions(readOnly, iso)
 		return &Result{Message: "BEGIN"}, nil
 
 	case *sql.CommitStmt:
@@ -490,20 +602,104 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		if sess == nil || !sess.InTx() {
 			return nil, fmt.Errorf("no active transaction")
 		}
+		if s.Savepoint != "" {
+			if err := sess.tx.RollbackToSavepoint(s.Savepoint); err != nil {
+				return nil, err
+			}
+			return &Result{Message: fmt.Sprintf("ROLLBACK TO SAVEPOINT %s", s.Savepoint)}, nil
+		}
 		tx := sess.tx
 		sess.tx = nil
 		_ = e.RollbackTx(tx)
 		return &Result{Message: "ROLLBACK"}, nil
 
+	case *sql.SavepointStmt:
+		if sess == nil || !sess.InTx() {
+			return nil, fmt.Errorf("SAVEPOINT can only be used in transaction blocks")
+		}
+		sess.tx.Savepoint(s.Name)
+		return &Result{Message: fmt.Sprintf("SAVEPOINT %s", s.Name)}, nil
+
+	case *sql.ReleaseSavepointStmt:
+		if sess == nil || !sess.InTx() {
+			return nil, fmt.Errorf("RELEASE SAVEPOINT can only be used in transaction blocks")
+		}
+		if err := sess.tx.ReleaseSavepoint(s.Name); err != nil {
+			return nil, err
+		}
+		return &Result{Message: fmt.Sprintf("RELEASE SAVEPOINT %s", s.Name)}, nil
+
+	case *sql.SetTransactionStmt:
+		if s.Session {
+			if sess == nil {
+				return nil, fmt.Errorf("SET SESSION CHARACTERISTICS requires an active session")
+			}
+			if s.Isolation != sql.TxIsolationDefault {
+				sess.defaultIsolation = sqlIsolationToTxn(s.Isolation)
+			}
+			if s.HasReadOnly {
+				sess.defaultReadOnly = s.ReadOnly
+			}
+			return &Result{Message: "SET SESSION"}, nil
+		}
+		if sess == nil || !sess.InTx() {
+			return nil, fmt.Errorf("SET TRANSACTION can only be used in transaction blocks")
+		}
+		if sess.tx.HasExecutedStmt {
+			return nil, fmt.Errorf("SET TRANSACTION must be called before any query")
+		}
+		if s.Isolation != sql.TxIsolationDefault {
+			sess.tx.Isolation = sqlIsolationToTxn(s.Isolation)
+		}
+		if s.HasReadOnly {
+			sess.tx.ReadOnly = s.ReadOnly
+		}
+		return &Result{Message: "SET TRANSACTION"}, nil
+
+	case *sql.ShowTransactionIsolationStmt:
+		iso := txn.IsolationRepeatableRead
+		if sess != nil {
+			iso = sess.TxIsolation()
+		}
+		return &Result{
+			Columns: []string{"transaction_isolation"},
+			Rows:    []types.Row{{types.TextValue(iso.String())}},
+		}, nil
+
 	case *sql.CreateTableStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
 		return e.execCreateTable(s, e.effectiveLocation(sess))
 	case *sql.DropTableStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
 		return e.execDropTable(s)
 	case *sql.CreateIndexStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
 		return e.execCreateIndex(s)
 	case *sql.DropIndexStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
 		return e.execDropIndex(s)
+	case *sql.CreateFunctionStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
+		return e.execCreateFunction(s, e.effectiveLocation(sess))
+	case *sql.DropFunctionStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
+		return e.execDropFunction(s)
 	case *sql.AlterTableStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
 		return e.execAlterTable(sess, s, e.effectiveLocation(sess))
 
 	case *sql.SetTimeZoneStmt:
@@ -690,6 +886,9 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		}
 		return &Result{Columns: []string{"constraint_name", "table_name", "type", "definition"}, Rows: rows}, nil
 
+	case *sql.ShowFunctionsStmt:
+		return e.execShowFunctions(), nil
+
 	case *sql.CopyStmt:
 		return e.execCopy(ctx, sess, s, params)
 
@@ -698,11 +897,26 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 	}
 }
 
+func sqlIsolationToTxn(iso sql.TxIsolationLevel) txn.IsolationLevel {
+	switch iso {
+	case sql.TxIsolationReadCommitted:
+		return txn.IsolationReadCommitted
+	case sql.TxIsolationSerializable:
+		return txn.IsolationSerializable
+	default:
+		return txn.IsolationRepeatableRead
+	}
+}
+
 func (e *Engine) execSelectPlan(ctx context.Context, sess *Session, plan planner.PlanNode, params []types.Value) (*Result, error) {
 	var tx *txn.Tx
 	owned := false
 	if sess != nil && sess.InTx() {
 		tx = sess.tx
+		if tx.Isolation == txn.IsolationReadCommitted {
+			e.txMgr.RefreshReadTS(tx)
+		}
+		tx.HasExecutedStmt = true
 	} else {
 		tx = e.BeginTx(true)
 		owned = true
@@ -724,6 +938,13 @@ func (e *Engine) execSelectPlan(ctx context.Context, sess *Session, plan planner
 
 func (e *Engine) runWriteTx(sess *Session, fn func(tx *txn.Tx) (*Result, error)) (*Result, error) {
 	if sess != nil && sess.InTx() {
+		if sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
+		if sess.tx.Isolation == txn.IsolationReadCommitted {
+			e.txMgr.RefreshReadTS(sess.tx)
+		}
+		sess.tx.HasExecutedStmt = true
 		snap := sess.tx.SnapshotWrites()
 		res, err := fn(sess.tx)
 		if err != nil {
