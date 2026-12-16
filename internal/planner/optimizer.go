@@ -708,15 +708,17 @@ func (p *Planner) planJoin(
 	for _, c := range onConjuncts {
 		if bin, ok := c.(*sql.BinaryExpr); ok && bin.Op == sql.TokEq {
 			// Try binding bin.Left on Left & bin.Right on Right (or reversed).
-			if lk, errL := p.bindExpr(bin.Left, leftScope); errL == nil && !containsOuterRef(lk) {
-				if rk, errR := p.bindExpr(bin.Right, rightScope); errR == nil && !containsOuterRef(rk) {
+			// Skip volatile expressions (e.g., VOLATILE custom functions) so they are never evaluated
+			// on the wrong side or double-evaluated in HashJoin/IndexNLJ!
+			if lk, errL := p.bindExpr(bin.Left, leftScope); errL == nil && !containsOuterRef(lk) && !p.exprIsVolatile(lk) {
+				if rk, errR := p.bindExpr(bin.Right, rightScope); errR == nil && !containsOuterRef(rk) && !p.exprIsVolatile(rk) {
 					leftKeys = append(leftKeys, foldConstants(lk))
 					rightKeys = append(rightKeys, foldConstants(rk))
 					continue
 				}
 			}
-			if rk, errR := p.bindExpr(bin.Left, rightScope); errR == nil && !containsOuterRef(rk) {
-				if lk, errL := p.bindExpr(bin.Right, leftScope); errL == nil && !containsOuterRef(lk) {
+			if rk, errR := p.bindExpr(bin.Left, rightScope); errR == nil && !containsOuterRef(rk) && !p.exprIsVolatile(rk) {
+				if lk, errL := p.bindExpr(bin.Right, leftScope); errL == nil && !containsOuterRef(lk) && !p.exprIsVolatile(lk) {
 					leftKeys = append(leftKeys, foldConstants(lk))
 					rightKeys = append(rightKeys, foldConstants(rk))
 					continue
@@ -1019,7 +1021,7 @@ func (p *Planner) planBaseTableScanWithOrder(
 	}
 
 	for _, bc := range boundConjuncts {
-		extractConstraint(bc, projCols, getCons)
+		p.extractConstraint(bc, projCols, getCons)
 	}
 
 	// Build combined residual filter (keeping full conjuncts guarantees exact SQL semantics
@@ -1297,18 +1299,19 @@ func matchOrderByCols(orderBy []sql.OrderByItem, td *catalog.TableDef, keyCols [
 	return dir
 }
 
-func extractConstraint(be BoundExpr, projCols []int, getCons func(int) *colConstraint) {
+func (p *Planner) extractConstraint(be BoundExpr, projCols []int, getCons func(int) *colConstraint) {
 	switch e := be.(type) {
 	case *BoundBinary:
-		if isColRefLocal(e.Left) && !hasLocalColRef(e.Right) {
+		if isColRefLocal(e.Left) && !hasLocalColRef(e.Right) && !p.exprIsVolatile(e.Right) {
 			tblCol := projCols[e.Left.(*BoundColRef).Idx]
 			applyBinaryConstraint(getCons(tblCol), e.Op, e.Right)
-		} else if isColRefLocal(e.Right) && !hasLocalColRef(e.Left) {
+		} else if isColRefLocal(e.Right) && !hasLocalColRef(e.Left) && !p.exprIsVolatile(e.Left) {
 			tblCol := projCols[e.Right.(*BoundColRef).Idx]
 			applyBinaryConstraint(getCons(tblCol), flipComparisonOp(e.Op), e.Left)
 		}
 	case *BoundBetween:
-		if !e.Not && isColRefLocal(e.Expr) && !hasLocalColRef(e.Low) && !hasLocalColRef(e.High) {
+		if !e.Not && isColRefLocal(e.Expr) && !hasLocalColRef(e.Low) && !hasLocalColRef(e.High) &&
+			!p.exprIsVolatile(e.Low) && !p.exprIsVolatile(e.High) {
 			tblCol := projCols[e.Expr.(*BoundColRef).Idx]
 			c := getCons(tblCol)
 			c.low = e.Low
@@ -1320,7 +1323,7 @@ func extractConstraint(be BoundExpr, projCols []int, getCons func(int) *colConst
 		if !e.Not && isColRefLocal(e.Expr) && len(e.List) > 0 && len(e.List) <= 64 {
 			allConst := true
 			for _, item := range e.List {
-				if hasLocalColRef(item) {
+				if hasLocalColRef(item) || p.exprIsVolatile(item) {
 					allConst = false
 					break
 				}
@@ -1335,6 +1338,82 @@ func extractConstraint(be BoundExpr, projCols []int, getCons func(int) *colConst
 				}
 			}
 		}
+	}
+}
+
+// exprIsVolatile reports whether e contains a VOLATILE custom SQL or Go function call.
+// Volatile expressions must NOT be pushed into index lookup bounds or HashJoin keys where
+// they would be double-evaluated (key lookup + residual filter) or evaluated a different number of times.
+func (p *Planner) exprIsVolatile(e BoundExpr) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *BoundUnary:
+		return p.exprIsVolatile(x.Expr)
+	case *BoundBinary:
+		return p.exprIsVolatile(x.Left) || p.exprIsVolatile(x.Right)
+	case *BoundIsNull:
+		return p.exprIsVolatile(x.Expr)
+	case *BoundInList:
+		if p.exprIsVolatile(x.Expr) {
+			return true
+		}
+		for _, it := range x.List {
+			if p.exprIsVolatile(it) {
+				return true
+			}
+		}
+	case *BoundBetween:
+		return p.exprIsVolatile(x.Expr) || p.exprIsVolatile(x.Low) || p.exprIsVolatile(x.High)
+	case *BoundLike:
+		return p.exprIsVolatile(x.Expr) || p.exprIsVolatile(x.Pattern)
+	case *BoundCase:
+		if p.exprIsVolatile(x.Operand) || p.exprIsVolatile(x.Else) {
+			return true
+		}
+		for _, w := range x.Whens {
+			if p.exprIsVolatile(w.When) || p.exprIsVolatile(w.Then) {
+				return true
+			}
+		}
+	case *BoundCast:
+		return p.exprIsVolatile(x.Expr)
+	case *BoundAtTimeZone:
+		return p.exprIsVolatile(x.Expr) || p.exprIsVolatile(x.Zone)
+	case *BoundExtract:
+		return p.exprIsVolatile(x.Expr)
+	case *BoundCall:
+		for _, a := range x.Args {
+			if p.exprIsVolatile(a) {
+				return true
+			}
+		}
+		if isPureOrStableBuiltin(x.Name) {
+			return false
+		}
+		if p.cat != nil {
+			if fn, ok := p.cat.GetFunction(x.Name); ok {
+				return fn.Volatility != "IMMUTABLE" && fn.Volatility != "STABLE"
+			}
+		}
+		// Unknown or Go-registered custom functions default to VOLATILE for safety.
+		return true
+	}
+	return false
+}
+
+func isPureOrStableBuiltin(name string) bool {
+	switch strings.ToUpper(name) {
+	case "COALESCE", "IFNULL", "NULLIF",
+		"ABS", "ROUND", "FLOOR", "CEIL", "CEILING",
+		"UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "SUBSTR", "SUBSTRING",
+		"TRIM", "LTRIM", "RTRIM", "REPLACE", "CONCAT", "LEFT", "RIGHT",
+		"TYPEOF", "NOW", "CURRENT_TIMESTAMP", "TIMEZONE", "DATE_TRUNC",
+		"TO_TIMESTAMP", "CURRENT_SETTING":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1532,7 +1611,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 			s := folded.String()
 			for gi, gk := range groupASTKeys {
 				if s == gk {
-					return &BoundColRef{Idx: gi, Name: s, Type: inferExprType(folded)}, nil
+					return &BoundColRef{Idx: gi, Name: s, Type: p.inferExprType(folded)}, nil
 				}
 			}
 		}
@@ -1711,7 +1790,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 		colName := deriveSelectColName(item, i)
 		outCols = append(outCols, OutCol{
 			Name: colName,
-			Type: inferExprType(be),
+			Type: p.inferExprType(be),
 		})
 		if item.Alias != "" {
 			aliasExprMap[strings.ToLower(item.Alias)] = be
@@ -1764,7 +1843,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 
 	aggSchema := make([]OutCol, 0, len(groupExprs)+len(aggs))
 	for i, ge := range groupExprs {
-		aggSchema = append(aggSchema, OutCol{Name: fmt.Sprintf("g%d", i), Type: inferExprType(ge)})
+		aggSchema = append(aggSchema, OutCol{Name: fmt.Sprintf("g%d", i), Type: p.inferExprType(ge)})
 	}
 	for i, a := range aggs {
 		aggSchema = append(aggSchema, OutCol{Name: fmt.Sprintf("a%d_%s", i, a.Name), Type: types.TypeFloat})
@@ -1869,7 +1948,7 @@ func (p *Planner) bindSelectItems(items []sql.SelectItem, sc *scope) ([]BoundExp
 		outCols = append(outCols, OutCol{
 			Table: colTable,
 			Name:  deriveSelectColName(item, i),
-			Type:  inferExprType(be),
+			Type:  p.inferExprType(be),
 		})
 	}
 	return exprs, outCols, nil
@@ -2904,7 +2983,7 @@ func deriveSelectColName(item sql.SelectItem, idx int) string {
 	}
 }
 
-func inferExprType(e BoundExpr) types.DataType {
+func (p *Planner) inferExprType(e BoundExpr) types.DataType {
 	switch x := e.(type) {
 	case *BoundLiteral:
 		return x.Val.Type
@@ -2913,7 +2992,7 @@ func inferExprType(e BoundExpr) types.DataType {
 	case *BoundCast:
 		return x.Target
 	case *BoundAtTimeZone:
-		if inferExprType(x.Expr) == types.TypeTimestamptz {
+		if p.inferExprType(x.Expr) == types.TypeTimestamptz {
 			return types.TypeTimestamp
 		}
 		return types.TypeTimestamptz
@@ -2921,6 +3000,27 @@ func inferExprType(e BoundExpr) types.DataType {
 		return types.TypeFloat
 	case *BoundIsNull, *BoundInList, *BoundInSubquery, *BoundBetween, *BoundLike, *BoundExists:
 		return types.TypeBool
+	case *BoundCall:
+		switch strings.ToUpper(x.Name) {
+		case "UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "SUBSTR", "SUBSTRING", "REPLACE", "CONCAT", "LEFT", "RIGHT", "TYPEOF", "CURRENT_SETTING":
+			return types.TypeText
+		case "LENGTH", "CHAR_LENGTH":
+			return types.TypeInt
+		case "ROUND", "FLOOR", "CEIL", "CEILING":
+			return types.TypeFloat
+		case "NOW", "CURRENT_TIMESTAMP", "TO_TIMESTAMP":
+			return types.TypeTimestamptz
+		default:
+			if p.cat != nil {
+				if fn, ok := p.cat.GetFunction(x.Name); ok && !fn.IsTableFunc() {
+					return fn.ReturnType
+				}
+			}
+			if p.pendingFunc != nil && strings.EqualFold(p.pendingFunc.Name, x.Name) && !p.pendingFunc.IsTableFunc() {
+				return p.pendingFunc.ReturnType
+			}
+		}
+		return types.TypeNull
 	case *BoundBinary:
 		switch x.Op {
 		case sql.TokEq, sql.TokNeq, sql.TokLt, sql.TokLte, sql.TokGt, sql.TokGte, sql.KwAND, sql.KwOR:
@@ -2928,8 +3028,8 @@ func inferExprType(e BoundExpr) types.DataType {
 		case sql.TokConcat:
 			return types.TypeText
 		default:
-			lt := inferExprType(x.Left)
-			rt := inferExprType(x.Right)
+			lt := p.inferExprType(x.Left)
+			rt := p.inferExprType(x.Right)
 			if lt == types.TypeFloat || rt == types.TypeFloat {
 				return types.TypeFloat
 			}

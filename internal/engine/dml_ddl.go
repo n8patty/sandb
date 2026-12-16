@@ -986,7 +986,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 
 		// Enforce PostgreSQL-style CHECK constraints (TRUE or NULL passes; FALSE fails)
 		if len(td.Checks) > 0 {
-			if err := e.validateChecks(td, fullRow, loc); err != nil {
+			if err := e.validateChecks(tx, td, fullRow, loc); err != nil {
 				return nil, err
 			}
 		}
@@ -1147,7 +1147,7 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 
 		// Enforce PostgreSQL-style CHECK constraints on updated row
 		if len(td.Checks) > 0 {
-			if err := e.validateChecks(td, newRow, loc); err != nil {
+			if err := e.validateChecks(tx, td, newRow, loc); err != nil {
 				return nil, err
 			}
 		}
@@ -1784,7 +1784,9 @@ func (e *Engine) getCompiledChecks(td *catalog.TableDef) ([]compiledCheck, error
 
 // validateChecks enforces PostgreSQL CHECK semantics:
 // TRUE or NULL (UNKNOWN) passes; explicit FALSE fails.
-func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row, loc *time.Location) error {
+// Passing tx ensures CHECK expressions calling query-backed custom SQL functions
+// observe the active transaction's MVCC snapshot, uncommitted writes, and SERIALIZABLE read-set.
+func (e *Engine) validateChecks(tx *txn.Tx, td *catalog.TableDef, row types.Row, loc *time.Location) error {
 	checks, err := e.getCompiledChecks(td)
 	if err != nil {
 		return err
@@ -1792,7 +1794,7 @@ func (e *Engine) validateChecks(td *catalog.TableDef, row types.Row, loc *time.L
 	if len(checks) == 0 {
 		return nil
 	}
-	evalCtx := executor.NewExecCtx(context.Background(), nil, e, nil)
+	evalCtx := executor.NewExecCtx(context.Background(), tx, e, nil)
 	evalCtx.Location = loc
 	for _, cc := range checks {
 		if err := evalSingleCheck(td.Name, cc.name, cc.expr, row, evalCtx); err != nil {

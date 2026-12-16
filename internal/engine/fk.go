@@ -599,7 +599,7 @@ func (e *Engine) enforceReferencingFKsOnDelete(tx *txn.Tx, parentTD *catalog.Tab
 			continue
 		}
 		if len(mc.td.Checks) > 0 {
-			if err := e.validateChecks(mc.td, curRow, loc); err != nil {
+			if err := e.validateChecks(tx, mc.td, curRow, loc); err != nil {
 				return err
 			}
 		}
@@ -851,7 +851,7 @@ func (e *Engine) enforceReferencingFKsOnUpdateBatch(tx *txn.Tx, parentTD *catalo
 			continue
 		}
 		if len(mc.td.Checks) > 0 {
-			if err := e.validateChecks(mc.td, curRow, loc); err != nil {
+			if err := e.validateChecks(tx, mc.td, curRow, loc); err != nil {
 				return err
 			}
 		}
