@@ -80,6 +80,9 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		return types.BoolValue(isNull), nil
 
 	case *planner.BoundInList:
+		if len(x.List) == 0 {
+			return types.BoolValue(x.Not), nil
+		}
 		lv, err := Eval(x.Expr, row, ctx)
 		if err != nil {
 			return types.NullValue(), err
@@ -170,14 +173,20 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		if err != nil {
 			return types.NullValue(), err
 		}
-		if v.IsNull() || lo.IsNull() || hi.IsNull() {
+		if v.IsNull() {
 			return types.NullValue(), nil
 		}
-		inRange := compareValues(v, lo, ctx) >= 0 && compareValues(v, hi, ctx) <= 0
-		if x.Not {
-			return types.BoolValue(!inRange), nil
+		// SQL standard 3-valued logic: (v >= lo) AND (v <= hi)
+		geFalse := !lo.IsNull() && compareValues(v, lo, ctx) < 0
+		leFalse := !hi.IsNull() && compareValues(v, hi, ctx) > 0
+		if geFalse || leFalse {
+			// Definitely FALSE even if the other bound is NULL!
+			return types.BoolValue(x.Not), nil
 		}
-		return types.BoolValue(inRange), nil
+		if lo.IsNull() || hi.IsNull() {
+			return types.NullValue(), nil
+		}
+		return types.BoolValue(!x.Not), nil
 
 	case *planner.BoundLike:
 		v, err := Eval(x.Expr, row, ctx)
@@ -542,7 +551,7 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		if len(args) != 2 {
 			return types.NullValue(), fmt.Errorf("NULLIF expects 2 arguments")
 		}
-		if !args[0].IsNull() && !args[1].IsNull() && types.Compare(args[0], args[1]) == 0 {
+		if !args[0].IsNull() && !args[1].IsNull() && compareValues(args[0], args[1], ctx) == 0 {
 			return types.NullValue(), nil
 		}
 		return args[0], nil

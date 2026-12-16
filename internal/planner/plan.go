@@ -11,9 +11,10 @@ import (
 
 // OutCol describes one output column of a PlanNode.
 type OutCol struct {
-	Table string // source table alias (for resolving qualified refs)
-	Name  string // column name or alias
-	Type  types.DataType
+	Table                 string // source table alias (for resolving qualified refs)
+	Name                  string // column name or alias
+	Type                  types.DataType
+	HiddenFromUnqualified bool // true for duplicate right/left USING join columns
 }
 
 // PlanNode is an immutable physical query plan node.

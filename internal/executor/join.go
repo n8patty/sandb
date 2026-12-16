@@ -62,7 +62,8 @@ func (o *HashJoinOp) buildHashTable(ctx *ExecCtx) error {
 		o.probeLeft = false
 	}
 
-	trackAll := o.plan.JoinType == sql.JoinRight || o.plan.JoinType == sql.JoinFull
+	trackAll := (o.plan.BuildRight && (o.plan.JoinType == sql.JoinRight || o.plan.JoinType == sql.JoinFull)) ||
+		(!o.plan.BuildRight && (o.plan.JoinType == sql.JoinLeft || o.plan.JoinType == sql.JoinFull))
 
 	for {
 		b, err := buildOp.NextBatch(ctx)
@@ -314,8 +315,8 @@ func (o *IndexNestedLoopJoinOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 				targetCol = idx.ColIndices[i]
 				desc = i < len(idx.DescFlags) && idx.DescFlags[i]
 			}
-			cv, err := coerceKeyValue(v, td.Columns[targetCol].Type, ctx.Loc())
-			if err != nil {
+			cv, ok := coerceExactKeyValue(v, td.Columns[targetCol].Type, ctx.Loc())
+			if !ok {
 				valid = false
 				break
 			}

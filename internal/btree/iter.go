@@ -12,6 +12,16 @@ type KV struct {
 	Val []byte
 }
 
+type cursorSeekMode uint8
+
+const (
+	seekNone cursorSeekMode = iota
+	seekFirst
+	seekLast
+	seekForward
+	seekReverse
+)
+
 // Cursor iterates forward or backward across a B+Tree in bounded batches.
 // It uses optimistic write-generation tracking so tree read locks are NEVER held
 // across caller processing, avoiding writer starvation while maintaining leaf-scan speed.
@@ -19,12 +29,15 @@ type Cursor struct {
 	tree    *BTree
 	reverse bool
 
-	leafID   storage.PageID
-	slotIdx  int
-	writeGen uint64
-	lastKey  []byte
-	valid    bool
-	started  bool
+	leafID        storage.PageID
+	slotIdx       int
+	writeGen      uint64
+	lastKey       []byte
+	seekMode      cursorSeekMode
+	seekTarget    []byte
+	seekExclusive bool
+	valid         bool
+	started       bool
 }
 
 // NewCursor creates a forward (reverse=false) or backward (reverse=true) cursor on tree.
@@ -39,15 +52,21 @@ func (t *BTree) NewCursor(reverse bool) *Cursor {
 func (c *Cursor) SeekFirst() error {
 	c.tree.mu.RLock()
 	defer c.tree.mu.RUnlock()
+	c.seekMode = seekFirst
+	c.seekTarget = nil
+	c.seekExclusive = false
+	c.lastKey = nil
+	c.reverse = false
+	return c.seekFirstLocked()
+}
 
+func (c *Cursor) seekFirstLocked() error {
 	leafID, err := c.tree.findLeftmostLeafLocked()
 	if err != nil {
 		return err
 	}
 	c.writeGen = c.tree.writeGen
 	c.started = true
-	c.lastKey = nil
-	c.reverse = false
 
 	// Advance past any empty leaf if needed.
 	for leafID != storage.InvalidPageID {
@@ -74,15 +93,21 @@ func (c *Cursor) SeekFirst() error {
 func (c *Cursor) SeekLast() error {
 	c.tree.mu.RLock()
 	defer c.tree.mu.RUnlock()
+	c.seekMode = seekLast
+	c.seekTarget = nil
+	c.seekExclusive = false
+	c.lastKey = nil
+	c.reverse = true
+	return c.seekLastLocked()
+}
 
+func (c *Cursor) seekLastLocked() error {
 	leafID, err := c.tree.findRightmostLeafLocked()
 	if err != nil {
 		return err
 	}
 	c.writeGen = c.tree.writeGen
 	c.started = true
-	c.lastKey = nil
-	c.reverse = true
 
 	for leafID != storage.InvalidPageID {
 		f, err := c.tree.bp.FetchPage(leafID)
@@ -109,6 +134,10 @@ func (c *Cursor) Seek(target []byte) error {
 	c.tree.mu.RLock()
 	defer c.tree.mu.RUnlock()
 	c.reverse = false
+	c.lastKey = nil
+	c.seekMode = seekForward
+	c.seekTarget = append([]byte(nil), target...)
+	c.seekExclusive = false
 	return c.seekForwardLocked(target)
 }
 
@@ -146,6 +175,10 @@ func (c *Cursor) SeekForPrev(target []byte, exclusive bool) error {
 	c.tree.mu.RLock()
 	defer c.tree.mu.RUnlock()
 	c.reverse = true
+	c.lastKey = nil
+	c.seekMode = seekReverse
+	c.seekTarget = append([]byte(nil), target...)
+	c.seekExclusive = exclusive
 	return c.seekReverseLocked(target, exclusive)
 }
 
@@ -225,35 +258,53 @@ func (c *Cursor) NextBatch(dst []KV, limit int, endBound []byte, endInclusive bo
 	c.tree.mu.RLock()
 	defer c.tree.mu.RUnlock()
 
-	// If a concurrent write occurred since our last batch, seamlessly re-seek past lastKey!
-	if c.writeGen != c.tree.writeGen && c.lastKey != nil {
-		if !c.reverse {
-			if err := c.seekForwardLocked(c.lastKey); err != nil {
-				return nil, err
-			}
-			// Advance past lastKey itself if still present.
-			if c.valid {
-				f, err := c.tree.bp.FetchPage(c.leafID)
-				if err != nil {
+	// If a concurrent write occurred since Seek or our last batch, seamlessly re-seek!
+	if c.writeGen != c.tree.writeGen {
+		if c.lastKey != nil {
+			if !c.reverse {
+				if err := c.seekForwardLocked(c.lastKey); err != nil {
 					return nil, err
 				}
-				if bytes.Equal(leafCellKey(f.Data.Cell(c.slotIdx)), c.lastKey) {
-					c.slotIdx++
-					if c.slotIdx >= f.Data.SlotCount() {
-						next := f.Data.RightSibling()
-						c.tree.bp.Unpin(f, false)
-						if err := c.advanceToNextLeafLocked(next); err != nil {
-							return nil, err
+				// Advance past lastKey itself if still present.
+				if c.valid {
+					f, err := c.tree.bp.FetchPage(c.leafID)
+					if err != nil {
+						return nil, err
+					}
+					if bytes.Equal(leafCellKey(f.Data.Cell(c.slotIdx)), c.lastKey) {
+						c.slotIdx++
+						if c.slotIdx >= f.Data.SlotCount() {
+							next := f.Data.RightSibling()
+							c.tree.bp.Unpin(f, false)
+							if err := c.advanceToNextLeafLocked(next); err != nil {
+								return nil, err
+							}
+						} else {
+							c.tree.bp.Unpin(f, false)
 						}
 					} else {
 						c.tree.bp.Unpin(f, false)
 					}
-				} else {
-					c.tree.bp.Unpin(f, false)
+				}
+			} else {
+				if err := c.seekReverseLocked(c.lastKey, true); err != nil {
+					return nil, err
 				}
 			}
 		} else {
-			if err := c.seekReverseLocked(c.lastKey, true); err != nil {
+			// A concurrent write happened between initial Seek* and the first NextBatch!
+			var err error
+			switch c.seekMode {
+			case seekFirst:
+				err = c.seekFirstLocked()
+			case seekLast:
+				err = c.seekLastLocked()
+			case seekForward:
+				err = c.seekForwardLocked(c.seekTarget)
+			case seekReverse:
+				err = c.seekReverseLocked(c.seekTarget, c.seekExclusive)
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

@@ -43,7 +43,11 @@ func (s *scope) resolve(table, name string) (*BoundColRef, error) {
 			if strings.ToLower(c.Name) != lName {
 				continue
 			}
-			if lTbl != "" && strings.ToLower(c.Table) != lTbl {
+			if lTbl != "" {
+				if strings.ToLower(c.Table) != lTbl {
+					continue
+				}
+			} else if c.HiddenFromUnqualified {
 				continue
 			}
 			foundIdx = i
@@ -199,11 +203,14 @@ func (p *Planner) planSelectCore(stmt *sql.SelectStmt, outer *scope, topOrderBy 
 	hasAgg := len(stmt.GroupBy) > 0 || stmt.Having != nil || selectHasAggregates(stmt.Columns)
 
 	// Only push desired ORDER BY down to a base table scan when there is no GROUP BY,
-	// no DISTINCT, and FROM is a single base table!
+	// no DISTINCT, FROM is a single base table, and ORDER BY does not reference an explicit SELECT alias
+	// (which could shadow an indexed base column with a different expression!).
 	var scanOrderHint []sql.OrderByItem
 	if !hasAgg && !stmt.Distinct && len(topOrderBy) > 0 {
 		if _, isSingleTable := stmt.From.(*sql.TableNameRef); isSingleTable {
-			scanOrderHint = topOrderBy
+			if !orderByUsesExplicitAlias(topOrderBy, stmt.Columns) {
+				scanOrderHint = topOrderBy
+			}
 		}
 	}
 
@@ -280,9 +287,12 @@ func (p *Planner) planSelectCore(stmt *sql.SelectStmt, outer *scope, topOrderBy 
 		}
 		projectOutSchema = outCols
 
-		// Check if ORDER BY references columns from baseScope that are NOT in SELECT list!
-		// If so, sort BEFORE projecting; if ORDER BY references SELECT aliases, sort AFTER projecting.
-		orderAfterProj := orderByUsesSelectAliases(topOrderBy, outCols, baseScope)
+		// Check if ORDER BY references SELECT aliases (including aliases that shadow base columns)
+		// or positional ordinals, vs baseScope columns not in SELECT list.
+		orderAfterProj := orderByUsesSelectAliases(topOrderBy, stmt.Columns, outCols, baseScope)
+		if orderAfterProj {
+			scanSatisfiedOrder = false
+		}
 
 		if !orderAfterProj && len(topOrderBy) > 0 && !scanSatisfiedOrder && !stmt.Distinct {
 			// Apply ORDER BY (or TopN if LIMIT present and no DISTINCT) on baseScope before projection!
@@ -483,24 +493,39 @@ func (p *Planner) planJoin(
 	leftTables := collectTableAliases(j.Left)
 	rightTables := collectTableAliases(j.Right)
 
+	allJoinTables := make(map[string]struct{}, len(leftTables)+len(rightTables))
+	for k := range leftTables {
+		allJoinTables[k] = struct{}{}
+	}
+	for k := range rightTables {
+		allJoinTables[k] = struct{}{}
+	}
+
 	var leftWhere, rightWhere, joinWhere, leftover []sql.Expr
 
 	for _, c := range whereConjuncts {
+		hasSub := exprHasSubquery(c)
 		tables := exprReferencedTables(c)
-		inLeft := subsetOf(tables, leftTables) && len(tables) > 0
-		inRight := subsetOf(tables, rightTables) && len(tables) > 0
+		unqual := exprUnqualifiedCols(c)
 
-		// Unqualified column references: check which side owns all referenced columns.
-		if len(tables) == 0 && !exprHasSubquery(c) {
-			cols := exprUnqualifiedCols(c)
-			if len(cols) > 0 {
-				lHas := p.refHasAllCols(j.Left, cols)
-				rHas := p.refHasAllCols(j.Right, cols)
-				if lHas && !rHas {
-					inLeft = true
-				} else if rHas && !lHas {
-					inRight = true
-				}
+		inLeft := false
+		inRight := false
+		if !hasSub {
+			allTablesLeft := subsetOf(tables, leftTables)
+			allTablesRight := subsetOf(tables, rightTables)
+			unqualLeftOnly := true
+			unqualRightOnly := true
+			if len(unqual) > 0 {
+				lHas := p.refHasAllCols(j.Left, unqual)
+				rHas := p.refHasAllCols(j.Right, unqual)
+				unqualLeftOnly = lHas && !rHas
+				unqualRightOnly = rHas && !lHas
+			}
+			if (len(tables) > 0 || len(unqual) > 0) && allTablesLeft && unqualLeftOnly {
+				inLeft = true
+			}
+			if (len(tables) > 0 || len(unqual) > 0) && allTablesRight && unqualRightOnly {
+				inRight = true
 			}
 		}
 
@@ -514,7 +539,7 @@ func (p *Planner) planJoin(
 				rightWhere = append(rightWhere, c)
 				continue
 			}
-		} else if (j.JoinType == sql.JoinInner || j.JoinType == sql.JoinCross) && isJoinEquiCandidate(c) {
+		} else if !hasSub && (j.JoinType == sql.JoinInner || j.JoinType == sql.JoinCross) && isJoinEquiCandidate(c) && subsetOf(tables, allJoinTables) {
 			joinWhere = append(joinWhere, c)
 			continue
 		}
@@ -555,6 +580,13 @@ func (p *Planner) planJoin(
 	// Extract equi-join key pairs from USING and ON conjuncts!
 	var leftKeys, rightKeys []BoundExpr
 	var residualParts []BoundExpr
+	type usingPair struct {
+		name     string
+		leftIdx  int
+		rightIdx int
+		typ      types.DataType
+	}
+	var usingPairs []usingPair
 
 	for _, colName := range j.Using {
 		lk, err := leftScope.resolve("", colName)
@@ -567,6 +599,28 @@ func (p *Planner) planJoin(
 		}
 		leftKeys = append(leftKeys, lk)
 		rightKeys = append(rightKeys, rk)
+		usingPairs = append(usingPairs, usingPair{
+			name:     colName,
+			leftIdx:  lk.Idx,
+			rightIdx: len(leftSchema) + rk.Idx,
+			typ:      lk.Type,
+		})
+	}
+
+	// SQL standard USING column deduplication: hide the duplicate side from unqualified resolution & SELECT *
+	if len(usingPairs) > 0 {
+		for _, up := range usingPairs {
+			switch j.JoinType {
+			case sql.JoinRight:
+				combinedSchema[up.leftIdx].HiddenFromUnqualified = true
+			case sql.JoinFull:
+				// FULL OUTER JOIN USING projects a coalesced unqualified column below; hide both raw cols from unqualified/star.
+				combinedSchema[up.leftIdx].HiddenFromUnqualified = true
+				combinedSchema[up.rightIdx].HiddenFromUnqualified = true
+			default:
+				combinedSchema[up.rightIdx].HiddenFromUnqualified = true
+			}
+		}
 	}
 
 	for _, c := range onConjuncts {
@@ -608,13 +662,38 @@ func (p *Planner) planJoin(
 		joinType = sql.JoinInner
 	}
 
+	wrapFullUsing := func(joinNode PlanNode) PlanNode {
+		if j.JoinType != sql.JoinFull || len(usingPairs) == 0 {
+			return joinNode
+		}
+		// Prepend merged COALESCE(left.k, right.k) columns for unqualified SELECT / SELECT *,
+		// while preserving qualified left.k & right.k (marked HiddenFromUnqualified).
+		projExprs := make([]BoundExpr, 0, len(usingPairs)+len(combinedSchema))
+		projCols := make([]OutCol, 0, len(usingPairs)+len(combinedSchema))
+		for _, up := range usingPairs {
+			projExprs = append(projExprs, &BoundCall{
+				Name: "COALESCE",
+				Args: []BoundExpr{
+					&BoundColRef{Idx: up.leftIdx, Name: up.name, Type: up.typ},
+					&BoundColRef{Idx: up.rightIdx, Name: up.name, Type: up.typ},
+				},
+			})
+			projCols = append(projCols, OutCol{Name: up.name, Type: up.typ})
+		}
+		for i, c := range combinedSchema {
+			projExprs = append(projExprs, &BoundColRef{Idx: i, Name: c.Name, Type: c.Type})
+			projCols = append(projCols, c)
+		}
+		return &ProjectPlan{Child: joinNode, Exprs: projExprs, Schema: projCols}
+	}
+
 	// Choose optimal Join algorithm!
 	if len(leftKeys) > 0 {
 		// 1. Check Index Nested Loop Join when Left is small and Right is a base TableScan with matching PK/Index!
 		if (joinType == sql.JoinInner || joinType == sql.JoinLeft) && leftPlan.EstRows() <= 200 {
 			if rScan, ok := rightPlan.(*TableScanPlan); ok && rScan.Est > leftPlan.EstRows()*10 {
 				if inlj := p.tryBuildIndexNLJ(leftPlan, rScan, joinType, leftKeys, rightKeys, residualOn, combinedSchema); inlj != nil {
-					return inlj, leftover, false, nil
+					return wrapFullUsing(inlj), leftover, false, nil
 				}
 			}
 		}
@@ -632,7 +711,7 @@ func (p *Planner) planJoin(
 		} else if joinType == sql.JoinFull {
 			est = leftPlan.EstRows() + rightPlan.EstRows()
 		}
-		return &HashJoinPlan{
+		return wrapFullUsing(&HashJoinPlan{
 			Left:       leftPlan,
 			Right:      rightPlan,
 			JoinType:   joinType,
@@ -642,7 +721,7 @@ func (p *Planner) planJoin(
 			BuildRight: buildRight,
 			Schema:     combinedSchema,
 			Est:        est,
-		}, leftover, false, nil
+		}), leftover, false, nil
 	}
 
 	// Fallback: Nested Loop Join (for CROSS joins or non-equi conditions).
@@ -650,14 +729,14 @@ func (p *Planner) planJoin(
 	if residualOn != nil {
 		est = max(1, est*0.1)
 	}
-	return &NestedLoopJoinPlan{
+	return wrapFullUsing(&NestedLoopJoinPlan{
 		Left:     leftPlan,
 		Right:    rightPlan,
 		JoinType: joinType,
 		On:       residualOn,
 		Schema:   combinedSchema,
 		Est:      est,
-	}, leftover, false, nil
+	}), leftover, false, nil
 }
 
 func (p *Planner) tryBuildIndexNLJ(
@@ -669,14 +748,40 @@ func (p *Planner) tryBuildIndexNLJ(
 	combinedSchema []OutCol,
 ) *IndexNestedLoopJoinPlan {
 	// Map right table column index -> corresponding left lookup expr.
+	// If the same right column appears in multiple equi-join keys (e.g. a.id = r.id AND a.x = r.id),
+	// keep ALL extra equi-join predicates in extraResidual so none are ever dropped!
+	leftWidth := len(leftPlan.OutputSchema())
 	rightColToLeft := make(map[int]BoundExpr)
+	var extraResidual []BoundExpr
 	for i, rk := range rightKeys {
 		colRef, ok := rk.(*BoundColRef)
 		if !ok || colRef.OuterDepth != 0 {
 			return nil
 		}
 		tblColIdx := rScan.ProjCols[colRef.Idx]
+		if _, dup := rightColToLeft[tblColIdx]; dup {
+			// Preserve duplicate right-column equality as a residual ON predicate on combined row!
+			shiftedRight := &BoundColRef{
+				Idx:  leftWidth + colRef.Idx,
+				Name: colRef.Name,
+				Type: colRef.Type,
+			}
+			extraResidual = append(extraResidual, &BoundBinary{
+				Op:    sql.TokEq,
+				Left:  leftKeys[i],
+				Right: shiftedRight,
+			})
+			continue
+		}
 		rightColToLeft[tblColIdx] = leftKeys[i]
+	}
+	combinedResidual := residualOn
+	for _, er := range extraResidual {
+		if combinedResidual == nil {
+			combinedResidual = er
+		} else {
+			combinedResidual = &BoundBinary{Op: sql.KwAND, Left: combinedResidual, Right: er}
+		}
 	}
 
 	// Check Primary Key full match first!
@@ -701,7 +806,7 @@ func (p *Planner) tryBuildIndexNLJ(
 				RightFilter: rScan.Filter,
 				JoinType:    joinType,
 				LookupExprs: lookup,
-				ResidualOn:  residualOn,
+				ResidualOn:  combinedResidual,
 				Schema:      combinedSchema,
 				Est:         leftPlan.EstRows(),
 			}
@@ -711,7 +816,6 @@ func (p *Planner) tryBuildIndexNLJ(
 	// Check Secondary Indexes prefix match.
 	for _, idx := range td.Indexes {
 		var lookup []BoundExpr
-		matchedAllKeys := true
 		for _, ci := range idx.ColIndices {
 			if le, ok := rightColToLeft[ci]; ok {
 				lookup = append(lookup, le)
@@ -719,7 +823,7 @@ func (p *Planner) tryBuildIndexNLJ(
 				break
 			}
 		}
-		if len(lookup) == len(rightKeys) && len(lookup) > 0 && matchedAllKeys {
+		if len(lookup) == len(rightColToLeft) && len(lookup) > 0 {
 			return &IndexNestedLoopJoinPlan{
 				Left:        leftPlan,
 				RightTable:  td,
@@ -728,7 +832,7 @@ func (p *Planner) tryBuildIndexNLJ(
 				RightFilter: rScan.Filter,
 				JoinType:    joinType,
 				LookupExprs: lookup,
-				ResidualOn:  residualOn,
+				ResidualOn:  combinedResidual,
 				Schema:      combinedSchema,
 				Est:         leftPlan.EstRows() * 2,
 			}
@@ -1088,6 +1192,16 @@ func matchOrderByCols(orderBy []sql.OrderByItem, td *catalog.TableDef, keyCols [
 		if keyPos < len(descFlags) {
 			idxDesc = descFlags[keyPos]
 		}
+		// B+Tree key codec places NULL first for ASC (0x00) and last for DESC (0xFF).
+		// Therefore forward/reverse index scans always yield NULLS FIRST for ASC and NULLS LAST for DESC.
+		// If the query explicitly requests the opposite NULL placement on a nullable column, we MUST sort!
+		wantNullsFirst := !ob.Desc
+		if ob.NullsFirst != nil {
+			wantNullsFirst = *ob.NullsFirst
+		}
+		if wantNullsFirst != !ob.Desc && !td.Columns[ci].NotNull && !td.Columns[ci].PrimaryKey {
+			return 0
+		}
 		wantDir := 1
 		if ob.Desc != idxDesc {
 			wantDir = -1
@@ -1348,10 +1462,13 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 		case *sql.ParamExpr:
 			return &BoundParam{Index: x.Index}, nil
 		case *sql.IdentExpr:
-			// Check if matches any GROUP BY col reference by short name
+			// Check if matches any GROUP BY col reference by short name, or is an outer correlated reference!
 			be, err := baseScope.resolve(x.Table, x.Name)
 			if err != nil {
 				return nil, err
+			}
+			if be.OuterDepth > 0 {
+				return be, nil
 			}
 			for gi, ge := range groupExprs {
 				if gcol, ok := ge.(*BoundColRef); ok && gcol.Idx == be.Idx && gcol.OuterDepth == be.OuterDepth {
@@ -1640,7 +1757,11 @@ func (p *Planner) bindSelectItems(items []sql.SelectItem, sc *scope) ([]BoundExp
 			matched := false
 			lTbl := strings.ToLower(item.StarTable)
 			for ci, c := range sc.cols {
-				if lTbl != "" && strings.ToLower(c.Table) != lTbl {
+				if lTbl != "" {
+					if strings.ToLower(c.Table) != lTbl {
+						continue
+					}
+				} else if c.HiddenFromUnqualified {
 					continue
 				}
 				matched = true
@@ -2047,10 +2168,25 @@ func planContainsOuterRef(n PlanNode) bool {
 		}
 		return planContainsOuterRef(x.Child)
 	case *HashJoinPlan:
+		for _, k := range x.LeftKeys {
+			if containsOuterRef(k) {
+				return true
+			}
+		}
+		for _, k := range x.RightKeys {
+			if containsOuterRef(k) {
+				return true
+			}
+		}
 		return containsOuterRef(x.ResidualOn) || planContainsOuterRef(x.Left) || planContainsOuterRef(x.Right)
 	case *NestedLoopJoinPlan:
 		return containsOuterRef(x.On) || planContainsOuterRef(x.Left) || planContainsOuterRef(x.Right)
 	case *IndexNestedLoopJoinPlan:
+		for _, le := range x.LookupExprs {
+			if containsOuterRef(le) {
+				return true
+			}
+		}
 		return containsOuterRef(x.ResidualOn) || containsOuterRef(x.RightFilter) || planContainsOuterRef(x.Left)
 	case *HashAggPlan:
 		if containsOuterRef(x.Having) || planContainsOuterRef(x.Child) {
@@ -2061,14 +2197,32 @@ func planContainsOuterRef(n PlanNode) bool {
 				return true
 			}
 		}
+		for _, a := range x.Aggs {
+			if containsOuterRef(a.Arg) {
+				return true
+			}
+		}
 	case *SortPlan:
+		for _, sk := range x.Keys {
+			if containsOuterRef(sk.Expr) {
+				return true
+			}
+		}
 		return planContainsOuterRef(x.Child)
 	case *TopNPlan:
+		if containsOuterRef(x.Limit) || containsOuterRef(x.Offset) {
+			return true
+		}
+		for _, sk := range x.Keys {
+			if containsOuterRef(sk.Expr) {
+				return true
+			}
+		}
 		return planContainsOuterRef(x.Child)
 	case *DistinctPlan:
 		return planContainsOuterRef(x.Child)
 	case *LimitPlan:
-		return planContainsOuterRef(x.Child)
+		return containsOuterRef(x.Limit) || containsOuterRef(x.Offset) || planContainsOuterRef(x.Child)
 	case *SetOpPlan:
 		return planContainsOuterRef(x.Left) || planContainsOuterRef(x.Right)
 	}
@@ -2210,26 +2364,37 @@ func collectReferencedCols(stmt *sql.SelectStmt) map[string]struct{} {
 	}
 	var walkFrom func(ref sql.TableRef)
 	walkFrom = func(ref sql.TableRef) {
-		if j, ok := ref.(*sql.JoinTableRef); ok {
-			walkFrom(j.Left)
-			walkFrom(j.Right)
-			walkExpr(j.On)
-			for _, u := range j.Using {
+		switch r := ref.(type) {
+		case *sql.JoinTableRef:
+			walkFrom(r.Left)
+			walkFrom(r.Right)
+			walkExpr(r.On)
+			for _, u := range r.Using {
 				refs[strings.ToLower(u)] = struct{}{}
+			}
+		case *sql.SubqueryTableRef:
+			if r.Query != nil {
+				for k := range collectReferencedCols(r.Query) {
+					refs[k] = struct{}{}
+				}
 			}
 		}
 	}
-	for _, it := range stmt.Columns {
-		walkExpr(it.Expr)
-	}
-	walkFrom(stmt.From)
-	walkExpr(stmt.Where)
-	for _, g := range stmt.GroupBy {
-		walkExpr(g)
-	}
-	walkExpr(stmt.Having)
-	for _, ob := range stmt.OrderBy {
-		walkExpr(ob.Expr)
+	for cur := stmt; cur != nil; cur = cur.SetRight {
+		for _, it := range cur.Columns {
+			walkExpr(it.Expr)
+		}
+		walkFrom(cur.From)
+		walkExpr(cur.Where)
+		for _, g := range cur.GroupBy {
+			walkExpr(g)
+		}
+		walkExpr(cur.Having)
+		for _, ob := range cur.OrderBy {
+			walkExpr(ob.Expr)
+		}
+		walkExpr(cur.Limit)
+		walkExpr(cur.Offset)
 	}
 	return refs
 }
@@ -2509,6 +2674,11 @@ func exprUnqualifiedCols(e sql.Expr) []string {
 			walk(x.Right)
 		case *sql.IsNullExpr:
 			walk(x.Expr)
+		case *sql.InExpr:
+			walk(x.Expr)
+			for _, it := range x.List {
+				walk(it)
+			}
 		case *sql.BetweenExpr:
 			walk(x.Expr)
 			walk(x.Low)
@@ -2523,6 +2693,13 @@ func exprUnqualifiedCols(e sql.Expr) []string {
 			walk(x.Zone)
 		case *sql.ExtractExpr:
 			walk(x.Expr)
+		case *sql.CaseExpr:
+			walk(x.Operand)
+			walk(x.Else)
+			for _, w := range x.Whens {
+				walk(w.When)
+				walk(w.Then)
+			}
 		case *sql.CallExpr:
 			for _, a := range x.Args {
 				walk(a)
@@ -2645,9 +2822,38 @@ func inferExprType(e BoundExpr) types.DataType {
 	}
 }
 
-func orderByUsesSelectAliases(orderBy []sql.OrderByItem, outCols []OutCol, baseScope *scope) bool {
+func orderByUsesExplicitAlias(orderBy []sql.OrderByItem, selectItems []sql.SelectItem) bool {
 	if len(orderBy) == 0 {
 		return false
+	}
+	explicitAliases := make(map[string]struct{}, len(selectItems))
+	for _, it := range selectItems {
+		if it.Alias != "" {
+			explicitAliases[strings.ToLower(it.Alias)] = struct{}{}
+		}
+	}
+	for _, ob := range orderBy {
+		if lit, ok := ob.Expr.(*sql.LiteralExpr); ok && lit.Val.Type == types.TypeInt {
+			return true
+		}
+		if id, ok := ob.Expr.(*sql.IdentExpr); ok && id.Table == "" {
+			if _, isAlias := explicitAliases[strings.ToLower(id.Name)]; isAlias {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderByUsesSelectAliases(orderBy []sql.OrderByItem, selectItems []sql.SelectItem, outCols []OutCol, baseScope *scope) bool {
+	if len(orderBy) == 0 {
+		return false
+	}
+	explicitAliases := make(map[string]struct{}, len(selectItems))
+	for _, it := range selectItems {
+		if it.Alias != "" {
+			explicitAliases[strings.ToLower(it.Alias)] = struct{}{}
+		}
 	}
 	outNames := make(map[string]struct{}, len(outCols))
 	for _, c := range outCols {
@@ -2658,7 +2864,11 @@ func orderByUsesSelectAliases(orderBy []sql.OrderByItem, outCols []OutCol, baseS
 			return true
 		}
 		if id, ok := ob.Expr.(*sql.IdentExpr); ok && id.Table == "" {
-			if _, inOut := outNames[strings.ToLower(id.Name)]; inOut {
+			lname := strings.ToLower(id.Name)
+			if _, isAlias := explicitAliases[lname]; isAlias {
+				return true
+			}
+			if _, inOut := outNames[lname]; inOut {
 				if _, err := baseScope.resolve("", id.Name); err != nil {
 					return true
 				}

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -609,9 +610,18 @@ func (e *Engine) enforceReferencingFKsOnDelete(tx *txn.Tx, parentTD *catalog.Tab
 	return nil
 }
 
-// enforceReferencingFKsOnUpdate executes referential actions for all foreign keys referencing
-// parentTD after oldRow has been updated to newRow in tx.
-func (e *Engine) enforceReferencingFKsOnUpdate(tx *txn.Tx, parentTD *catalog.TableDef, oldRow, newRow types.Row, loc *time.Location, depth int) error {
+type fkUpdatePair struct {
+	oldRow types.Row
+	newRow types.Row
+}
+
+// enforceReferencingFKsOnUpdateBatch executes referential actions for all foreign keys referencing
+// parentTD across a batch of updated parent rows atomically, preventing cascading updates from
+// colliding on UNIQUE child keys or re-matching rows already cascaded by an earlier row in the same statement.
+func (e *Engine) enforceReferencingFKsOnUpdateBatch(tx *txn.Tx, parentTD *catalog.TableDef, pairs []fkUpdatePair, loc *time.Location, depth int) error {
+	if len(pairs) == 0 {
+		return nil
+	}
 	if depth > maxFKCascadeDepth {
 		return fmt.Errorf("foreign key cascade depth limit (%d) exceeded on table %q", maxFKCascadeDepth, parentTD.Name)
 	}
@@ -627,100 +637,203 @@ func (e *Engine) enforceReferencingFKsOnUpdate(tx *txn.Tx, parentTD *catalog.Tab
 	var modified []modifiedChild
 
 	for _, ref := range refs {
-		oldVals := make([]types.Value, len(ref.FK.RefColIndices))
-		newVals := make([]types.Value, len(ref.FK.RefColIndices))
-		oldHasNull := false
-		changed := false
-		for i, rci := range ref.FK.RefColIndices {
-			var ov, nv types.Value
-			if rci < len(oldRow) {
-				ov = oldRow[rci]
-			}
-			if rci < len(newRow) {
-				nv = newRow[rci]
-			}
-			if ov.IsNull() {
-				oldHasNull = true
-			}
-			if ov.IsNull() != nv.IsNull() || (!ov.IsNull() && types.Compare(ov, nv) != 0) {
-				changed = true
-			}
-			oldVals[i] = ov
-			newVals[i] = nv
+		type changedParent struct {
+			oldVals []types.Value
+			newVals []types.Value
 		}
-		if !changed || oldHasNull {
-			continue
+		var changedList []changedParent
+		for _, pair := range pairs {
+			oldVals := make([]types.Value, len(ref.FK.RefColIndices))
+			newVals := make([]types.Value, len(ref.FK.RefColIndices))
+			oldHasNull := false
+			changed := false
+			for i, rci := range ref.FK.RefColIndices {
+				var ov, nv types.Value
+				if rci < len(pair.oldRow) {
+					ov = pair.oldRow[rci]
+				}
+				if rci < len(pair.newRow) {
+					nv = pair.newRow[rci]
+				}
+				if ov.IsNull() {
+					oldHasNull = true
+				}
+				if ov.IsNull() != nv.IsNull() || (!ov.IsNull() && types.Compare(ov, nv) != 0) {
+					changed = true
+				}
+				oldVals[i] = ov
+				newVals[i] = nv
+			}
+			if changed && !oldHasNull {
+				changedList = append(changedList, changedParent{oldVals: oldVals, newVals: newVals})
+			}
 		}
-
-		// If another live row in parentTD now holds oldVals, child rows referencing oldVals remain valid.
-		exists, err := e.parentRowExists(tx, parentTD, ref.FK.RefColIndices, oldVals, loc)
-		if err != nil {
-			return err
-		}
-		if exists {
+		if len(changedList) == 0 {
 			continue
 		}
 
 		childTD := ref.ChildTable
 		switch ref.FK.OnUpdate {
 		case catalog.FKNoAction, catalog.FKRestrict:
-			matches, err := e.findMatchingChildRows(tx, childTD, ref.FK, oldVals, loc, true)
-			if err != nil {
-				return err
-			}
-			if len(matches) > 0 {
-				return fmt.Errorf("update or delete on table %q violates foreign key constraint %q on table %q: key (%s)=(%s) is still referenced",
-					parentTD.Name, ref.FK.Name, childTD.Name, strings.Join(ref.FK.RefColumns, ", "), formatTupleVals(oldVals))
+			for _, cp := range changedList {
+				// If another live row in parentTD holds oldVals, child rows referencing oldVals remain valid.
+				exists, err := e.parentRowExists(tx, parentTD, ref.FK.RefColIndices, cp.oldVals, loc)
+				if err != nil {
+					return err
+				}
+				if exists {
+					continue
+				}
+				matches, err := e.findMatchingChildRows(tx, childTD, ref.FK, cp.oldVals, loc, true)
+				if err != nil {
+					return err
+				}
+				if len(matches) > 0 {
+					return fmt.Errorf("update or delete on table %q violates foreign key constraint %q on table %q: key (%s)=(%s) is still referenced",
+						parentTD.Name, ref.FK.Name, childTD.Name, strings.Join(ref.FK.RefColumns, ", "), formatTupleVals(cp.oldVals))
+				}
 			}
 
 		case catalog.FKCascade, catalog.FKSetNull, catalog.FKSetDefault:
-			matches, err := e.findMatchingChildRows(tx, childTD, ref.FK, oldVals, loc, false)
-			if err != nil {
-				return err
-			}
 			allCols := make([]int, len(childTD.Columns))
 			for i := range allCols {
 				allCols[i] = i
 			}
-			for _, m := range matches {
-				curRow, live, err := e.GetRowByPK(tx, childTD, m.pk, allCols)
+
+			type childUpdate struct {
+				oldPK  []byte
+				newPK  []byte
+				oldRow types.Row
+				newRow types.Row
+			}
+			var childUpdates []childUpdate
+			seenChild := make(map[string]struct{})
+
+			// Phase 1a: Gather ALL matching child rows across all changed parent keys BEFORE mutating any child row!
+			for _, cp := range changedList {
+				matches, err := e.findMatchingChildRows(tx, childTD, ref.FK, cp.oldVals, loc, false)
 				if err != nil {
 					return err
 				}
-				if !live {
-					continue
-				}
-				newChild := make(types.Row, len(curRow))
-				copy(newChild, curRow)
-				for k, cci := range ref.FK.ColIndices {
-					col := childTD.Columns[cci]
-					var raw types.Value
-					switch ref.FK.OnUpdate {
-					case catalog.FKCascade:
-						raw = newVals[k]
-					case catalog.FKSetNull:
-						raw = types.NullValue()
-					case catalog.FKSetDefault:
-						raw = evalColumnDefault(col, loc)
+				for _, m := range matches {
+					pkStr := string(m.pk)
+					if _, dup := seenChild[pkStr]; dup {
+						continue
 					}
-					cv, err := coerceColVal(raw, col.Type, col.NotNull, loc)
+					seenChild[pkStr] = struct{}{}
+
+					curRow, live, err := e.GetRowByPK(tx, childTD, m.pk, allCols)
 					if err != nil {
-						return fmt.Errorf("foreign key %q ON UPDATE %s failed on %s.%s: %w",
-							ref.FK.Name, ref.FK.OnUpdate.String(), childTD.Name, col.Name, err)
+						return err
 					}
-					newChild[cci] = cv
+					if !live {
+						continue
+					}
+					newChild := make(types.Row, len(curRow))
+					copy(newChild, curRow)
+					for k, cci := range ref.FK.ColIndices {
+						col := childTD.Columns[cci]
+						var raw types.Value
+						switch ref.FK.OnUpdate {
+						case catalog.FKCascade:
+							raw = cp.newVals[k]
+						case catalog.FKSetNull:
+							raw = types.NullValue()
+						case catalog.FKSetDefault:
+							raw = evalColumnDefault(col, loc)
+						}
+						cv, err := coerceColVal(raw, col.Type, col.NotNull, loc)
+						if err != nil {
+							return fmt.Errorf("foreign key %q ON UPDATE %s failed on %s.%s: %w",
+								ref.FK.Name, ref.FK.OnUpdate.String(), childTD.Name, col.Name, err)
+						}
+						newChild[cci] = cv
+					}
+
+					if err := tx.AcquireRowLock(childTD.ID, m.pk); err != nil {
+						return err
+					}
+					if err := e.checkWriteConflict(tx, childTD, m.pk); err != nil {
+						return err
+					}
+					newPK := m.pk
+					if !childTD.HasImplicitRowID {
+						newPK = childTD.EncodePK(nil, newChild, 0)
+					}
+					childUpdates = append(childUpdates, childUpdate{
+						oldPK:  m.pk,
+						newPK:  newPK,
+						oldRow: curRow,
+						newRow: newChild,
+					})
 				}
-				if err := e.updateRowInTx(tx, childTD, m.pk, curRow, newChild); err != nil {
-					return err
+			}
+
+			if len(childUpdates) == 0 {
+				continue
+			}
+
+			// Phase 1b: Remove old child PKs & changed secondary index keys first (enables atomic PK/UNIQUE shifts).
+			childTB := tx.TableBuf(childTD.ID)
+			for _, cu := range childUpdates {
+				if !bytes.Equal(cu.oldPK, cu.newPK) {
+					childTB.Delete(cu.oldPK)
 				}
-				newPK := m.pk
-				if !childTD.HasImplicitRowID {
-					newPK = childTD.EncodePK(nil, newChild, 0)
+				for _, idx := range childTD.Indexes {
+					oldPrefix, oldNull := idx.EncodeIndexPrefix(nil, cu.oldRow)
+					oldIdxKey := append(append([]byte(nil), oldPrefix...), cu.oldPK...)
+					newPrefix, _ := idx.EncodeIndexPrefix(nil, cu.newRow)
+					newIdxKey := append(append([]byte(nil), newPrefix...), cu.newPK...)
+					if bytes.Equal(oldIdxKey, newIdxKey) {
+						continue
+					}
+					ib := tx.IndexBuf(idx.ID)
+					if idx.Unique && !oldNull {
+						ib.DeleteUnique(oldIdxKey, oldPrefix)
+					} else {
+						ib.Delete(oldIdxKey)
+					}
 				}
-				modified = append(modified, modifiedChild{td: childTD, pk: newPK})
-				if err := e.enforceReferencingFKsOnUpdate(tx, childTD, curRow, newChild, loc, depth+1); err != nil {
-					return err
+			}
+
+			// Phase 2: Validate availability and write all new child rows + new index keys.
+			nextPairs := make([]fkUpdatePair, 0, len(childUpdates))
+			for _, cu := range childUpdates {
+				if !bytes.Equal(cu.oldPK, cu.newPK) {
+					if err := tx.AcquireRowLock(childTD.ID, cu.newPK); err != nil {
+						return err
+					}
+					if err := e.checkKeyAvailableForInsert(tx, childTD, cu.newPK); err != nil {
+						return err
+					}
 				}
+				for _, idx := range childTD.Indexes {
+					oldPrefix, _ := idx.EncodeIndexPrefix(nil, cu.oldRow)
+					oldIdxKey := append(append([]byte(nil), oldPrefix...), cu.oldPK...)
+					newPrefix, newNull := idx.EncodeIndexPrefix(nil, cu.newRow)
+					newIdxKey := append(append([]byte(nil), newPrefix...), cu.newPK...)
+					if bytes.Equal(oldIdxKey, newIdxKey) {
+						continue
+					}
+					if idx.Unique {
+						if err := e.checkUniqueIndex(tx, idx, cu.newRow, nil); err != nil {
+							return err
+						}
+					}
+					ib := tx.IndexBuf(idx.ID)
+					if idx.Unique && !newNull {
+						ib.PutUnique(newIdxKey, newPrefix, cu.newPK)
+					} else {
+						ib.Put(newIdxKey)
+					}
+				}
+				childTB.Put(cu.newPK, types.EncodeTuple(nil, cu.newRow))
+				modified = append(modified, modifiedChild{td: childTD, pk: cu.newPK})
+				nextPairs = append(nextPairs, fkUpdatePair{oldRow: cu.oldRow, newRow: cu.newRow})
+			}
+
+			if err := e.enforceReferencingFKsOnUpdateBatch(tx, childTD, nextPairs, loc, depth+1); err != nil {
+				return err
 			}
 		}
 	}
@@ -747,6 +860,11 @@ func (e *Engine) enforceReferencingFKsOnUpdate(tx *txn.Tx, parentTD *catalog.Tab
 		}
 	}
 	return nil
+}
+
+// enforceReferencingFKsOnUpdate executes referential actions for a single updated parent row.
+func (e *Engine) enforceReferencingFKsOnUpdate(tx *txn.Tx, parentTD *catalog.TableDef, oldRow, newRow types.Row, loc *time.Location, depth int) error {
+	return e.enforceReferencingFKsOnUpdateBatch(tx, parentTD, []fkUpdatePair{{oldRow: oldRow, newRow: newRow}}, loc, depth)
 }
 
 func formatTupleVals(vals []types.Value) string {

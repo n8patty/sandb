@@ -77,6 +77,10 @@ func (s *inSubquerySet) add(v types.Value) {
 
 // contains returns (matched, isNull) according to SQL IN semantics.
 func (s *inSubquerySet) contains(v types.Value) (bool, bool) {
+	// SQL standard: x IN (empty set) is FALSE and x NOT IN (empty set) is TRUE even when x IS NULL!
+	if len(s.buckets) == 0 && !s.hasNull {
+		return false, false
+	}
 	if v.IsNull() {
 		return false, true
 	}

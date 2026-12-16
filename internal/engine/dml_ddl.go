@@ -296,6 +296,9 @@ func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
 		}
 		return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.Name)
 	}
+	if err := e.cat.ValidateDropTable(stmt.Name, stmt.Cascade); err != nil {
+		return nil, err
+	}
 
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropTable, TableName: stmt.Name, Cascade: stmt.Cascade})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
@@ -334,16 +337,28 @@ func (e *Engine) execCreateIndexLocked(stmt *sql.CreateIndexStmt) (*Result, erro
 
 	cols := make([]string, len(stmt.Columns))
 	descs := make([]bool, len(stmt.Columns))
+	colIndices := make([]int, len(stmt.Columns))
 	for i, c := range stmt.Columns {
+		ci := td.ColIndex(c.Name)
+		if ci < 0 {
+			return nil, fmt.Errorf("%w: %s on table %s", catalog.ErrColumnNotFound, c.Name, td.Name)
+		}
 		cols[i] = c.Name
 		descs[i] = c.Desc
+		colIndices[i] = ci
 	}
 	idxDef := &catalog.IndexDef{
-		Name:      stmt.Name,
-		TableName: td.Name,
-		Columns:   cols,
-		DescFlags: descs,
-		Unique:    stmt.Unique,
+		Name:       stmt.Name,
+		TableName:  td.Name,
+		Columns:    cols,
+		ColIndices: colIndices,
+		DescFlags:  descs,
+		Unique:     stmt.Unique,
+	}
+	if stmt.Unique {
+		if err := e.validateUniqueIndexBackfill(td, idxDef); err != nil {
+			return nil, err
+		}
 	}
 
 	e.ckptMu.RLock()
@@ -368,6 +383,42 @@ func (e *Engine) execCreateIndexLocked(stmt *sql.CreateIndexStmt) (*Result, erro
 		return nil, err
 	}
 	return &Result{Message: fmt.Sprintf("CREATE INDEX %s", created.Name)}, nil
+}
+
+func (e *Engine) validateUniqueIndexBackfill(td *catalog.TableDef, idx *catalog.IndexDef) error {
+	allCols := make([]int, len(td.Columns))
+	for i := range allCols {
+		allCols[i] = i
+	}
+	iter, err := e.ScanTable(nil, td, nil, nil, false, false, allCols, false)
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+
+	seenUniq := make(map[string]struct{})
+	var entries []executor.ScanEntry
+	var keyBuf []byte
+	for {
+		entries, err = iter.NextBatch(entries, 256)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, ent := range entries {
+			prefix, hasNull := idx.EncodeIndexPrefix(keyBuf[:0], ent.Row)
+			if !hasNull {
+				ps := string(prefix)
+				if _, dup := seenUniq[ps]; dup {
+					return fmt.Errorf("UNIQUE index %s violation during backfill", idx.Name)
+				}
+				seenUniq[ps] = struct{}{}
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) backfillIndex(td *catalog.TableDef, idx *catalog.IndexDef, itree *btree.BTree, ts uint64) error {
@@ -426,6 +477,9 @@ func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
 			return &Result{Message: "OK"}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", catalog.ErrIndexNotFound, stmt.Name)
+	}
+	if err := e.cat.ValidateDropIndex(stmt.Name); err != nil {
+		return nil, err
 	}
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropIndex, IndexName: stmt.Name})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
@@ -526,6 +580,36 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			newFKs = append(newFKs, fkDef)
 		}
 
+		// Validate catalog preconditions & inline UNIQUE viability BEFORE writing ddlAddColumn to WAL!
+		if err := e.cat.ValidateAddColumn(stmt.TableName, colDef, newChecks, newFKs); err != nil {
+			return nil, err
+		}
+		var uqName string
+		if c.Unique {
+			uqName = c.UniqueName
+			if uqName == "" {
+				uqName = fmt.Sprintf("%s_%s_key", td.Name, c.Name)
+			}
+			if _, exists := e.cat.GetIndex(uqName); exists {
+				return nil, fmt.Errorf("%w: %s", catalog.ErrIndexExists, uqName)
+			}
+			if colDef.HasDefault && !colDef.DefaultVal.IsNull() {
+				// All existing rows share the same non-NULL default value -> UNIQUE fails if >= 2 rows exist!
+				iter, err := e.ScanTable(nil, td, nil, nil, false, false, nil, false)
+				if err != nil {
+					return nil, err
+				}
+				rows, err := iter.NextBatch(nil, 2)
+				_ = iter.Close()
+				if err != nil {
+					return nil, err
+				}
+				if len(rows) >= 2 {
+					return nil, fmt.Errorf("UNIQUE index %s violation during backfill", uqName)
+				}
+			}
+		}
+
 		payload, _ := json.Marshal(&ddlWALPayload{
 			Kind:        ddlAddColumn,
 			TableName:   stmt.TableName,
@@ -546,10 +630,6 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			return nil, err
 		}
 		if c.Unique {
-			uqName := c.UniqueName
-			if uqName == "" {
-				uqName = fmt.Sprintf("%s_%s_key", td.Name, c.Name)
-			}
 			if _, err := e.execCreateIndexLocked(&sql.CreateIndexStmt{
 				Name:      uqName,
 				TableName: td.Name,
@@ -637,6 +717,9 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 				return nil, err
 			}
 			chk := catalog.CheckConstraint{Name: cname, ExprSQL: tc.Check.ExprSQL}
+			if err := e.cat.ValidateAddConstraintName(td.Name, cname); err != nil {
+				return nil, err
+			}
 			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddCheck, TableName: td.Name, Check: &chk})
 			_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 				e.ckptMu.RLock()
@@ -663,6 +746,9 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			}
 			// Verify all existing rows satisfy the new FOREIGN KEY constraint!
 			if err := e.validateFKAgainstExistingRows(td, td, fkDef, loc); err != nil {
+				return nil, err
+			}
+			if err := e.cat.ValidateAddConstraintName(td.Name, fkDef.Name); err != nil {
 				return nil, err
 			}
 			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddForeignKey, TableName: td.Name, ForeignKey: &fkDef})
@@ -702,13 +788,20 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 		return nil, fmt.Errorf("ALTER TABLE ADD CONSTRAINT supports CHECK, UNIQUE, and FOREIGN KEY")
 
 	case sql.AlterDropConstraint:
+		exists, err := e.cat.ValidateDropConstraint(stmt.TableName, stmt.ConstraintName, stmt.IfExists)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return &Result{Message: "ALTER TABLE"}, nil
+		}
 		payload, _ := json.Marshal(&ddlWALPayload{
 			Kind:           ddlDropConstraint,
 			TableName:      stmt.TableName,
 			ConstraintName: stmt.ConstraintName,
 			IfExists:       stmt.IfExists,
 		})
-		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+		_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 			e.ckptMu.RLock()
 			defer e.ckptMu.RUnlock()
 			if err := e.cat.DropConstraint(stmt.TableName, stmt.ConstraintName, stmt.IfExists); err != nil {
@@ -723,6 +816,9 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 		return &Result{Message: "ALTER TABLE"}, nil
 
 	case sql.AlterRenameTable:
+		if err := e.cat.ValidateRenameTable(stmt.TableName, stmt.NewName); err != nil {
+			return nil, err
+		}
 		payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlRenameTable, TableName: stmt.TableName, NewName: stmt.NewName})
 		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
 			e.ckptMu.RLock()
@@ -1010,13 +1106,16 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 	}
 
 	type updatedPair struct {
+		oldPK  []byte
 		newPK  []byte
 		oldRow types.Row
 		newRow types.Row
 	}
-	var updatedPairs []updatedPair
+	updatedPairs := make([]updatedPair, 0, len(targets))
 
-	res := &Result{Columns: retCols}
+	// Phase 1: Compute all new rows, validate NOT NULL & CHECKs, acquire row locks & check MVCC conflicts,
+	// and release old PKs / old changed secondary index entries first so statement-level PK shifts
+	// (e.g. UPDATE t SET id = id + 1) and UNIQUE value swaps succeed atomically!
 	for _, tgt := range targets {
 		newRow := make(types.Row, len(tgt.row))
 		copy(newRow, tgt.row)
@@ -1053,17 +1152,83 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 			}
 		}
 
-		if err := e.updateRowInTx(tx, td, tgt.pk, tgt.row, newRow); err != nil {
+		if err := tx.AcquireRowLock(td.ID, tgt.pk); err != nil {
 			return nil, err
 		}
+		if err := e.checkWriteConflict(tx, td, tgt.pk); err != nil {
+			return nil, err
+		}
+
 		newPK := tgt.pk
 		if !td.HasImplicitRowID {
 			newPK = td.EncodePK(nil, newRow, 0)
 		}
-		updatedPairs = append(updatedPairs, updatedPair{newPK: newPK, oldRow: tgt.row, newRow: newRow})
+		updatedPairs = append(updatedPairs, updatedPair{
+			oldPK:  tgt.pk,
+			newPK:  newPK,
+			oldRow: tgt.row,
+			newRow: newRow,
+		})
+	}
+
+	tb := tx.TableBuf(td.ID)
+	for _, pair := range updatedPairs {
+		pkChanged := !bytes.Equal(pair.oldPK, pair.newPK)
+		if pkChanged {
+			tb.Delete(pair.oldPK)
+		}
+		for _, idx := range td.Indexes {
+			oldPrefix, oldNull := idx.EncodeIndexPrefix(nil, pair.oldRow)
+			oldIdxKey := append(append([]byte(nil), oldPrefix...), pair.oldPK...)
+			newPrefix, _ := idx.EncodeIndexPrefix(nil, pair.newRow)
+			newIdxKey := append(append([]byte(nil), newPrefix...), pair.newPK...)
+			if bytes.Equal(oldIdxKey, newIdxKey) {
+				continue
+			}
+			ib := tx.IndexBuf(idx.ID)
+			if idx.Unique && !oldNull {
+				ib.DeleteUnique(oldIdxKey, oldPrefix)
+			} else {
+				ib.Delete(oldIdxKey)
+			}
+		}
+	}
+
+	// Phase 2: Validate PK availability & UNIQUE constraints and write all new rows + new index entries.
+	res := &Result{Columns: retCols}
+	for _, pair := range updatedPairs {
+		if !bytes.Equal(pair.oldPK, pair.newPK) {
+			if err := tx.AcquireRowLock(td.ID, pair.newPK); err != nil {
+				return nil, err
+			}
+			if err := e.checkKeyAvailableForInsert(tx, td, pair.newPK); err != nil {
+				return nil, err
+			}
+		}
+		for _, idx := range td.Indexes {
+			oldPrefix, _ := idx.EncodeIndexPrefix(nil, pair.oldRow)
+			oldIdxKey := append(append([]byte(nil), oldPrefix...), pair.oldPK...)
+			newPrefix, newNull := idx.EncodeIndexPrefix(nil, pair.newRow)
+			newIdxKey := append(append([]byte(nil), newPrefix...), pair.newPK...)
+			if bytes.Equal(oldIdxKey, newIdxKey) {
+				continue
+			}
+			if idx.Unique {
+				if err := e.checkUniqueIndex(tx, idx, pair.newRow, nil); err != nil {
+					return nil, err
+				}
+			}
+			ib := tx.IndexBuf(idx.ID)
+			if idx.Unique && !newNull {
+				ib.PutUnique(newIdxKey, newPrefix, pair.newPK)
+			} else {
+				ib.Put(newIdxKey)
+			}
+		}
+		tb.Put(pair.newPK, types.EncodeTuple(nil, pair.newRow))
 		res.RowsAffected++
 		if len(retExprs) > 0 {
-			rr, err := evalReturning(retExprs, newRow, execCtx)
+			rr, err := evalReturning(retExprs, pair.newRow, execCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -1071,10 +1236,15 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 		}
 	}
 
-	// 1. Enforce incoming referential actions (ON UPDATE) first so self-referencing
-	//    ON UPDATE CASCADE updates the row before outgoing FK validation.
-	for _, pair := range updatedPairs {
-		if err := e.enforceReferencingFKsOnUpdate(tx, td, pair.oldRow, pair.newRow, loc, 0); err != nil {
+	// 1. Enforce incoming referential actions (ON UPDATE) as a single atomic batch across all
+	//    updated parent rows so multi-row key shifts (e.g. UPDATE parent SET id = id + 1)
+	//    cascade accurately without re-matching already-cascaded children or false UNIQUE collisions!
+	if len(updatedPairs) > 0 {
+		fkPairs := make([]fkUpdatePair, len(updatedPairs))
+		for i, pair := range updatedPairs {
+			fkPairs[i] = fkUpdatePair{oldRow: pair.oldRow, newRow: pair.newRow}
+		}
+		if err := e.enforceReferencingFKsOnUpdateBatch(tx, td, fkPairs, loc, 0); err != nil {
 			return nil, err
 		}
 	}

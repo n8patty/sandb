@@ -875,7 +875,8 @@ func (e *Engine) Vacuum() (int64, error) {
 		var batch []btree.KV
 		var curLogical []byte
 		var seenVisibleAtOrBelowWatermark bool
-		var toDelete [][]byte
+		var oldVersions [][]byte
+		var deadTombstones [][]byte
 
 		for cur.Valid() {
 			var err error
@@ -894,21 +895,29 @@ func (e *Engine) Vacuum() (int64, error) {
 					if ts <= gcWatermark {
 						seenVisibleAtOrBelowWatermark = true
 						// If the very newest version of this key is a tombstone <= gcWatermark,
-						// nobody can ever see this key again -> reclaim the tombstone too!
+						// nobody can ever see this key again -> reclaim the tombstone AFTER all
+						// strictly older versions beneath it have been deleted!
 						if len(kv.Val) == 0 || kv.Val[0] == mvccTombstone {
-							toDelete = append(toDelete, append([]byte(nil), kv.Key...))
+							deadTombstones = append(deadTombstones, append([]byte(nil), kv.Key...))
 						}
 					}
 					continue
 				}
 				if seenVisibleAtOrBelowWatermark {
-					toDelete = append(toDelete, append([]byte(nil), kv.Key...))
+					oldVersions = append(oldVersions, append([]byte(nil), kv.Key...))
 				} else if ts <= gcWatermark {
 					seenVisibleAtOrBelowWatermark = true
 				}
 			}
 		}
-		for _, k := range toDelete {
+		// Delete strictly older versions FIRST so removing a shadowing tombstone
+		// can never transiently resurrect a dead row for concurrent snapshot readers!
+		for _, k := range oldVersions {
+			if ok, err := tree.Delete(k); err == nil && ok {
+				pruned++
+			}
+		}
+		for _, k := range deadTombstones {
 			if ok, err := tree.Delete(k); err == nil && ok {
 				pruned++
 			}

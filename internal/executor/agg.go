@@ -2,6 +2,7 @@ package executor
 
 import (
 	"container/heap"
+	"math"
 	"sort"
 
 	"sandb/internal/planner"
@@ -406,10 +407,17 @@ func (o *TopNOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 		if lim <= 0 {
 			return nil, nil
 		}
-		keep := int(lim + off)
+		// Guard against int64/int overflow when LIMIT + OFFSET is huge (e.g. LIMIT MaxInt64 OFFSET 1).
+		hasCap := lim <= math.MaxInt64-off && lim+off <= int64(math.MaxInt32)
+		keep := 0
+		initCap := 64
+		if hasCap {
+			keep = int(lim + off)
+			initCap = min(keep, 1024)
+		}
 
 		h := &topNMaxHeap{
-			items: make([]sortItem, 0, min(keep, 1024)),
+			items: make([]sortItem, 0, initCap),
 			specs: o.plan.Keys,
 		}
 
@@ -430,7 +438,11 @@ func (o *TopNOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 					}
 					ks[i] = v
 				}
-				if h.Len() < keep {
+				if !hasCap {
+					cp := make(types.Row, len(r))
+					copy(cp, r)
+					h.items = append(h.items, sortItem{row: cp, keys: ks})
+				} else if h.Len() < keep {
 					cp := make(types.Row, len(r))
 					copy(cp, r)
 					heap.Push(h, sortItem{row: cp, keys: ks})
@@ -443,14 +455,18 @@ func (o *TopNOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 			}
 		}
 
-		// Sort the surviving <= keep items in final ascending order.
+		// Sort the surviving items in final ascending order.
 		sort.SliceStable(h.items, func(i, j int) bool {
 			return compareSortKeys(h.items[i].keys, h.items[j].keys, o.plan.Keys) < 0
 		})
-		start := int(off)
-		if start < len(h.items) {
-			o.rows = make([]types.Row, 0, len(h.items)-start)
-			for i := start; i < len(h.items); i++ {
+		if off < int64(len(h.items)) {
+			start := int(off)
+			end := len(h.items)
+			if int64(end-start) > lim {
+				end = start + int(lim)
+			}
+			o.rows = make([]types.Row, 0, end-start)
+			for i := start; i < end; i++ {
 				o.rows = append(o.rows, h.items[i].row)
 			}
 		}

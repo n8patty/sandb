@@ -318,25 +318,12 @@ func Compare(a, b Value) int {
 		}
 	}
 
-	// Cross-type numeric promotion (INT <-> FLOAT)
-	if (a.Type == TypeInt && b.Type == TypeFloat) || (a.Type == TypeFloat && b.Type == TypeInt) {
-		af, bf := a.AsFloat(), b.AsFloat()
-		if math.IsNaN(af) {
-			if math.IsNaN(bf) {
-				return 0
-			}
-			return 1
-		}
-		if math.IsNaN(bf) {
-			return -1
-		}
-		if af < bf {
-			return -1
-		}
-		if af > bf {
-			return 1
-		}
-		return 0
+	// Cross-type exact numeric comparison (INT <-> FLOAT) without 53-bit precision loss!
+	if a.Type == TypeInt && b.Type == TypeFloat {
+		return compareIntFloat(a.Int, b.AsFloat())
+	}
+	if a.Type == TypeFloat && b.Type == TypeInt {
+		return -compareIntFloat(b.Int, a.AsFloat())
 	}
 
 	// Cross-type Timestamp <-> Timestamptz
@@ -372,6 +359,37 @@ func Compare(a, b Value) int {
 		return -1
 	}
 	return 1
+}
+
+// compareIntFloat compares an int64 and float64 with exact mathematical precision
+// across the full 64-bit integer range (avoiding float64 rounding above 2^53).
+func compareIntFloat(i int64, f float64) int {
+	if math.IsNaN(f) {
+		return -1 // consistent with float Compare where NaN sorts last
+	}
+	const minInt64Float = -9223372036854775808.0 // -2^63 (exact in float64)
+	const maxInt64Bound = 9223372036854775808.0  // +2^63 (exact in float64, strictly > MaxInt64)
+	if f < minInt64Float {
+		return 1
+	}
+	if f >= maxInt64Bound {
+		return -1
+	}
+	trunc := math.Trunc(f)
+	fi := int64(trunc)
+	if i < fi {
+		return -1
+	}
+	if i > fi {
+		return 1
+	}
+	if f > trunc {
+		return -1
+	}
+	if f < trunc {
+		return 1
+	}
+	return 0
 }
 
 // Cast converts v to target DataType according to SQL casting semantics (default UTC timezone).
@@ -542,6 +560,16 @@ func HashValue(h uint64, v Value) uint64 {
 		}
 		return h
 	}
+	if v.Type == TypeText || v.Type == TypeBlob {
+		// Use canonical TypeText tag so TEXT and BLOB with identical bytes land in the same hash bucket.
+		h ^= uint64(TypeText)
+		h *= prime64
+		for i := 0; i < len(v.Str); i++ {
+			h ^= uint64(v.Str[i])
+			h *= prime64
+		}
+		return h
+	}
 	h ^= uint64(v.Type)
 	h *= prime64
 	switch v.Type {
@@ -561,11 +589,6 @@ func HashValue(h uint64, v Value) uint64 {
 		u := math.Float64bits(f)
 		for i := 0; i < 8; i++ {
 			h ^= uint64(byte(u >> (i * 8)))
-			h *= prime64
-		}
-	case TypeText, TypeBlob:
-		for i := 0; i < len(v.Str); i++ {
-			h ^= uint64(v.Str[i])
 			h *= prime64
 		}
 	}

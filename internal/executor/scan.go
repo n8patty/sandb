@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"math"
 	"time"
 
 	"sandb/internal/catalog"
@@ -131,8 +132,8 @@ func (o *PKLookupOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 			}
 			// Coerce lookup value to the PK column's exact DataType so key bytes match!
 			targetType := td.Columns[td.PKCols[i]].Type
-			cv, err := coerceKeyValue(v, targetType, ctx.Loc())
-			if err != nil {
+			cv, ok := coerceExactKeyValue(v, targetType, ctx.Loc())
+			if !ok {
 				valid = false
 				break
 			}
@@ -361,8 +362,8 @@ func (o *IndexScanOp) nextKeySetsBatch(ctx *ExecCtx) (*Batch, error) {
 					break
 				}
 				ci := o.plan.Index.ColIndices[i]
-				cv, err := coerceKeyValue(v, o.plan.Table.Columns[ci].Type, ctx.Loc())
-				if err != nil {
+				cv, ok := coerceExactKeyValue(v, o.plan.Table.Columns[ci].Type, ctx.Loc())
+				if !ok {
 					valid = false
 					break
 				}
@@ -524,6 +525,8 @@ func evalKeyBounds(
 ) (startKey, endKey []byte, endInc, empty bool, err error) {
 	if low != nil {
 		var buf []byte
+		effInc := low.Inclusive
+		unboundedLow := false
 		for i, expr := range low.Exprs {
 			v, e := Eval(expr, nil, ctx)
 			if e != nil {
@@ -533,26 +536,50 @@ func evalKeyBounds(
 				// SQL comparisons with NULL never match!
 				return nil, nil, false, true, nil
 			}
-			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type, ctx.Loc())
-			if e != nil {
-				return nil, nil, false, true, nil
-			}
 			desc := i < len(descFlags) && descFlags[i]
-			buf = types.AppendKeyValue(buf, cv, desc)
+			targetType := td.Columns[keyCols[i]].Type
+			if i+1 < len(low.Exprs) {
+				// Leading equality prefix column must match exactly
+				cv, ok := coerceExactKeyValue(v, targetType, ctx.Loc())
+				if !ok {
+					return nil, nil, false, true, nil
+				}
+				buf = types.AppendKeyValue(buf, cv, desc)
+			} else {
+				// Final column in lower bound: compute exact/safe integer rounding for float bounds
+				cv, inc, status := coerceRangeBoundValue(v, targetType, false, desc, effInc, ctx.Loc())
+				switch status {
+				case boundEmpty:
+					return nil, nil, false, true, nil
+				case boundUnbounded:
+					// Bound is satisfied by all values of this column; keep prefix (if any) as inclusive lower bound
+					effInc = true
+					if i == 0 {
+						unboundedLow = true
+					}
+				case boundValid:
+					effInc = inc
+					buf = types.AppendKeyValue(buf, cv, desc)
+				}
+			}
 		}
-		if low.Inclusive {
-			startKey = buf
-		} else {
-			// Exclusive lower bound on prefix -> skip all keys sharing prefix!
-			startKey = types.PrefixEnd(buf)
-			if startKey == nil {
-				return nil, nil, false, true, nil
+		if !unboundedLow {
+			if effInc {
+				startKey = buf
+			} else {
+				// Exclusive lower bound on prefix -> skip all keys sharing prefix!
+				startKey = types.PrefixEnd(buf)
+				if startKey == nil {
+					return nil, nil, false, true, nil
+				}
 			}
 		}
 	}
 
 	if high != nil {
 		var buf []byte
+		effInc := high.Inclusive
+		unboundedHigh := false
 		for i, expr := range high.Exprs {
 			v, e := Eval(expr, nil, ctx)
 			if e != nil {
@@ -561,21 +588,40 @@ func evalKeyBounds(
 			if v.IsNull() {
 				return nil, nil, false, true, nil
 			}
-			cv, e := coerceKeyValue(v, td.Columns[keyCols[i]].Type, ctx.Loc())
-			if e != nil {
-				return nil, nil, false, true, nil
-			}
 			desc := i < len(descFlags) && descFlags[i]
-			buf = types.AppendKeyValue(buf, cv, desc)
+			targetType := td.Columns[keyCols[i]].Type
+			if i+1 < len(high.Exprs) {
+				cv, ok := coerceExactKeyValue(v, targetType, ctx.Loc())
+				if !ok {
+					return nil, nil, false, true, nil
+				}
+				buf = types.AppendKeyValue(buf, cv, desc)
+			} else {
+				cv, inc, status := coerceRangeBoundValue(v, targetType, true, desc, effInc, ctx.Loc())
+				switch status {
+				case boundEmpty:
+					return nil, nil, false, true, nil
+				case boundUnbounded:
+					effInc = true
+					if i == 0 {
+						unboundedHigh = true
+					}
+				case boundValid:
+					effInc = inc
+					buf = types.AppendKeyValue(buf, cv, desc)
+				}
+			}
 		}
-		if high.Inclusive {
-			// Include every key starting with prefix -> exclusive upper bound is PrefixEnd(buf)!
-			endKey = types.PrefixEnd(buf)
-			endInc = false
-		} else {
-			// Strictly less than prefix -> exclusive upper bound is buf!
-			endKey = buf
-			endInc = false
+		if !unboundedHigh {
+			if effInc {
+				// Include every key starting with prefix -> exclusive upper bound is PrefixEnd(buf)!
+				endKey = types.PrefixEnd(buf)
+				endInc = false
+			} else {
+				// Strictly less than prefix -> exclusive upper bound is buf!
+				endKey = buf
+				endInc = false
+			}
 		}
 	}
 
@@ -585,14 +631,133 @@ func evalKeyBounds(
 	return startKey, endKey, endInc, false, nil
 }
 
-func coerceKeyValue(v types.Value, target types.DataType, loc *time.Location) (types.Value, error) {
+type boundCoerceStatus uint8
+
+const (
+	boundValid boundCoerceStatus = iota
+	boundEmpty
+	boundUnbounded
+)
+
+// coerceExactKeyValue coerces v to target for EXACT equality index lookups.
+// Returns (val, false) when no stored value of target type can compare equal to v.
+func coerceExactKeyValue(v types.Value, target types.DataType, loc *time.Location) (types.Value, bool) {
 	if v.Type == target {
-		return v, nil
+		return v, true
 	}
 	if v.Type == types.TypeFloat && target == types.TypeInt {
-		// Exact integer check for float->int equality/range? Let Cast handle it;
-		// note residual filter re-checks exact SQL comparison!
-		return types.CastInZone(v, target, loc)
+		f := v.AsFloat()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+			return types.NullValue(), false
+		}
+		if f < float64(math.MinInt64) || f >= 9223372036854775808.0 {
+			return types.NullValue(), false
+		}
+		iv := types.IntValue(int64(f))
+		if types.Compare(v, iv) != 0 {
+			return types.NullValue(), false
+		}
+		return iv, true
 	}
-	return types.CastInZone(v, target, loc)
+	if v.Type == types.TypeInt && target == types.TypeFloat {
+		return types.FloatValue(float64(v.Int)), true
+	}
+	if (v.Type == types.TypeTimestamp || v.Type == types.TypeTimestamptz) && (target == types.TypeTimestamp || target == types.TypeTimestamptz) {
+		if target == types.TypeTimestamp {
+			return types.TimestampNanosValue(v.Int), true
+		}
+		return types.TimestamptzNanosValue(v.Int, ""), true
+	}
+	if v.Type == types.TypeText && (target == types.TypeTimestamp || target == types.TypeTimestamptz) {
+		cv, err := types.CastInZone(v, target, loc)
+		if err != nil {
+			return types.NullValue(), false
+		}
+		return cv, true
+	}
+	if (v.Type == types.TypeText && target == types.TypeBlob) || (v.Type == types.TypeBlob && target == types.TypeText) {
+		cv, err := types.CastInZone(v, target, loc)
+		if err != nil {
+			return types.NullValue(), false
+		}
+		return cv, true
+	}
+	// Other cross-type comparisons (e.g. Text vs Int): types.Compare never considers them equal!
+	return types.NullValue(), false
+}
+
+// coerceRangeBoundValue converts a range bound value v into target column's key space without
+// EVER dropping matching rows (residual fullFilter always re-checks exact SQL comparison).
+// isUpper indicates whether this is the byte-order upper bound (high) or lower bound (low).
+func coerceRangeBoundValue(v types.Value, target types.DataType, isUpper, desc, inclusive bool, loc *time.Location) (types.Value, bool, boundCoerceStatus) {
+	if v.Type == target {
+		return v, inclusive, boundValid
+	}
+	if v.Type == types.TypeFloat && target == types.TypeInt {
+		f := v.AsFloat()
+		if math.IsNaN(f) {
+			return types.NullValue(), false, boundUnbounded
+		}
+		// Determine whether byte-order bound represents logical lower (int >= f) or logical upper (int <= f).
+		// ASC low  (isUpper=false, desc=false) => logical lower (int >= f)
+		// DESC high (isUpper=true,  desc=true) => logical lower (int >= f)
+		// ASC high (isUpper=true,  desc=false) => logical upper (int <= f)
+		// DESC low (isUpper=false, desc=true)  => logical upper (int <= f)
+		isLogicalLower := (isUpper == desc)
+		const maxInt64AsFloat = 9223372036854775808.0 // 2^63
+		if isLogicalLower {
+			if f >= maxInt64AsFloat {
+				return types.NullValue(), false, boundEmpty
+			}
+			if f < float64(math.MinInt64) {
+				return types.NullValue(), false, boundUnbounded
+			}
+			if f == math.Trunc(f) {
+				return types.IntValue(int64(f)), inclusive, boundValid
+			}
+			// Fractional f: smallest int > f is ceil(f) (inclusive!)
+			c := math.Ceil(f)
+			if c >= maxInt64AsFloat {
+				return types.NullValue(), false, boundEmpty
+			}
+			return types.IntValue(int64(c)), true, boundValid
+		}
+		// Logical upper (int <= f or int < f)
+		if f < float64(math.MinInt64) {
+			return types.NullValue(), false, boundEmpty
+		}
+		if f >= maxInt64AsFloat {
+			return types.NullValue(), false, boundUnbounded
+		}
+		if f == math.Trunc(f) {
+			return types.IntValue(int64(f)), inclusive, boundValid
+		}
+		// Fractional f: largest int < f is floor(f) (inclusive!)
+		fl := math.Floor(f)
+		if fl < float64(math.MinInt64) {
+			return types.NullValue(), false, boundEmpty
+		}
+		return types.IntValue(int64(fl)), true, boundValid
+	}
+	if v.Type == types.TypeInt && target == types.TypeFloat {
+		return types.FloatValue(float64(v.Int)), inclusive, boundValid
+	}
+	if (v.Type == types.TypeTimestamp || v.Type == types.TypeTimestamptz) && (target == types.TypeTimestamp || target == types.TypeTimestamptz) {
+		if target == types.TypeTimestamp {
+			return types.TimestampNanosValue(v.Int), inclusive, boundValid
+		}
+		return types.TimestamptzNanosValue(v.Int, ""), inclusive, boundValid
+	}
+	if v.Type == types.TypeText && (target == types.TypeTimestamp || target == types.TypeTimestamptz) {
+		if cv, err := types.CastInZone(v, target, loc); err == nil {
+			return cv, inclusive, boundValid
+		}
+	}
+	if (v.Type == types.TypeText && target == types.TypeBlob) || (v.Type == types.TypeBlob && target == types.TypeText) {
+		if cv, err := types.CastInZone(v, target, loc); err == nil {
+			return cv, inclusive, boundValid
+		}
+	}
+	// Fallback: leave bound unbounded so residual filter enforces exact SQL cross-type semantics!
+	return types.NullValue(), false, boundUnbounded
 }

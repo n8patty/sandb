@@ -1134,6 +1134,136 @@ func (c *Catalog) RenameTable(oldName, newName string) error {
 	return nil
 }
 
+// ValidateDropTable checks whether table name can be dropped before writing to WAL.
+func (c *Catalog) ValidateDropTable(name string, cascade bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	td, ok := c.tables[strings.ToLower(name)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, name)
+	}
+	if !cascade {
+		for _, other := range c.tables {
+			if other.ID == td.ID {
+				continue
+			}
+			for _, fk := range other.ForeignKeys {
+				if strings.EqualFold(fk.RefTable, td.Name) {
+					return fmt.Errorf("%w: cannot drop table %q because foreign key %q on table %q depends on it",
+						ErrForeignKeyDependency, td.Name, fk.Name, other.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateDropIndex checks whether index name can be dropped before writing to WAL.
+func (c *Catalog) ValidateDropIndex(name string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	idx, ok := c.indexes[strings.ToLower(name)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrIndexNotFound, name)
+	}
+	if td, ok := c.tablesByID[idx.TableID]; ok && idx.Unique {
+		if err := c.checkUniqueIndexNotReferencedByFKLocked(td, idx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateAddColumn checks whether col and its inline constraints can be added before writing to WAL.
+func (c *Catalog) ValidateAddColumn(tableName string, col ColumnDef, checks []CheckConstraint, fks []ForeignKeyDef) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	if td.ColIndex(col.Name) >= 0 {
+		return fmt.Errorf("%w: %s", ErrColumnExists, col.Name)
+	}
+	for _, chk := range checks {
+		if c.hasConstraintNameLocked(td, chk.Name) {
+			return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
+		}
+	}
+	for _, fk := range fks {
+		if c.hasConstraintNameLocked(td, fk.Name) {
+			return fmt.Errorf("%w: %s", ErrConstraintExists, fk.Name)
+		}
+	}
+	return nil
+}
+
+// ValidateAddConstraintName checks that constraintName does not already exist on tableName.
+func (c *Catalog) ValidateAddConstraintName(tableName, constraintName string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	if c.hasConstraintNameLocked(td, constraintName) {
+		return fmt.Errorf("%w: %s", ErrConstraintExists, constraintName)
+	}
+	return nil
+}
+
+// ValidateDropConstraint checks whether constraintName can be dropped before writing to WAL.
+// Returns (exists, err).
+func (c *Catalog) ValidateDropConstraint(tableName, constraintName string, ifExists bool) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	td, ok := c.tables[strings.ToLower(tableName)]
+	if !ok {
+		return false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
+	}
+	for _, chk := range td.Checks {
+		if strings.EqualFold(chk.Name, constraintName) {
+			return true, nil
+		}
+	}
+	for _, fk := range td.ForeignKeys {
+		if strings.EqualFold(fk.Name, constraintName) {
+			return true, nil
+		}
+	}
+	for _, idx := range td.Indexes {
+		if idx.Unique && strings.EqualFold(idx.Name, constraintName) {
+			if err := c.checkUniqueIndexNotReferencedByFKLocked(td, idx); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	if ifExists {
+		return false, nil
+	}
+	return false, fmt.Errorf("%w: %s on table %s", ErrConstraintNotFound, constraintName, td.Name)
+}
+
+// ValidateRenameTable checks whether oldName can be renamed to newName before writing to WAL.
+func (c *Catalog) ValidateRenameTable(oldName, newName string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if _, ok := c.tables[strings.ToLower(oldName)]; !ok {
+		return fmt.Errorf("%w: %s", ErrTableNotFound, oldName)
+	}
+	if _, dup := c.tables[strings.ToLower(newName)]; dup {
+		return fmt.Errorf("%w: %s", ErrTableExists, newName)
+	}
+	return nil
+}
+
 // UpdateStats updates table cardinality & column statistics after ANALYZE.
 func (c *Catalog) UpdateStats(tableName string, stats TableStats) error {
 	c.mu.Lock()
