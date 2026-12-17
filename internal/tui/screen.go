@@ -218,14 +218,18 @@ func (s *Screen) Clear(st Style) {
 	}
 }
 
+func sanitizeCellRune(r rune) rune {
+	if r == 0 || r < 32 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return ' '
+	}
+	return r
+}
+
 func (s *Screen) SetCell(x, y int, ch rune, st Style) {
 	if x < 0 || x >= s.w || y < 0 || y >= s.h {
 		return
 	}
-	if ch == 0 || ch < 32 {
-		ch = ' '
-	}
-	s.back[y*s.w+x] = Cell{Ch: ch, Style: st}
+	s.back[y*s.w+x] = Cell{Ch: sanitizeCellRune(ch), Style: st}
 }
 
 func (s *Screen) CellAt(x, y int) Cell {
@@ -243,7 +247,7 @@ func (s *Screen) FillRect(x, y, w, h int, ch rune, st Style) {
 	y0 := maxInt(0, y)
 	x1 := minInt(s.w, x+w)
 	y1 := minInt(s.h, y+h)
-	cell := Cell{Ch: ch, Style: st}
+	cell := Cell{Ch: sanitizeCellRune(ch), Style: st}
 	for row := y0; row < y1; row++ {
 		base := row * s.w
 		for col := x0; col < x1; col++ {
@@ -262,9 +266,7 @@ func (s *Screen) DrawText(x, y, maxW int, text string, st Style) int {
 		if col >= maxW {
 			break
 		}
-		if r == '\n' || r == '\r' || r == '\t' {
-			r = ' '
-		}
+		r = sanitizeCellRune(r)
 		if x+col >= 0 && x+col < s.w {
 			s.back[y*s.w+x+col] = Cell{Ch: r, Style: st}
 		}
@@ -291,9 +293,7 @@ func (s *Screen) DrawTextEllipsis(x, y, maxW int, text string, st Style) int {
 		if col >= maxW-1 {
 			break
 		}
-		if r == '\n' || r == '\r' || r == '\t' {
-			r = ' '
-		}
+		r = sanitizeCellRune(r)
 		s.SetCell(x+col, y, r, st)
 		col++
 	}
@@ -394,10 +394,7 @@ func (s *Screen) Flush(w io.Writer) error {
 				curStyle = cell.Style
 				hasStyle = true
 			}
-			ch := cell.Ch
-			if ch == 0 {
-				ch = ' '
-			}
+			ch := sanitizeCellRune(cell.Ch)
 			buf.WriteRune(ch)
 			curX = x + 1
 			curY = y

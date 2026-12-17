@@ -65,7 +65,7 @@ func (a *App) renderModal(sc *Screen) {
 func (a *App) handleModalKey(ev Event) {
 	switch a.modal {
 	case ModalHelp:
-		if ev.Key == KeyEsc || ev.Key == KeyEnter || ev.Key == KeyF1 || (ev.Key == KeyRune && (ev.Rune == 'q' || ev.Rune == '?')) {
+		if ev.Key == KeyEsc || ev.Key == KeyCtrlC || ev.Key == KeyEnter || ev.Key == KeyF1 || (ev.Key == KeyRune && (ev.Rune == 'q' || ev.Rune == '?')) {
 			a.modal = ModalNone
 		} else if ev.Key == KeyDown || (ev.Key == KeyRune && ev.Rune == 'j') {
 			a.modalScroll++
@@ -73,11 +73,15 @@ func (a *App) handleModalKey(ev Event) {
 			if a.modalScroll > 0 {
 				a.modalScroll--
 			}
+		} else if ev.Key == KeyPgDn {
+			a.modalScroll += 10
+		} else if ev.Key == KeyPgUp {
+			a.modalScroll = maxInt(0, a.modalScroll-10)
 		}
 
 	case ModalHistory:
 		switch ev.Key {
-		case KeyEsc:
+		case KeyEsc, KeyCtrlC:
 			a.modal = ModalNone
 		case KeyUp:
 			if a.modalSel > 0 {
@@ -112,7 +116,7 @@ func (a *App) handleModalKey(ev Event) {
 
 	case ModalTimezone:
 		switch ev.Key {
-		case KeyEsc:
+		case KeyEsc, KeyCtrlC:
 			a.modal = ModalNone
 		case KeyUp:
 			if a.modalSel > 0 {
@@ -123,6 +127,11 @@ func (a *App) handleModalKey(ev Event) {
 			if a.modalSel+1 < len(zones) {
 				a.modalSel++
 			}
+		case KeyPgUp:
+			a.modalSel = maxInt(0, a.modalSel-10)
+		case KeyPgDn:
+			zones := a.filteredZones()
+			a.modalSel = minInt(maxInt(0, len(zones)-1), a.modalSel+10)
 		case KeyBackspace:
 			if len(a.modalInput) > 0 {
 				r := []rune(a.modalInput)
@@ -146,7 +155,7 @@ func (a *App) handleModalKey(ev Event) {
 
 	case ModalExport:
 		switch ev.Key {
-		case KeyEsc:
+		case KeyEsc, KeyCtrlC:
 			a.modal = ModalNone
 		case KeyUp:
 			if a.modalSel > 0 {
@@ -167,8 +176,9 @@ func (a *App) handleModalKey(ev Event) {
 			a.modalInput = ""
 		case KeyEnter:
 			path := strings.TrimSpace(a.modalInput)
+			sel := minInt(maxInt(a.modalSel, 0), len(exportFormats)-1)
 			if path != "" {
-				a.executeExport(exportFormats[a.modalSel].Key, path)
+				a.executeExport(exportFormats[sel].Key, path)
 			}
 			a.modal = ModalNone
 		case KeyRune:
@@ -178,7 +188,7 @@ func (a *App) handleModalKey(ev Event) {
 	case ModalRowInspect:
 		tab := a.activeTab()
 		switch ev.Key {
-		case KeyEsc, KeyEnter:
+		case KeyEsc, KeyCtrlC, KeyEnter:
 			a.modal = ModalNone
 		case KeyUp:
 			if a.modalScroll > 0 {
@@ -316,8 +326,14 @@ func (a *App) filteredZones() []string {
 
 func (a *App) renderHelpModal(sc *Screen) {
 	sw, sh := sc.Size()
-	mw := minInt(78, sw-4)
-	mh := minInt(28, sh-2)
+	mw := maxInt(4, minInt(78, sw-4))
+	mh := maxInt(4, minInt(28, sh-2))
+	if mw > sw {
+		mw = sw
+	}
+	if mh > sh {
+		mh = sh
+	}
 	mx := (sw - mw) / 2
 	my := (sh - mh) / 2
 
@@ -364,45 +380,68 @@ func (a *App) renderHelpModal(sc *Screen) {
 	}
 
 	viewH := mh - 2
+	if viewH <= 0 || mw <= 4 {
+		return
+	}
 	maxScroll := maxInt(0, len(lines)-viewH)
 	if a.modalScroll > maxScroll {
 		a.modalScroll = maxScroll
 	}
+	keyW := minInt(25, maxInt(6, (mw-6)/2))
+	descW := mw - keyW - 6
 	for i := 0; i < viewH && a.modalScroll+i < len(lines); i++ {
 		ln := lines[a.modalScroll+i]
 		ry := my + 1 + i
 		if ln.hdr {
 			sc.DrawTextEllipsis(mx+2, ry, mw-4, ln.key, a.theme.TitleActive)
 		} else if ln.key != "" {
-			sc.DrawTextEllipsis(mx+3, ry, 25, ln.key, a.theme.KeyCap)
-			sc.DrawTextEllipsis(mx+29, ry, mw-31, ln.desc, a.theme.ModalBg)
+			sc.DrawTextEllipsis(mx+3, ry, keyW, ln.key, a.theme.KeyCap)
+			if descW > 0 {
+				sc.DrawTextEllipsis(mx+4+keyW, ry, descW, ln.desc, a.theme.ModalBg)
+			}
 		}
 	}
 }
 
 func (a *App) renderHistoryModal(sc *Screen) {
 	sw, sh := sc.Size()
-	mw := minInt(90, sw-4)
-	mh := minInt(24, sh-2)
+	mw := maxInt(4, minInt(90, sw-4))
+	mh := maxInt(4, minInt(24, sh-2))
+	if mw > sw {
+		mw = sw
+	}
+	if mh > sh {
+		mh = sh
+	}
 	mx := (sw - mw) / 2
 	my := (sh - mh) / 2
 
 	fh := a.filteredHistory()
 	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
 	sc.DrawBox(mx, my, mw, mh, "Query History (Enter to load)", fmt.Sprintf("%d matches", len(fh)), a.theme.ModalBorder, a.theme.TitleActive)
+	if mw <= 4 || mh <= 3 {
+		return
+	}
 
 	// Search bar
 	searchY := my + 1
 	sc.FillRect(mx+1, searchY, mw-2, 1, ' ', a.theme.TopBar)
 	prompt := "Search: " + a.modalInput
 	sc.DrawTextEllipsis(mx+2, searchY, mw-4, prompt, a.theme.TopBar)
+	sc.SetCursorShape(CursorBar)
 	sc.ShowCursor(minInt(mx+mw-2, mx+2+utf8.RuneCountInString(prompt)), searchY)
 
 	listY := my + 2
 	listH := mh - 3
-	if len(fh) == 0 {
-		sc.DrawText(mx+2, listY, mw-4, "(no matching history entries)", a.theme.BadgeDim)
+	if listH <= 0 {
 		return
+	}
+	if len(fh) == 0 {
+		sc.DrawTextEllipsis(mx+2, listY, mw-4, "(no matching history entries)", a.theme.BadgeDim)
+		return
+	}
+	if a.modalSel < 0 {
+		a.modalSel = 0
 	}
 	if a.modalSel >= len(fh) {
 		a.modalSel = len(fh) - 1
@@ -426,57 +465,112 @@ func (a *App) renderHistoryModal(sc *Screen) {
 
 func (a *App) renderTimezoneModal(sc *Screen) {
 	sw, sh := sc.Size()
-	mw := minInt(56, sw-4)
-	mh := minInt(18, sh-2)
+	mw := maxInt(4, minInt(56, sw-4))
+	mh := maxInt(4, minInt(18, sh-2))
+	if mw > sw {
+		mw = sw
+	}
+	if mh > sh {
+		mh = sh
+	}
 	mx := (sw - mw) / 2
 	my := (sh - mh) / 2
 
 	zones := a.filteredZones()
 	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
 	sc.DrawBox(mx, my, mw, mh, "Set Session Timezone", "Active: "+a.timezone, a.theme.ModalBorder, a.theme.TitleActive)
+	if mw <= 4 || mh <= 3 {
+		return
+	}
 
 	searchY := my + 1
 	sc.FillRect(mx+1, searchY, mw-2, 1, ' ', a.theme.TopBar)
 	prompt := "Zone/Offset: " + a.modalInput
 	sc.DrawTextEllipsis(mx+2, searchY, mw-4, prompt, a.theme.TopBar)
+	sc.SetCursorShape(CursorBar)
 	sc.ShowCursor(minInt(mx+mw-2, mx+2+utf8.RuneCountInString(prompt)), searchY)
 
 	listY := my + 2
 	listH := mh - 3
-	if a.modalSel >= len(zones) {
-		a.modalSel = maxInt(0, len(zones)-1)
+	if listH <= 0 || len(zones) == 0 {
+		return
 	}
-	for i := 0; i < listH && i < len(zones); i++ {
+	if a.modalSel < 0 {
+		a.modalSel = 0
+	}
+	if a.modalSel >= len(zones) {
+		a.modalSel = len(zones) - 1
+	}
+	start := 0
+	if a.modalSel >= listH {
+		start = a.modalSel - listH + 1
+	}
+	for i := 0; i < listH && start+i < len(zones); i++ {
+		idx := start + i
 		ry := listY + i
 		st := a.theme.ModalBg
-		if i == a.modalSel {
+		if idx == a.modalSel {
 			st = a.theme.Selected
 			sc.FillRect(mx+1, ry, mw-2, 1, ' ', st)
 		}
 		mark := "  "
-		if strings.EqualFold(zones[i], a.timezone) {
+		if strings.EqualFold(zones[idx], a.timezone) {
 			mark = "● "
 		}
-		sc.DrawTextEllipsis(mx+2, ry, mw-4, mark+zones[i], st)
+		sc.DrawTextEllipsis(mx+2, ry, mw-4, mark+zones[idx], st)
 	}
 }
 
 func (a *App) renderExportModal(sc *Screen) {
 	sw, sh := sc.Size()
-	mw := minInt(64, sw-4)
-	mh := minInt(13, sh-2)
+	mw := maxInt(4, minInt(64, sw-4))
+	mh := maxInt(4, minInt(13, sh-2))
+	if mw > sw {
+		mw = sw
+	}
+	if mh > sh {
+		mh = sh
+	}
 	mx := (sw - mw) / 2
 	my := (sh - mh) / 2
 
 	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
 	sc.DrawBox(mx, my, mw, mh, "Export Query Result / Database", "Enter to write", a.theme.ModalBorder, a.theme.TitleActive)
+	if mw <= 6 || mh <= 4 {
+		return
+	}
 
-	sc.DrawText(mx+2, my+1, mw-4, "Select Format (Up/Down):", a.theme.Title)
-	for i, ef := range exportFormats {
+	if a.modalSel < 0 {
+		a.modalSel = 0
+	} else if a.modalSel >= len(exportFormats) {
+		a.modalSel = len(exportFormats) - 1
+	}
+
+	// Pin output path input strictly inside bottom of the modal box so it never overflows on small screens
+	inputY := my + mh - 2
+	pathY := inputY - 1
+	maxFmtY := pathY - 1
+	if mh >= 12 {
+		pathY = my + 8
+		inputY = my + 9
+		maxFmtY = pathY - 1
+	}
+
+	if my+1 < pathY {
+		sc.DrawTextEllipsis(mx+2, my+1, mw-4, "Select Format (Up/Down):", a.theme.Title)
+	}
+	fmtStart := 0
+	availFmt := maxInt(0, maxFmtY-(my+2)+1)
+	if availFmt > 0 && a.modalSel >= availFmt {
+		fmtStart = a.modalSel - availFmt + 1
+	}
+	for i := 0; i < availFmt && fmtStart+i < len(exportFormats); i++ {
+		idx := fmtStart + i
+		ef := exportFormats[idx]
 		ry := my + 2 + i
 		st := a.theme.ModalBg
 		prefix := "  ○ "
-		if i == a.modalSel {
+		if idx == a.modalSel {
 			st = a.theme.Selected
 			prefix = "  ● "
 			sc.FillRect(mx+1, ry, mw-2, 1, ' ', st)
@@ -484,11 +578,12 @@ func (a *App) renderExportModal(sc *Screen) {
 		sc.DrawTextEllipsis(mx+2, ry, mw-4, prefix+ef.Label, st)
 	}
 
-	pathY := my + 8
-	sc.DrawText(mx+2, pathY, mw-4, "Output File Path:", a.theme.Title)
-	inputY := my + 9
+	if pathY > my {
+		sc.DrawTextEllipsis(mx+2, pathY, mw-4, "Output File Path:", a.theme.Title)
+	}
 	sc.FillRect(mx+2, inputY, mw-4, 1, ' ', a.theme.TopBar)
 	sc.DrawTextEllipsis(mx+3, inputY, mw-6, a.modalInput, a.theme.TopBar)
+	sc.SetCursorShape(CursorBar)
 	sc.ShowCursor(minInt(mx+mw-3, mx+3+utf8.RuneCountInString(a.modalInput)), inputY)
 }
 
@@ -501,14 +596,23 @@ func (a *App) renderRowInspectModal(sc *Screen) {
 	}
 
 	sw, sh := sc.Size()
-	mw := minInt(96, sw-4)
-	mh := minInt(sh-4, maxInt(12, len(tab.Grid.Res.Columns)+4))
+	mw := maxInt(4, minInt(96, sw-4))
+	mh := maxInt(4, minInt(sh-4, maxInt(12, len(tab.Grid.Res.Columns)+4)))
+	if mw > sw {
+		mw = sw
+	}
+	if mh > sh {
+		mh = sh
+	}
 	mx := (sw - mw) / 2
 	my := (sh - mh) / 2
 
 	title := fmt.Sprintf("Row #%d Inspector (%d/%d)", origIdx+1, tab.Grid.selRow+1, tab.Grid.RowCount())
 	sc.FillRect(mx, my, mw, mh, ' ', a.theme.ModalBg)
 	sc.DrawBox(mx, my, mw, mh, title, "←/→ prev/next row | Esc close", a.theme.ModalBorder, a.theme.TitleActive)
+	if mw <= 10 || mh <= 2 {
+		return
+	}
 
 	colNameW := 12
 	for _, c := range tab.Grid.Res.Columns {
@@ -517,11 +621,11 @@ func (a *App) renderRowInspectModal(sc *Screen) {
 		}
 	}
 	if colNameW > mw/3 {
-		colNameW = mw / 3
+		colNameW = maxInt(2, mw/3)
 	}
 	valW := mw - colNameW - 7
-	if valW < 10 {
-		valW = 10
+	if valW < 1 {
+		valW = 1
 	}
 
 	type kvLine struct {

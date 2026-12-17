@@ -39,6 +39,7 @@ type ResultGrid struct {
 	// Cached last-render layout for accurate mouse hit-testing
 	lastGutterW int
 	lastColPos  []colScreenSpan
+	lastDataH   int
 }
 
 type colScreenSpan struct {
@@ -222,12 +223,23 @@ func (g *ResultGrid) ScrollRows(delta int) {
 	if len(g.viewIdx) == 0 {
 		return
 	}
+	viewH := g.lastDataH
+	if viewH < 1 {
+		viewH = 1
+	}
+	maxScroll := maxInt(0, len(g.viewIdx)-viewH)
 	g.scrollRow += delta
 	if g.scrollRow < 0 {
 		g.scrollRow = 0
 	}
-	if g.scrollRow >= len(g.viewIdx) {
-		g.scrollRow = len(g.viewIdx) - 1
+	if g.scrollRow > maxScroll {
+		g.scrollRow = maxScroll
+	}
+	// Keep selRow inside the visible viewport so Render does not snap scrollRow back
+	if g.selRow < g.scrollRow {
+		g.selRow = g.scrollRow
+	} else if g.selRow >= g.scrollRow+viewH {
+		g.selRow = minInt(len(g.viewIdx)-1, g.scrollRow+viewH-1)
 	}
 }
 
@@ -272,8 +284,8 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 		return
 	}
 
-	// Row number gutter width
-	maxRowNum := maxInt(len(g.Res.Rows), 9)
+	// Row number gutter width (minimum 2 digits for crisp padding & alignment with SQL Editor)
+	maxRowNum := maxInt(len(g.Res.Rows), 99)
 	gutterDigits := len(fmt.Sprintf("%d", maxRowNum))
 	gutterW := gutterDigits + 2 // " # │"
 	g.lastGutterW = gutterW
@@ -327,8 +339,10 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 	// 1. Sticky Header Row
 	headerY := curY
 	sc.FillRect(x, headerY, w, 1, ' ', th.HeaderCell)
+	hdrSepSt := th.Border
+	hdrSepSt.BG = th.HeaderCell.BG
 	sc.DrawRightAligned(x, headerY, gutterDigits, "#", th.HeaderCell)
-	sc.SetCell(x+gutterDigits+1, headerY, '│', th.Border)
+	sc.SetCell(x+gutterDigits+1, headerY, '│', hdrSepSt)
 	for _, span := range g.lastColPos {
 		name := g.Res.Columns[span.colIdx]
 		st := th.HeaderCell
@@ -343,7 +357,7 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 		sc.DrawTextEllipsis(span.startX+1, headerY, span.width, name, st)
 		sepX := span.startX + span.width + 2
 		if sepX < x+w {
-			sc.SetCell(sepX, headerY, '│', th.Border)
+			sc.SetCell(sepX, headerY, '│', hdrSepSt)
 		}
 	}
 
@@ -359,8 +373,10 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 	dataY := headerY + 1
 	dataH := remH - 1
 	if dataH <= 0 {
+		g.lastDataH = 0
 		return
 	}
+	g.lastDataH = dataH
 
 	if len(g.viewIdx) == 0 {
 		msg := "(0 rows)"
@@ -371,10 +387,18 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 		return
 	}
 
+	if g.selRow < 0 {
+		g.selRow = 0
+	} else if g.selRow >= len(g.viewIdx) {
+		g.selRow = len(g.viewIdx) - 1
+	}
 	if g.selRow < g.scrollRow {
 		g.scrollRow = g.selRow
 	} else if g.selRow >= g.scrollRow+dataH {
 		g.scrollRow = g.selRow - dataH + 1
+	}
+	if maxScroll := maxInt(0, len(g.viewIdx)-dataH); g.scrollRow > maxScroll {
+		g.scrollRow = maxScroll
 	}
 
 	for vy := 0; vy < dataH; vy++ {

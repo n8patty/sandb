@@ -259,6 +259,13 @@ func (ir *InputReader) loop() {
 
 		if consumed > 0 {
 			pending = pending[consumed:]
+			if len(pending) == 0 {
+				if cap(pending) > 65536 {
+					pending = nil
+				} else {
+					pending = pending[:0]
+				}
+			}
 		}
 		if ev.IsKey || ev.IsMouse || ev.IsPaste {
 			emit(ev)
@@ -315,6 +322,9 @@ func ParseInputEvent(data []byte) (Event, int, bool) {
 			return Event{IsKey: true, Key: KeyAltEnter}, 2, false
 		case 0x1b:
 			// Double-ESC CSI sequence used by macOS Terminal.app / legacy terminals for Alt+Arrow
+			if len(data) == 3 && data[2] == '[' {
+				return Event{}, 0, true
+			}
 			if len(data) >= 4 && data[2] == '[' {
 				switch data[3] {
 				case 'A':
@@ -399,6 +409,8 @@ func ParseInputEvent(data []byte) (Event, int, bool) {
 		return Event{IsKey: true, Key: KeyCtrlY}, 1, false
 	case 26:
 		return Event{IsKey: true, Key: KeyCtrlZ}, 1, false
+	case 28, 29, 30, 31:
+		return Event{}, 1, false
 	case 127:
 		return Event{IsKey: true, Key: KeyBackspace}, 1, false
 	}
@@ -411,6 +423,9 @@ func ParseInputEvent(data []byte) (Event, int, bool) {
 		return Event{}, 0, true
 	}
 	r, size := utf8.DecodeRune(data)
+	if (r == utf8.RuneError && size == 1) || r < 32 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return Event{}, size, false
+	}
 	return Event{IsKey: true, Key: KeyRune, Rune: r}, size, false
 }
 
@@ -441,7 +456,7 @@ func parseCSI(data []byte) (Event, int, bool) {
 			btnCode, err1 := strconv.Atoi(parts[0])
 			mx, err2 := strconv.Atoi(parts[1])
 			my, err3 := strconv.Atoi(parts[2])
-			if err1 == nil && err2 == nil && err3 == nil {
+			if err1 == nil && err2 == nil && err3 == nil && mx > 0 && my > 0 {
 				ev := Event{
 					IsMouse: true,
 					MouseX:  mx - 1,
@@ -451,10 +466,14 @@ func parseCSI(data []byte) (Event, int, bool) {
 				isWheel := (btnCode & 64) != 0
 				base := btnCode & 3
 				if isWheel {
-					if base == 0 {
+					switch base {
+					case 0:
 						ev.MouseBtn = MouseWheelUp
-					} else {
+					case 1:
 						ev.MouseBtn = MouseWheelDown
+					default:
+						// Ignore horizontal scroll buttons (66/67)
+						return Event{}, consumed, false
 					}
 					ev.MouseAction = MousePress
 				} else {
@@ -465,6 +484,9 @@ func parseCSI(data []byte) (Event, int, bool) {
 						ev.MouseBtn = MouseMiddle
 					case 2:
 						ev.MouseBtn = MouseRight
+					default:
+						// Ignore buttonless hover motion (e.g. btnCode 35)
+						return Event{}, consumed, false
 					}
 					if final == 'm' {
 						ev.MouseAction = MouseRelease
@@ -520,13 +542,22 @@ func parseCSI(data []byte) (Event, int, bool) {
 	case 'Z':
 		return Event{IsKey: true, Key: KeyBackTab}, consumed, false
 	case 'P':
-		return Event{IsKey: true, Key: KeyF1}, consumed, false
+		if params == "" || params == "1" || strings.HasPrefix(params, "1;") {
+			return Event{IsKey: true, Key: KeyF1}, consumed, false
+		}
 	case 'Q':
-		return Event{IsKey: true, Key: KeyF2}, consumed, false
+		if params == "" || params == "1" || strings.HasPrefix(params, "1;") {
+			return Event{IsKey: true, Key: KeyF2}, consumed, false
+		}
 	case 'R':
-		return Event{IsKey: true, Key: KeyF3}, consumed, false
+		// Only match F3 (ESC [ R / ESC [ 1 ; mod R), never Cursor Position Reports (ESC [ row ; col R)
+		if params == "" || params == "1" || strings.HasPrefix(params, "1;") {
+			return Event{IsKey: true, Key: KeyF3}, consumed, false
+		}
 	case 'S':
-		return Event{IsKey: true, Key: KeyF4}, consumed, false
+		if params == "" || params == "1" || strings.HasPrefix(params, "1;") {
+			return Event{IsKey: true, Key: KeyF4}, consumed, false
+		}
 	case 'u':
 		// Kitty / CSI-u protocol: 13;5u = Ctrl+Enter, 13;3u = Alt+Enter
 		if params == "13;5" {

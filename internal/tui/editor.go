@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type editorSnap struct {
@@ -112,6 +113,8 @@ func (e *SQLEditor) SetText(s string) {
 	e.compOpen = false
 	e.mode = ModeNormal
 	e.inInsertGrp = false
+	e.recordingDot = false
+	e.curEditSeq = nil
 	e.clearPending()
 	e.searchActive = false
 }
@@ -422,18 +425,40 @@ func (e *SQLEditor) MoveHome() { e.col = 0; e.compOpen = false }
 func (e *SQLEditor) MoveEnd()  { e.col = len(e.lines[e.row]); e.compOpen = false }
 
 func (e *SQLEditor) Scroll(deltaY int) {
+	viewH := e.lastViewH
+	if viewH < 1 {
+		viewH = 1
+	}
+	maxScroll := maxInt(0, len(e.lines)-viewH)
 	e.scrollY += deltaY
 	if e.scrollY < 0 {
 		e.scrollY = 0
 	}
-	maxScroll := maxInt(0, len(e.lines)-1)
 	if e.scrollY > maxScroll {
 		e.scrollY = maxScroll
+	}
+	// Keep cursor inside the scrolled viewport so Render/ensureVisible does not snap back
+	if e.row < e.scrollY {
+		e.row = e.scrollY
+		if e.mode != ModeInsert {
+			e.clampNormalCol()
+		} else if e.col > len(e.lines[e.row]) {
+			e.col = len(e.lines[e.row])
+		}
+	} else if e.row >= e.scrollY+viewH {
+		e.row = minInt(len(e.lines)-1, e.scrollY+viewH-1)
+		if e.mode != ModeInsert {
+			e.clampNormalCol()
+		} else if e.col > len(e.lines[e.row]) {
+			e.col = len(e.lines[e.row])
+		}
 	}
 }
 
 func (e *SQLEditor) Click(relX, relY, gutterW int) {
 	e.compOpen = false
+	e.searchActive = false
+	e.clearPending()
 	targetRow := e.scrollY + relY
 	if targetRow < 0 {
 		targetRow = 0
@@ -470,6 +495,9 @@ func (e *SQLEditor) ensureVisible(viewW, viewH int) {
 	} else if e.row >= e.scrollY+viewH {
 		e.scrollY = e.row - viewH + 1
 	}
+	if maxScroll := maxInt(0, len(e.lines)-viewH); e.scrollY > maxScroll {
+		e.scrollY = maxScroll
+	}
 	if e.col < e.scrollX {
 		e.scrollX = e.col
 	} else if e.col >= e.scrollX+viewW {
@@ -482,6 +510,12 @@ func (e *SQLEditor) ensureVisible(viewW, viewH int) {
 // TriggerCompletion builds schema-aware completion candidates at the current cursor.
 func (e *SQLEditor) TriggerCompletion(tables []TableMeta) {
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
+	if e.col < 0 {
+		e.col = 0
+	}
 	start := e.col
 	for start > 0 && (isWordRune(ln[start-1]) || ln[start-1] == '.') {
 		start--
@@ -563,8 +597,9 @@ func (e *SQLEditor) TriggerCompletion(tables []TableMeta) {
 		e.compOpen = false
 		return
 	}
-	// If single match and exact prefix is already shorter, insert immediately!
+	// If single match, insert immediately!
 	if len(items) == 1 {
+		e.compOpen = true
 		e.compPrefix = prefix
 		e.compItems = items
 		e.compSel = 0
@@ -587,6 +622,12 @@ func (e *SQLEditor) AcceptCompletion() bool {
 	prefRunes := len([]rune(e.compPrefix))
 	e.pushUndoIfNeeded()
 	ln := e.lines[e.row]
+	if e.col > len(ln) {
+		e.col = len(ln)
+	}
+	if e.col < 0 {
+		e.col = 0
+	}
 	start := maxInt(0, e.col-prefRunes)
 	ins := []rune(chosen)
 	nl := make([]rune, start+len(ins)+len(ln)-e.col)
@@ -643,6 +684,18 @@ func tokenizeSimpleWords(s string) []string {
 	return out
 }
 
+// gutterMetrics returns (digitCols, totalGutterWidth) for the given interior width.
+// Uses at least 2 digit columns so line numbers 1..99 and EOB '~' align crisply
+// (" 1 │", "10 │", " ~ │") without horizontal jitter when crossing 10 lines.
+func (e *SQLEditor) gutterMetrics(viewW int) (digits, gutterW int) {
+	digits = len(fmt.Sprintf("%d", maxInt(len(e.lines), 99)))
+	gutterW = digits + 2 // right-aligned digits + " │"
+	if viewW-gutterW < 1 {
+		return 0, 0
+	}
+	return digits, gutterW
+}
+
 // Render draws the syntax-highlighted SQL editor inside the interior box (x, y, w, h).
 func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 	if w <= 0 || h <= 0 {
@@ -651,13 +704,8 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 	e.lastViewH = h
 	sc.FillRect(x, y, w, h, ' ', th.Base)
 
-	gutterDigits := len(fmt.Sprintf("%d", maxInt(len(e.lines), 9)))
-	gutterW := gutterDigits + 2 // digits + " │"
+	gutterDigits, gutterW := e.gutterMetrics(w)
 	textW := w - gutterW
-	if textW < 1 {
-		gutterW = 0
-		textW = w
-	}
 
 	dispCol := e.col
 	if e.mode != ModeInsert && len(e.lines[e.row]) > 0 && dispCol >= len(e.lines[e.row]) {
@@ -674,9 +722,9 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 	if hasVis {
 		visS, visE = e.visualBounds()
 	}
-	searchNeedle := ""
+	var searchNeedle []rune
 	if e.searchActive && e.searchInput != "" {
-		searchNeedle = strings.ToLower(e.searchInput)
+		searchNeedle = lowerRunes([]rune(e.searchInput))
 	}
 
 	for vy := 0; vy < h; vy++ {
@@ -684,7 +732,9 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 		sy := y + vy
 		if lineIdx >= len(e.lines) {
 			if gutterW > 0 {
-				sc.DrawText(x, sy, gutterW, strings.Repeat(" ", gutterDigits-1)+"~│", th.RowNum)
+				sc.DrawText(x, sy, gutterDigits, strings.Repeat(" ", gutterDigits-1)+"~", th.RowNum)
+				sc.SetCell(x+gutterDigits, sy, ' ', th.Base)
+				sc.SetCell(x+gutterDigits+1, sy, '│', th.Border)
 			}
 			continue
 		}
@@ -712,24 +762,24 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 			sc.FillRect(x+gutterW, sy, textW, 1, ' ', th.Selected)
 		}
 
-		// Optional live search match mask on this line
+		// Optional live search match mask on this line (1:1 rune lowering avoids Unicode byte/rune drift)
 		var matchMask []bool
-		if searchNeedle != "" && len(ln) > 0 {
-			lowerLn := strings.ToLower(string(ln))
-			nRunes := len([]rune(searchNeedle))
-			for idx := 0; idx < len(lowerLn); {
-				pos := strings.Index(lowerLn[idx:], searchNeedle)
+		if len(searchNeedle) > 0 && len(ln) > 0 {
+			lowerLn := lowerRunes(ln)
+			nRunes := len(searchNeedle)
+			for idx := 0; idx+nRunes <= len(lowerLn); {
+				pos := indexRunes(lowerLn[idx:], searchNeedle)
 				if pos < 0 {
 					break
 				}
 				if matchMask == nil {
 					matchMask = make([]bool, len(ln))
 				}
-				rStart := len([]rune(lowerLn[:idx+pos]))
+				rStart := idx + pos
 				for k := rStart; k < rStart+nRunes && k < len(ln); k++ {
 					matchMask[k] = true
 				}
-				idx += pos + len(searchNeedle)
+				idx = rStart + nRunes
 			}
 		}
 
@@ -769,17 +819,26 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 }
 
 func (e *SQLEditor) renderCompletionPopup(sc *Screen, th Theme, anchorX, anchorY, boxX, boxY, boxW, boxH int) {
-	maxItems := minInt(len(e.compItems), 10)
+	sw, sh := sc.Size()
+	if sw < 14 || sh < 5 || len(e.compItems) == 0 {
+		return
+	}
+	maxItems := minInt(len(e.compItems), minInt(10, sh-3))
+	if maxItems < 1 {
+		return
+	}
 	popW := 26
-	for i := 0; i < maxItems; i++ {
-		need := len(e.compItems[i].Text) + 9
+	for i := 0; i < len(e.compItems); i++ {
+		need := utf8.RuneCountInString(e.compItems[i].Text) + 9
 		if need > popW {
 			popW = need
 		}
 	}
-	sw, sh := sc.Size()
 	if popW > sw-4 {
 		popW = sw - 4
+	}
+	if popW < 12 {
+		return
 	}
 	popH := maxItems + 2
 
@@ -787,9 +846,21 @@ func (e *SQLEditor) renderCompletionPopup(sc *Screen, th Theme, anchorX, anchorY
 	if px+popW > sw-1 {
 		px = maxInt(1, sw-1-popW)
 	}
+	if px < 0 {
+		px = 0
+	}
 	py := anchorY + 1
 	if py+popH > sh-1 {
 		py = maxInt(1, anchorY-popH)
+	}
+	if py+popH > sh {
+		py = maxInt(0, sh-popH)
+	}
+
+	if e.compSel < 0 {
+		e.compSel = 0
+	} else if e.compSel >= len(e.compItems) {
+		e.compSel = len(e.compItems) - 1
 	}
 
 	sc.FillRect(px, py, popW, popH, ' ', th.PopupBg)

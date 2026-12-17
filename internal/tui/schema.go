@@ -40,6 +40,7 @@ type SchemaTree struct {
 	entries   []treeEntry
 	sel       int
 	scroll    int
+	lastListH int
 }
 
 // LoadSchema introspects all tables, columns, and FK constraints via sess while
@@ -194,6 +195,15 @@ func (st *SchemaTree) ToggleExpand() {
 	ti := st.entries[st.sel].tableIdx
 	st.Tables[ti].Expanded = !st.Tables[ti].Expanded
 	st.rebuild()
+	if !st.Tables[ti].Expanded {
+		// Keep cursor anchored on the parent table row when collapsing from a column row
+		for i, e := range st.entries {
+			if !e.isCol && e.tableIdx == ti {
+				st.sel = i
+				break
+			}
+		}
+	}
 }
 
 func (st *SchemaTree) ExpandSelected(expand bool) {
@@ -217,13 +227,26 @@ func (st *SchemaTree) ExpandSelected(expand bool) {
 }
 
 func (st *SchemaTree) Scroll(delta int) {
+	if len(st.entries) == 0 {
+		return
+	}
+	viewH := st.lastListH
+	if viewH < 1 {
+		viewH = 1
+	}
+	maxS := maxInt(0, len(st.entries)-viewH)
 	st.scroll += delta
 	if st.scroll < 0 {
 		st.scroll = 0
 	}
-	maxS := maxInt(0, len(st.entries)-1)
 	if st.scroll > maxS {
 		st.scroll = maxS
+	}
+	// Keep selection inside the visible viewport so Render does not snap scroll back
+	if st.sel < st.scroll {
+		st.sel = st.scroll
+	} else if st.sel >= st.scroll+viewH {
+		st.sel = minInt(len(st.entries)-1, st.scroll+viewH-1)
 	}
 }
 
@@ -265,8 +288,10 @@ func (st *SchemaTree) Render(sc *Screen, th Theme, x, y, w, h int, focused bool)
 		listH--
 	}
 	if listH <= 0 {
+		st.lastListH = 0
 		return
 	}
+	st.lastListH = listH
 
 	if len(st.entries) == 0 {
 		msg := "(no tables)"
@@ -281,6 +306,9 @@ func (st *SchemaTree) Render(sc *Screen, th Theme, x, y, w, h int, focused bool)
 		st.scroll = st.sel
 	} else if st.sel >= st.scroll+listH {
 		st.scroll = st.sel - listH + 1
+	}
+	if maxS := maxInt(0, len(st.entries)-listH); st.scroll > maxS {
+		st.scroll = maxS
 	}
 
 	for vy := 0; vy < listH; vy++ {

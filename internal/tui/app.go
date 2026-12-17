@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"sandb/pkg/sandb"
@@ -69,7 +71,7 @@ func newQueryTab(num int, initialSQL string) *QueryTab {
 }
 
 type queryResultMsg struct {
-	tabIdx    int
+	tab       *QueryTab
 	isExplain bool
 	sql       string
 	res       *sandb.Result
@@ -95,15 +97,18 @@ type App struct {
 	sidebarW     int
 	editorHeight int
 
-	timezone string
-	history  []string
-	histPath string
+	timezone   string
+	inTx       bool
+	txReadOnly bool
+	history    []string
+	histPath   string
 
 	// Async query state
 	running     bool
 	runStart    time.Time
 	runCancel   context.CancelFunc
 	runSpinner  int
+	runWG       sync.WaitGroup
 	queryDoneCh chan queryResultMsg
 
 	// Modal state
@@ -120,20 +125,27 @@ type App struct {
 	dragOffset    int
 
 	// Cached layout rects for mouse hit-testing
-	topBarRect  rect
-	tzBadgeRect rect
-	sidebarRect rect
-	tabBarRect  rect
-	editorRect  rect
-	resSubRect  rect
-	resultsRect rect
-	tabHitSpans []tabHitSpan
+	topBarRect     rect
+	tzBadgeRect    rect
+	sidebarRect    rect
+	tabBarRect     rect
+	editorRect     rect
+	resSubRect     rect
+	resultsRect    rect
+	tabHitSpans    []tabHitSpan
+	subTabHitSpans []subTabHitSpan
 
 	quit bool
 }
 
 type tabHitSpan struct {
 	idx    int
+	startX int
+	endX   int
+}
+
+type subTabHitSpan struct {
+	sv     SubView
 	startX int
 	endX   int
 }
@@ -164,6 +176,7 @@ func NewApp(db *sandb.DB, dbPath string) *App {
 
 	_ = app.schema.Load(sess)
 	app.refreshTimezone()
+	app.syncTxState()
 
 	defaultSQL := "SHOW TABLES;"
 	if len(app.schema.Tables) > 0 {
@@ -269,6 +282,7 @@ func Run(db *sandb.DB, dbPath string) error {
 	if app.runCancel != nil {
 		app.runCancel()
 	}
+	app.runWG.Wait()
 	return nil
 }
 
@@ -281,6 +295,13 @@ func (a *App) activeTab() *QueryTab {
 	return a.tabs[a.curTab]
 }
 
+func (a *App) syncTxState() {
+	if a.sess != nil {
+		a.inTx = a.sess.InTx()
+		a.txReadOnly = a.sess.TxReadOnly()
+	}
+}
+
 func (a *App) refreshTimezone() {
 	if res, err := a.sess.Query("SHOW TIME ZONE"); err == nil && len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
 		a.timezone = res.Rows[0][0].AsText()
@@ -288,11 +309,15 @@ func (a *App) refreshTimezone() {
 }
 
 func (a *App) applyTimezone(tz string) {
+	if a.running {
+		return
+	}
 	q := fmt.Sprintf("SET TIME ZONE '%s'", strings.ReplaceAll(tz, "'", "''"))
 	if strings.EqualFold(tz, "LOCAL") || strings.EqualFold(tz, "DEFAULT") {
 		q = "SET TIME ZONE " + strings.ToUpper(tz)
 	}
 	res, err := a.sess.Exec(q)
+	a.syncTxState()
 	tab := a.activeTab()
 	if err != nil {
 		tab.ErrMsg = err.Error()
@@ -313,7 +338,7 @@ func (a *App) startQuery(rawSQL string, explainAnalyze bool) {
 	}
 	a.appendHistory(q)
 
-	tabIdx := a.curTab
+	tab := a.activeTab()
 	execQ := q
 	if explainAnalyze {
 		execQ = "EXPLAIN ANALYZE " + q
@@ -324,13 +349,15 @@ func (a *App) startQuery(rawSQL string, explainAnalyze bool) {
 	a.runStart = time.Now()
 	a.runCancel = cancel
 	a.runSpinner = 0
+	a.runWG.Add(1)
 
 	go func() {
+		defer a.runWG.Done()
 		t0 := time.Now()
 		res, err := a.sess.ExecContext(ctx, execQ)
 		dur := time.Since(t0)
 		a.queryDoneCh <- queryResultMsg{
-			tabIdx:    tabIdx,
+			tab:       tab,
 			isExplain: explainAnalyze,
 			sql:       q,
 			res:       res,
@@ -352,19 +379,21 @@ func (a *App) startExplain(rawSQL string, analyze bool) {
 	if analyze {
 		prefix = "EXPLAIN ANALYZE "
 	}
-	tabIdx := a.curTab
+	tab := a.activeTab()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.running = true
 	a.runStart = time.Now()
 	a.runCancel = cancel
 	a.runSpinner = 0
+	a.runWG.Add(1)
 
 	go func() {
+		defer a.runWG.Done()
 		t0 := time.Now()
 		res, err := a.sess.ExecContext(ctx, prefix+q)
 		dur := time.Since(t0)
 		a.queryDoneCh <- queryResultMsg{
-			tabIdx:    tabIdx,
+			tab:       tab,
 			isExplain: true,
 			sql:       q,
 			res:       res,
@@ -380,10 +409,19 @@ func (a *App) handleQueryDone(qm queryResultMsg) {
 		a.runCancel()
 		a.runCancel = nil
 	}
-	if qm.tabIdx < 0 || qm.tabIdx >= len(a.tabs) {
+	a.syncTxState()
+
+	// Locate target tab by pointer (safe even if tabs were reordered or closed)
+	var tab *QueryTab
+	for _, t := range a.tabs {
+		if t == qm.tab {
+			tab = t
+			break
+		}
+	}
+	if tab == nil {
 		return
 	}
-	tab := a.tabs[qm.tabIdx]
 	tab.Duration = qm.dur
 
 	if qm.err != nil {
@@ -424,18 +462,73 @@ func (a *App) handleQueryDone(qm queryResultMsg) {
 		tab.StatusMsg = fmt.Sprintf("%s (%s)", msg, formatDur(qm.dur))
 	}
 
-	// Refresh schema / timezone on DDL, ANALYZE, SET TIME ZONE, or DML mutating row estimates
-	upper := strings.ToUpper(strings.TrimSpace(qm.sql))
-	if strings.HasPrefix(upper, "CREATE") || strings.HasPrefix(upper, "DROP") ||
-		strings.HasPrefix(upper, "ALTER") || strings.HasPrefix(upper, "ANALYZE") ||
-		strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "UPDATE") ||
-		strings.HasPrefix(upper, "DELETE") || strings.HasPrefix(upper, "COMMIT") ||
-		strings.HasPrefix(upper, "END") || strings.HasPrefix(upper, "ROLLBACK") {
+	// Refresh schema / timezone on DDL, ANALYZE, SET TIME ZONE, or DML (even after comments or in multi-statement scripts)
+	if sqlContainsAnyKeyword(qm.sql, "CREATE", "DROP", "ALTER", "ANALYZE", "INSERT", "UPDATE", "DELETE", "COMMIT", "END", "ROLLBACK") ||
+		(qm.res != nil && (len(qm.res.Columns) == 0 || qm.res.RowsAffected > 0)) {
 		_ = a.schema.Load(a.sess)
 	}
-	if strings.HasPrefix(upper, "SET") {
+	if sqlContainsAnyKeyword(qm.sql, "SET") {
 		a.refreshTimezone()
 	}
+	a.syncTxState()
+}
+
+// sqlContainsAnyKeyword scans SQL identifiers (ignoring -- and /* */ comments and string literals)
+// and reports whether any uppercase keyword matches.
+func sqlContainsAnyKeyword(src string, keywords ...string) bool {
+	kwSet := make(map[string]struct{}, len(keywords))
+	for _, k := range keywords {
+		kwSet[k] = struct{}{}
+	}
+	n := len(src)
+	for i := 0; i < n; {
+		c := src[i]
+		if c == '-' && i+1 < n && src[i+1] == '-' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			continue
+		}
+		if c == '\'' {
+			i++
+			for i < n {
+				if src[i] == '\'' {
+					if i+1 < n && src[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if unicode.IsLetter(rune(c)) || c == '_' {
+			j := i + 1
+			for j < n && (unicode.IsLetter(rune(src[j])) || unicode.IsDigit(rune(src[j])) || src[j] == '_') {
+				j++
+			}
+			if _, ok := kwSet[strings.ToUpper(src[i:j])]; ok {
+				return true
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 // HandleEvent processes a single keyboard, mouse, or paste event.
@@ -445,9 +538,18 @@ func (a *App) HandleEvent(ev Event) {
 		return
 	}
 	if ev.IsPaste {
-		if a.modal == ModalNone {
+		if a.modal == ModalNone && !a.running {
 			a.focus = FocusEditor
-			a.activeTab().Editor.InsertText(ev.PasteText)
+			ed := a.activeTab().Editor
+			if ed.mode == ModeVisual || ed.mode == ModeVisualLine {
+				ed.mode = ModeNormal
+			}
+			ed.searchActive = false
+			ed.clearPending()
+			ed.InsertText(ev.PasteText)
+			if ed.mode == ModeNormal {
+				ed.clampNormalCol()
+			}
 		}
 		return
 	}
@@ -511,6 +613,7 @@ func (a *App) HandleEvent(ev Event) {
 		a.quit = true
 		return
 	case KeyF1:
+		a.dragMode = dragNone
 		a.modal = ModalHelp
 		a.modalScroll = 0
 		return
@@ -518,11 +621,13 @@ func (a *App) HandleEvent(ev Event) {
 		a.cycleFocus()
 		return
 	case KeyF3, KeyCtrlH:
+		a.dragMode = dragNone
 		a.modal = ModalHistory
 		a.modalInput = ""
 		a.modalSel = 0
 		return
 	case KeyF4, KeyCtrlG:
+		a.dragMode = dragNone
 		a.modal = ModalTimezone
 		a.modalInput = ""
 		a.modalSel = 0
@@ -563,11 +668,13 @@ func (a *App) HandleEvent(ev Event) {
 			a.activeTab().Editor.HandleKey(ev, a.schema.Tables)
 			return
 		}
+		a.dragMode = dragNone
 		a.modal = ModalHistory
 		a.modalInput = ""
 		a.modalSel = 0
 		return
 	case KeyCtrlS:
+		a.dragMode = dragNone
 		a.modal = ModalExport
 		a.modalSel = 0
 		a.modalInput = "query_result.csv"
@@ -628,6 +735,9 @@ func (a *App) resizeEditor(delta int) {
 
 func (a *App) maxSidebarWidth() int {
 	w, _ := a.screen.Size()
+	if w < 48 {
+		return maxInt(10, w/2)
+	}
 	return maxInt(18, w-30)
 }
 
@@ -1006,15 +1116,25 @@ func (a *App) switchToJSONView(tab *QueryTab) {
 
 func (a *App) handleMouse(ev Event) {
 	if a.modal != ModalNone {
-		if ev.MouseBtn == MouseWheelUp {
-			if a.modalScroll > 0 {
-				a.modalScroll -= 3
-				if a.modalScroll < 0 {
-					a.modalScroll = 0
-				}
+		if ev.MouseBtn == MouseWheelUp || ev.MouseBtn == MouseWheelDown {
+			step := -3
+			if ev.MouseBtn == MouseWheelDown {
+				step = 3
 			}
-		} else if ev.MouseBtn == MouseWheelDown {
-			a.modalScroll += 3
+			switch a.modal {
+			case ModalHistory:
+				fh := a.filteredHistory()
+				if len(fh) > 0 {
+					a.modalSel = minInt(maxInt(0, a.modalSel+step), len(fh)-1)
+				}
+			case ModalTimezone:
+				zones := a.filteredZones()
+				if len(zones) > 0 {
+					a.modalSel = minInt(maxInt(0, a.modalSel+step), len(zones)-1)
+				}
+			default:
+				a.modalScroll = maxInt(0, a.modalScroll+step)
+			}
 		}
 		return
 	}
@@ -1086,9 +1206,15 @@ func (a *App) handleMouse(ev Event) {
 			return
 		}
 		if a.resultsRect.h > 0 && my == a.resultsRect.y {
-			relX := mx - a.resSubRect.x
 			// Don't hijack clicks on the 1:Data / 2:Explain / 3:JSON sub-tab pills
-			if relX < 2 || relX > 35 {
+			hitSubTab := false
+			for _, sp := range a.subTabHitSpans {
+				if mx >= sp.startX && mx <= sp.endX {
+					hitSubTab = true
+					break
+				}
+			}
+			if !hitSubTab {
 				a.dragMode = dragEditorResults
 				a.dragOffset = 1
 				return
@@ -1104,9 +1230,12 @@ func (a *App) handleMouse(ev Event) {
 
 	// Click on Timezone badge in top bar
 	if a.tzBadgeRect.contains(mx, my) {
-		a.modal = ModalTimezone
-		a.modalInput = ""
-		a.modalSel = 0
+		if !a.running {
+			a.dragMode = dragNone
+			a.modal = ModalTimezone
+			a.modalInput = ""
+			a.modalSel = 0
+		}
 		return
 	}
 
@@ -1132,11 +1261,13 @@ func (a *App) handleMouse(ev Event) {
 	// Click inside Sidebar
 	if a.showSidebar && a.sidebarRect.contains(mx, my) {
 		a.focus = FocusSidebar
-		relY := my - (a.sidebarRect.y + 1)
-		if relY >= 0 {
+		inX := mx > a.sidebarRect.x && mx < a.sidebarRect.x+a.sidebarRect.w-1
+		inY := my > a.sidebarRect.y && my < a.sidebarRect.y+a.sidebarRect.h-1
+		if inX && inY {
+			relY := my - (a.sidebarRect.y + 1)
 			hasFilter := a.schema.Filtering || a.schema.Filter != ""
 			if tblName, isTbl, ok := a.schema.Click(relY, hasFilter); ok {
-				if isDouble && isTbl {
+				if isDouble && isTbl && !a.running {
 					q := fmt.Sprintf("SELECT * FROM %s LIMIT 500;", quoteIdentIfNeeded(tblName))
 					a.activeTab().Editor.SetText(q)
 					a.startQuery(q, false)
@@ -1152,9 +1283,13 @@ func (a *App) handleMouse(ev Event) {
 	// Click inside SQL Editor
 	if a.editorRect.contains(mx, my) {
 		a.focus = FocusEditor
-		ed := a.activeTab().Editor
-		gutterW := len(fmt.Sprintf("%d", maxInt(len(ed.lines), 9))) + 2
-		ed.Click(mx-(a.editorRect.x+1), my-(a.editorRect.y+1), gutterW)
+		inX := mx > a.editorRect.x && mx < a.editorRect.x+a.editorRect.w-1
+		inY := my > a.editorRect.y && my < a.editorRect.y+a.editorRect.h-1
+		if inX && inY {
+			ed := a.activeTab().Editor
+			_, gutterW := ed.gutterMetrics(a.editorRect.w - 2)
+			ed.Click(mx-(a.editorRect.x+1), my-(a.editorRect.y+1), gutterW)
+		}
 		return
 	}
 
@@ -1162,13 +1297,18 @@ func (a *App) handleMouse(ev Event) {
 	if a.resSubRect.contains(mx, my) {
 		a.focus = FocusResults
 		tab := a.activeTab()
-		relX := mx - a.resSubRect.x
-		if relX >= 2 && relX <= 11 {
-			tab.SubView = SubViewData
-		} else if relX >= 13 && relX <= 24 {
-			tab.SubView = SubViewExplain
-		} else if relX >= 26 && relX <= 35 {
-			a.switchToJSONView(tab)
+		for _, sp := range a.subTabHitSpans {
+			if mx >= sp.startX && mx <= sp.endX {
+				switch sp.sv {
+				case SubViewData:
+					tab.SubView = SubViewData
+				case SubViewExplain:
+					tab.SubView = SubViewExplain
+				case SubViewJSON:
+					a.switchToJSONView(tab)
+				}
+				return
+			}
 		}
 		return
 	}
@@ -1176,8 +1316,10 @@ func (a *App) handleMouse(ev Event) {
 	// Click inside Results Grid
 	if a.resultsRect.contains(mx, my) {
 		a.focus = FocusResults
+		inX := mx > a.resultsRect.x && mx < a.resultsRect.x+a.resultsRect.w-1
+		inY := my > a.resultsRect.y && my < a.resultsRect.y+a.resultsRect.h-1
 		tab := a.activeTab()
-		if tab.SubView == SubViewData {
+		if inX && inY && tab.SubView == SubViewData {
 			isHdr, rIdx, cIdx := tab.Grid.HitTest(mx, my-(a.resultsRect.y+1))
 			if isHdr && cIdx >= 0 {
 				tab.Grid.ToggleSort(cIdx)
@@ -1187,6 +1329,7 @@ func (a *App) handleMouse(ev Event) {
 					tab.Grid.selCol = cIdx
 				}
 				if isDouble {
+					a.dragMode = dragNone
 					a.modal = ModalRowInspect
 					a.modalScroll = 0
 				}
@@ -1218,7 +1361,11 @@ func (a *App) Render() {
 	bodyH := h - 2
 	sideW := 0
 	if a.showSidebar {
-		sideW = minInt(maxInt(a.sidebarW, 18), a.maxSidebarWidth())
+		minSide := 18
+		if w < 48 {
+			minSide = maxInt(10, w/3)
+		}
+		sideW = minInt(maxInt(a.sidebarW, minSide), a.maxSidebarWidth())
 	}
 	rightX := sideW
 	rightW := w - sideW
@@ -1263,11 +1410,12 @@ func (a *App) Render() {
 	default:
 		edRightHint = "F8 Run | i Insert | Alt+↑↓/Drag Resize"
 	}
-	sc.DrawBox(rightX, remY, rightW, edH, "SQL Editor", edRightHint, edBorder, edTitle)
+	sc.DrawBox(rightX, remY, rightW, edH, "SQL Editor", "", edBorder, edTitle)
 	// Vim mode badge right beside the Editor title
+	leftEnd := rightX + 14
 	modeTag := " " + ed.ModeLabel() + " "
 	modeW := utf8.RuneCountInString(modeTag)
-	if rightW > 16+modeW {
+	if rightW > 17+modeW {
 		modeStyle := th.TopBarBadge
 		switch ed.Mode() {
 		case ModeInsert:
@@ -1279,6 +1427,16 @@ func (a *App) Render() {
 			modeStyle = th.TabInactive
 		}
 		sc.DrawText(rightX+15, remY, modeW, modeTag, modeStyle)
+		leftEnd = rightX + 15 + modeW
+	}
+	// Draw right-aligned Editor hint ONLY in remaining space after the mode badge (zero overlap!)
+	if edRightHint != "" {
+		rh := " " + edRightHint + " "
+		rhLen := utf8.RuneCountInString(rh)
+		availRight := (rightX + rightW - 2) - (leftEnd + 2)
+		if availRight > 0 && rhLen <= availRight {
+			sc.DrawText(rightX+rightW-2-rhLen, remY, rhLen, rh, edBorder)
+		}
 	}
 	// Bottom border: active in-buffer search prompt or pending Vim operator/count, plus drag grip
 	if ed.IsSearching() {
@@ -1323,9 +1481,10 @@ func (a *App) renderTopBar(sc *Screen, w int) {
 	x += sc.DrawText(x, 0, 12, " sandb TUI ", th.TopBarBadge)
 	x += sc.DrawText(x, 0, 1, " ", th.TopBar)
 
+	dbRunes := []rune(a.dbPath)
 	dbLabel := a.dbPath
-	if len(dbLabel) > 28 {
-		dbLabel = "…" + dbLabel[len(dbLabel)-27:]
+	if len(dbRunes) > 28 {
+		dbLabel = "…" + string(dbRunes[len(dbRunes)-27:])
 	}
 	x += sc.DrawText(x, 0, 32, dbLabel, th.TopBar)
 
@@ -1349,9 +1508,9 @@ func (a *App) renderTopBar(sc *Screen, w int) {
 		a.tzBadgeRect = rect{}
 	}
 
-	if a.sess.InTx() {
+	if a.inTx {
 		txTag := " TX ACTIVE "
-		if a.sess.TxReadOnly() {
+		if a.txReadOnly {
 			txTag = " TX READ ONLY "
 		}
 		txLen := len(txTag)
@@ -1411,9 +1570,10 @@ func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
 	} else if a.running {
 		rightStatus = fmt.Sprintf("%c Running...", spinnerFrames[a.runSpinner])
 	}
-	sc.DrawBox(x, y, w, h, "", rightStatus, resBorder, resTitle)
+	sc.DrawBox(x, y, w, h, "", "", resBorder, resTitle)
 
-	// Sub-tab pills embedded in the top border of Results pane
+	// Sub-tab pills embedded in the top border of Results pane (tracked dynamically for exact click hit-testing)
+	a.subTabHitSpans = a.subTabHitSpans[:0]
 	subTabs := []struct {
 		sv    SubView
 		label string
@@ -1431,7 +1591,21 @@ func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
 		l := utf8.RuneCountInString(stItem.label)
 		if cx+l < x+w-2 {
 			sc.DrawText(cx, y, l, stItem.label, st)
+			a.subTabHitSpans = append(a.subTabHitSpans, subTabHitSpan{sv: stItem.sv, startX: cx, endX: cx + l - 1})
 			cx += l + 1
+		}
+	}
+	// Draw right-aligned status strictly to the right of the sub-tab pills (no overlap!)
+	if rightStatus != "" {
+		availRight := (x + w - 2) - (cx + 1)
+		if availRight > 3 {
+			rh := " " + rightStatus + " "
+			rhLen := utf8.RuneCountInString(rh)
+			if rhLen <= availRight {
+				sc.DrawText(x+w-2-rhLen, y, rhLen, rh, resBorder)
+			} else {
+				sc.DrawTextEllipsis(cx+1, y, availRight, rh, resBorder)
+			}
 		}
 	}
 
@@ -1539,13 +1713,15 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 
 	cx := 1
 	for _, h := range hints {
-		need := len(h.k) + len(h.d) + 3
+		kLen := utf8.RuneCountInString(h.k)
+		dLen := utf8.RuneCountInString(h.d)
+		need := kLen + dLen + 3
 		if cx+need >= w {
 			break
 		}
-		cx += sc.DrawText(cx, y, len(h.k), h.k, th.KeyCap)
+		cx += sc.DrawText(cx, y, kLen, h.k, th.KeyCap)
 		cx += sc.DrawText(cx, y, 1, ":", th.BottomBar)
-		cx += sc.DrawText(cx, y, len(h.d), h.d, th.KeyDesc)
+		cx += sc.DrawText(cx, y, dLen, h.d, th.KeyDesc)
 		cx += sc.DrawText(cx, y, 2, "  ", th.BottomBar)
 	}
 }

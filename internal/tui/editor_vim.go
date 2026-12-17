@@ -99,15 +99,23 @@ func (e *SQLEditor) clampNormalCol() {
 	}
 }
 
+func parseClampedCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v > 10000 {
+		return 10000
+	}
+	if v < 0 {
+		return 1
+	}
+	return v
+}
+
 func (e *SQLEditor) effectiveCount() (int, bool) {
-	c1 := 0
-	if e.countBuf != "" {
-		c1, _ = strconv.Atoi(e.countBuf)
-	}
-	c2 := 0
-	if e.opCountBuf != "" {
-		c2, _ = strconv.Atoi(e.opCountBuf)
-	}
+	c1 := parseClampedCount(e.countBuf)
+	c2 := parseClampedCount(e.opCountBuf)
 	if c1 == 0 && c2 == 0 {
 		return 1, false
 	}
@@ -117,7 +125,14 @@ func (e *SQLEditor) effectiveCount() (int, bool) {
 	if c2 == 0 {
 		c2 = 1
 	}
+	// Avoid int overflow when multiplying c1 * c2 (both <= 10000)
+	if c1 > 10000/c2 {
+		return 10000, true
+	}
 	total := c1 * c2
+	if total < 1 {
+		total = 1
+	}
 	if total > 10000 {
 		total = 10000
 	}
@@ -194,31 +209,96 @@ func (e *SQLEditor) handleSearchKey(ev Event) {
 	}
 }
 
+func lowerRunes(in []rune) []rune {
+	out := make([]rune, len(in))
+	for i, r := range in {
+		out[i] = unicode.ToLower(r)
+	}
+	return out
+}
+
+func indexRunes(haystack, needle []rune) int {
+	nLen := len(needle)
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > len(haystack) {
+		return -1
+	}
+	first := needle[0]
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		if haystack[i] != first {
+			continue
+		}
+		match := true
+		for j := 1; j < nLen; j++ {
+			if haystack[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastIndexRunes(haystack, needle []rune) int {
+	nLen := len(needle)
+	if nLen == 0 {
+		return len(haystack)
+	}
+	if nLen > len(haystack) {
+		return -1
+	}
+	first := needle[0]
+	for i := len(haystack) - nLen; i >= 0; i-- {
+		if haystack[i] != first {
+			continue
+		}
+		match := true
+		for j := 1; j < nLen; j++ {
+			if haystack[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 func (e *SQLEditor) jumpSearch(backward, includeCurrent bool) bool {
 	if e.searchPattern == "" {
 		return false
 	}
-	needle := strings.ToLower(e.searchPattern)
+	needle := lowerRunes([]rune(e.searchPattern))
 	nLines := len(e.lines)
 
 	if !backward {
 		for offset := 0; offset <= nLines; offset++ {
 			r := (e.row + offset) % nLines
-			lower := strings.ToLower(string(e.lines[r]))
-			startByte := 0
+			lower := lowerRunes(e.lines[r])
+			startCol := 0
 			if offset == 0 {
-				startCol := e.col + 1
+				startCol = e.col + 1
 				if includeCurrent {
 					startCol = e.col
 				}
-				if startCol > len(e.lines[r]) {
+				if startCol < 0 {
+					startCol = 0
+				}
+				if startCol > len(lower) {
 					continue
 				}
-				startByte = len(string(e.lines[r][:startCol]))
 			}
-			if idx := strings.Index(lower[startByte:], needle); idx >= 0 {
+			if idx := indexRunes(lower[startCol:], needle); idx >= 0 {
 				e.row = r
-				e.col = len([]rune(lower[:startByte+idx]))
+				e.col = startCol + idx
 				e.clampNormalCol()
 				return true
 			}
@@ -229,24 +309,23 @@ func (e *SQLEditor) jumpSearch(backward, includeCurrent bool) bool {
 	// Backward search
 	for offset := 0; offset <= nLines; offset++ {
 		r := (e.row - offset + nLines) % nLines
-		lower := strings.ToLower(string(e.lines[r]))
-		limitByte := len(lower)
+		lower := lowerRunes(e.lines[r])
+		limCol := len(lower)
 		if offset == 0 {
-			limCol := e.col
-			if includeCurrent && e.col < len(e.lines[r]) {
+			limCol = e.col
+			if includeCurrent && e.col < len(lower) {
 				limCol = e.col + 1
 			}
 			if limCol <= 0 {
 				continue
 			}
-			if limCol > len(e.lines[r]) {
-				limCol = len(e.lines[r])
+			if limCol > len(lower) {
+				limCol = len(lower)
 			}
-			limitByte = len(string(e.lines[r][:limCol]))
 		}
-		if idx := strings.LastIndex(lower[:limitByte], needle); idx >= 0 {
+		if idx := lastIndexRunes(lower[:limCol], needle); idx >= 0 {
 			e.row = r
-			e.col = len([]rune(lower[:idx]))
+			e.col = idx
 			e.clampNormalCol()
 			return true
 		}
@@ -462,7 +541,7 @@ func (e *SQLEditor) handleNormalKey(ev Event, tables []TableMeta) {
 			case 'e':
 				dest := e.motionWordEndBack(count, false)
 				if op != 0 {
-					if e.applyOperatorMotion(op, dest, false, false) {
+					if e.applyOperatorMotion(op, dest, true, false) {
 						if op == 'c' {
 							finishInsertEnter()
 						} else if op != 'y' {
@@ -619,17 +698,25 @@ func (e *SQLEditor) handleNormalKey(ev Event, tables []TableMeta) {
 	// Numeric count prefix accumulation (note: '0' is line-start motion if no count digits yet!)
 	if r >= '1' && r <= '9' {
 		if e.pendingOp != 0 {
-			e.opCountBuf += string(r)
+			if len(e.opCountBuf) < 5 {
+				e.opCountBuf += string(r)
+			}
 		} else {
-			e.countBuf += string(r)
+			if len(e.countBuf) < 5 {
+				e.countBuf += string(r)
+			}
 		}
 		return
 	}
 	if r == '0' && ((e.pendingOp == 0 && e.countBuf != "") || (e.pendingOp != 0 && e.opCountBuf != "")) {
 		if e.pendingOp != 0 {
-			e.opCountBuf += "0"
+			if len(e.opCountBuf) < 5 {
+				e.opCountBuf += "0"
+			}
 		} else {
-			e.countBuf += "0"
+			if len(e.countBuf) < 5 {
+				e.countBuf += "0"
+			}
 		}
 		return
 	}
@@ -909,8 +996,12 @@ func (e *SQLEditor) handleNormalKey(ev Event, tables []TableMeta) {
 // --- Visual & Visual-Line Mode ---
 
 func (e *SQLEditor) visualBounds() (editorPos, editorPos) {
-	a := editorPos{row: e.visAnchorRow, col: e.visAnchorCol}
-	b := editorPos{row: e.row, col: e.col}
+	aRow := minInt(maxInt(e.visAnchorRow, 0), len(e.lines)-1)
+	aCol := minInt(maxInt(e.visAnchorCol, 0), len(e.lines[aRow]))
+	bRow := minInt(maxInt(e.row, 0), len(e.lines)-1)
+	bCol := minInt(maxInt(e.col, 0), len(e.lines[bRow]))
+	a := editorPos{row: aRow, col: aCol}
+	b := editorPos{row: bRow, col: bCol}
 	if posLess(b, a) {
 		a, b = b, a
 	}
@@ -976,7 +1067,7 @@ func (e *SQLEditor) handleVisualKey(ev Event) {
 			}
 		case 'i', 'a':
 			if ev.Key == KeyRune {
-				if s, endExcl, ok := e.findTextObject(sub == 'a', ev.Rune); ok {
+				if s, endExcl, ok := e.findTextObject(sub == 'a', ev.Rune); ok && posLess(s, endExcl) {
 					e.mode = ModeVisual
 					e.visAnchorRow, e.visAnchorCol = s.row, s.col
 					// Convert exclusive end to inclusive visual cursor position
@@ -1039,7 +1130,9 @@ func (e *SQLEditor) handleVisualKey(ev Event) {
 
 	// Count prefix in Visual mode
 	if (r >= '1' && r <= '9') || (r == '0' && e.countBuf != "") {
-		e.countBuf += string(r)
+		if len(e.countBuf) < 5 {
+			e.countBuf += string(r)
+		}
 		return
 	}
 	count, hasCount := e.effectiveCount()
@@ -1104,14 +1197,52 @@ func (e *SQLEditor) handleVisualKey(ev Event) {
 		case '~', 'u', 'U':
 			e.transformCaseVisual(s, end, isLine, r)
 		case 'p':
-			savedReg, savedLine := e.regText, e.regLinewise
-			if isLine {
-				e.applyLinewiseOp('d', s.row, end.row)
-			} else {
-				e.applyOperatorRange('d', s, e.inclusiveToExclusive(end), false)
+			if e.regText == "" {
+				return
 			}
-			e.regText, e.regLinewise = savedReg, savedLine
-			e.putRegister(true, 1)
+			e.pushUndo()
+			putText := e.regText
+			if isLine {
+				// Replace lines [s.row..end.row] in place, updating register to replaced lines
+				r1 := maxInt(0, s.row)
+				r2 := minInt(len(e.lines)-1, end.row)
+				delParts := make([]string, r2-r1+1)
+				for i := r1; i <= r2; i++ {
+					delParts[i-r1] = string(e.lines[i])
+				}
+				e.regText = strings.Join(delParts, "\n")
+				e.regLinewise = true
+
+				rawIns := strings.Split(putText, "\n")
+				insLines := make([][]rune, len(rawIns))
+				for i, ln := range rawIns {
+					insLines[i] = []rune(ln)
+				}
+				next := make([][]rune, 0, len(e.lines)-(r2-r1+1)+len(insLines))
+				next = append(next, e.lines[:r1]...)
+				next = append(next, insLines...)
+				next = append(next, e.lines[r2+1:]...)
+				e.lines = next
+				e.row = r1
+				e.col = firstNonSpace(e.lines[e.row])
+				e.clampNormalCol()
+			} else {
+				// Replace characterwise selection [s..end] in place without backward EOL clamp drift
+				endExcl := e.inclusiveToExclusive(end)
+				deleted := e.extractRange(s, endExcl)
+				e.deleteRangeNoUndo(s, endExcl)
+				e.row, e.col = s.row, s.col
+				prevGrp := e.inInsertGrp
+				e.inInsertGrp = true
+				e.InsertText(putText)
+				e.inInsertGrp = prevGrp
+				if e.col > 0 {
+					e.col--
+				}
+				e.clampNormalCol()
+				e.regText = deleted
+				e.regLinewise = false
+			}
 		}
 		return
 
@@ -1775,7 +1906,11 @@ func (e *SQLEditor) applyOperatorMotion(op rune, dest editorPos, inclusive, line
 	var s, endExcl editorPos
 	if posLess(dest, cur) {
 		s = dest
-		endExcl = cur
+		if inclusive {
+			endExcl = e.inclusiveToExclusive(cur)
+		} else {
+			endExcl = cur
+		}
 	} else {
 		s = cur
 		if inclusive {
@@ -2135,12 +2270,20 @@ func (e *SQLEditor) joinLines(count int) {
 }
 
 func (e *SQLEditor) putRegister(before bool, count int) {
-	if e.regText == "" {
+	if e.regText == "" || count <= 0 {
 		return
+	}
+	const maxPutBytes = 512 * 1024
+	const maxPutLines = 5000
+	if len(e.regText) > 0 && count > maxPutBytes/len(e.regText) {
+		count = maxInt(1, maxPutBytes/len(e.regText))
 	}
 	e.pushUndo()
 	if e.regLinewise {
 		raw := strings.Split(e.regText, "\n")
+		if len(raw) > 0 && count > maxPutLines/len(raw) {
+			count = maxInt(1, maxPutLines/len(raw))
+		}
 		ins := make([][]rune, 0, len(raw)*count)
 		for c := 0; c < count; c++ {
 			for _, ln := range raw {
