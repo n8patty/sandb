@@ -409,6 +409,13 @@ func shortTypeName(dt string) string {
 }
 
 func quoteIdentIfNeeded(name string) string {
+	if dot := strings.IndexByte(name, '.'); dot >= 0 {
+		return quoteSingleIdent(name[:dot]) + "." + quoteSingleIdent(name[dot+1:])
+	}
+	return quoteSingleIdent(name)
+}
+
+func quoteSingleIdent(name string) string {
 	for _, r := range name {
 		if !isWordRune(r) {
 			return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`

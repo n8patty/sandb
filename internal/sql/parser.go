@@ -102,6 +102,22 @@ func (p *parser) expectIdent() (string, error) {
 	return "", p.errorf("expected identifier, got %q", p.cur.Text)
 }
 
+func (p *parser) parseTableName() (string, error) {
+	first, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	if p.cur.Kind == TokDot {
+		p.advance()
+		second, err := p.expectIdent()
+		if err != nil {
+			return "", err
+		}
+		return first + "." + second, nil
+	}
+	return first, nil
+}
+
 func (p *parser) errorf(format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	return fmt.Errorf("sql syntax error at line %d, col %d: %s", p.cur.Line, p.cur.Col, msg)
@@ -164,7 +180,11 @@ func (p *parser) parseStmt() (Stmt, error) {
 		p.advance()
 		var tbl string
 		if p.cur.Kind == TokIdent {
-			tbl = p.advance().Text
+			var err error
+			tbl, err = p.parseTableName()
+			if err != nil {
+				return nil, err
+			}
 		}
 		return &AnalyzeStmt{TableName: tbl}, nil
 	case KwVACUUM:
@@ -185,7 +205,7 @@ func (p *parser) parseStmt() (Stmt, error) {
 			if p.cur.Kind == KwFROM || p.cur.Kind == KwON {
 				p.advance()
 				var err error
-				tbl, err = p.expectIdent()
+				tbl, err = p.parseTableName()
 				if err != nil {
 					return nil, err
 				}
@@ -198,7 +218,7 @@ func (p *parser) parseStmt() (Stmt, error) {
 			if p.cur.Kind == KwFROM || p.cur.Kind == KwON {
 				p.advance()
 				var err error
-				tbl, err = p.expectIdent()
+				tbl, err = p.parseTableName()
 				if err != nil {
 					return nil, err
 				}
@@ -208,6 +228,10 @@ func (p *parser) parseStmt() (Stmt, error) {
 		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTIONS") {
 			p.advance()
 			return &ShowFunctionsStmt{}, nil
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SCHEMAS") {
+			p.advance()
+			return &ShowSchemasStmt{}, nil
 		}
 		if p.cur.Kind == KwTRANSACTION {
 			p.advance()
@@ -238,7 +262,7 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return p.parseSetStmt()
 	case KwDESCRIBE:
 		p.advance()
-		tbl, err := p.expectIdent()
+		tbl, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -464,7 +488,7 @@ func (p *parser) parseCopyStmt() (*CopyStmt, error) {
 		}
 		stmt.Query = q
 	} else {
-		tbl, err := p.expectIdent()
+		tbl, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -621,6 +645,32 @@ func (p *parser) parseCreateStmt() (Stmt, error) {
 		}
 		unique = true
 		p.advance()
+	}
+	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SCHEMA") {
+		if orReplace {
+			return nil, p.errorf("OR REPLACE cannot precede SCHEMA")
+		}
+		if unique {
+			return nil, p.errorf("UNIQUE cannot precede SCHEMA")
+		}
+		p.advance() // SCHEMA
+		stmt := &CreateSchemaStmt{}
+		if p.cur.Kind == KwIF {
+			p.advance()
+			if _, err := p.expect(KwNOT); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(KwEXISTS); err != nil {
+				return nil, err
+			}
+			stmt.IfNotExists = true
+		}
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = name
+		return stmt, nil
 	}
 	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTION") {
 		if unique {
@@ -943,7 +993,7 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 		}
 		stmt.IfNotExists = true
 	}
-	name, err := p.expectIdent()
+	name, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1047,7 +1097,7 @@ func (p *parser) parseReferencesClause(name string, cols []string) (ForeignKeySp
 	if _, err := p.expect(KwREFERENCES); err != nil {
 		return ForeignKeySpec{}, err
 	}
-	refTable, err := p.expectIdent()
+	refTable, err := p.parseTableName()
 	if err != nil {
 		return ForeignKeySpec{}, err
 	}
@@ -1341,7 +1391,7 @@ func (p *parser) parseCreateIndex(unique bool) (*CreateIndexStmt, error) {
 	if _, err := p.expect(KwON); err != nil {
 		return nil, err
 	}
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1387,7 +1437,7 @@ func (p *parser) parseDropStmt() (Stmt, error) {
 			}
 			ifExists = true
 		}
-		name, err := p.expectIdent()
+		name, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -1418,12 +1468,37 @@ func (p *parser) parseDropStmt() (Stmt, error) {
 		// Optional "ON table"
 		if p.cur.Kind == KwON {
 			p.advance()
-			if _, err := p.expectIdent(); err != nil {
+			if _, err := p.parseTableName(); err != nil {
 				return nil, err
 			}
 		}
 		return &DropIndexStmt{Name: name, IfExists: ifExists}, nil
 	default:
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "SCHEMA") {
+			p.advance() // SCHEMA
+			ifExists := false
+			if p.cur.Kind == KwIF {
+				p.advance()
+				if _, err := p.expect(KwEXISTS); err != nil {
+					return nil, err
+				}
+				ifExists = true
+			}
+			name, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			cascade := false
+			if p.cur.Kind == TokIdent {
+				if strings.EqualFold(p.cur.Text, "CASCADE") {
+					cascade = true
+					p.advance()
+				} else if strings.EqualFold(p.cur.Text, "RESTRICT") {
+					p.advance()
+				}
+			}
+			return &DropSchemaStmt{Name: name, IfExists: ifExists, Cascade: cascade}, nil
+		}
 		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "FUNCTION") {
 			p.advance() // FUNCTION
 			ifExists := false
@@ -1462,7 +1537,7 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 	if _, err := p.expect(KwTABLE); err != nil {
 		return nil, err
 	}
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1552,7 +1627,7 @@ func (p *parser) parseAlterTableStmt() (*AlterTableStmt, error) {
 		if _, err := p.expect(KwTO); err != nil {
 			return nil, err
 		}
-		newName, err := p.expectIdent()
+		newName, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -1571,11 +1646,19 @@ func (p *parser) parseInsertStmt() (*InsertStmt, error) {
 	if _, err := p.expect(KwINTO); err != nil {
 		return nil, err
 	}
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
 	stmt := &InsertStmt{TableName: tblName}
+	if p.cur.Kind == KwAS {
+		p.advance()
+		alias, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Alias = alias
+	}
 	if p.cur.Kind == TokLParen {
 		cols, err := p.parseIdentList()
 		if err != nil {
@@ -1623,6 +1706,15 @@ func (p *parser) parseInsertStmt() (*InsertStmt, error) {
 		return nil, p.errorf("expected VALUES or SELECT in INSERT, got %q", p.cur.Text)
 	}
 
+	// Optional PostgreSQL-style ON CONFLICT (...) DO NOTHING | DO UPDATE SET ... [WHERE ...]
+	if p.cur.Kind == KwON && p.peek.Kind == TokIdent && strings.EqualFold(p.peek.Text, "CONFLICT") {
+		oc, err := p.parseOnConflictClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.OnConflict = oc
+	}
+
 	if p.cur.Kind == KwRETURNING {
 		p.advance()
 		items, err := p.parseSelectItems()
@@ -1634,9 +1726,71 @@ func (p *parser) parseInsertStmt() (*InsertStmt, error) {
 	return stmt, nil
 }
 
+func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
+	p.advance() // ON
+	p.advance() // CONFLICT
+	oc := &OnConflictClause{}
+	if p.cur.Kind == TokLParen {
+		cols, err := p.parseIdentList()
+		if err != nil {
+			return nil, err
+		}
+		oc.TargetColumns = cols
+	}
+	if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Text, "DO") {
+		return nil, p.errorf("expected DO in ON CONFLICT clause, got %q", p.cur.Text)
+	}
+	p.advance() // DO
+
+	if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Text, "NOTHING") {
+		p.advance()
+		oc.Action = OnConflictDoNothing
+		return oc, nil
+	}
+	if p.cur.Kind == KwUPDATE {
+		p.advance() // UPDATE
+		if len(oc.TargetColumns) == 0 {
+			return nil, p.errorf("ON CONFLICT DO UPDATE requires conflict target columns")
+		}
+		if _, err := p.expect(KwSET); err != nil {
+			return nil, err
+		}
+		for {
+			col, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokEq); err != nil {
+				return nil, err
+			}
+			val, err := p.parseExpr(precLowest)
+			if err != nil {
+				return nil, err
+			}
+			oc.Assignments = append(oc.Assignments, UpdateAssign{Column: col, Value: val})
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if p.cur.Kind == KwWHERE {
+			p.advance()
+			w, err := p.parseExpr(precLowest)
+			if err != nil {
+				return nil, err
+			}
+			oc.Where = w
+		}
+		oc.Action = OnConflictDoUpdate
+		return oc, nil
+	}
+	return nil, p.errorf("expected NOTHING or UPDATE after ON CONFLICT ... DO, got %q", p.cur.Text)
+}
+
 func (p *parser) parseUpdateStmt() (*UpdateStmt, error) {
 	p.advance() // UPDATE
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1694,7 +1848,7 @@ func (p *parser) parseDeleteStmt() (*DeleteStmt, error) {
 	if _, err := p.expect(KwFROM); err != nil {
 		return nil, err
 	}
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1908,15 +2062,40 @@ func (p *parser) parseSelectItems() ([]SelectItem, error) {
 				if err != nil {
 					return nil, err
 				}
-				// Re-enter expression parsing with IdentExpr as the left prefix!
-				expr, err := p.parseExprContinuing(&IdentExpr{Table: savedName, Name: colName}, precLowest)
-				if err != nil {
-					return nil, err
-				}
-				item.Expr = expr
-				item.Alias, err = p.parseOptionalAlias()
-				if err != nil {
-					return nil, err
+				if p.cur.Kind == TokDot {
+					// 3-part schema.table.* OR schema.table.col
+					p.advance() // consume second '.'
+					qualTable := savedName + "." + colName
+					if p.cur.Kind == TokStar {
+						p.advance()
+						item.Star = true
+						item.StarTable = qualTable
+					} else {
+						col2, err := p.expectIdent()
+						if err != nil {
+							return nil, err
+						}
+						expr, err := p.parseExprContinuing(&IdentExpr{Table: qualTable, Name: col2}, precLowest)
+						if err != nil {
+							return nil, err
+						}
+						item.Expr = expr
+						item.Alias, err = p.parseOptionalAlias()
+						if err != nil {
+							return nil, err
+						}
+					}
+				} else {
+					// Re-enter expression parsing with IdentExpr as the left prefix!
+					expr, err := p.parseExprContinuing(&IdentExpr{Table: savedName, Name: colName}, precLowest)
+					if err != nil {
+						return nil, err
+					}
+					item.Expr = expr
+					item.Alias, err = p.parseOptionalAlias()
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 		} else {
@@ -2073,7 +2252,7 @@ func (p *parser) parseTableFactor() (TableRef, error) {
 		return inner, nil
 	}
 
-	name, err := p.expectIdent()
+	name, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2265,10 +2444,22 @@ func (p *parser) parseExprContinuing(left Expr, minPrec int) (Expr, error) {
 				not = true
 				p.advance()
 			}
-			if _, err := p.expect(KwNULL); err != nil {
-				return nil, err
+			if p.cur.Kind == KwDISTINCT {
+				p.advance()
+				if _, err := p.expect(KwFROM); err != nil {
+					return nil, err
+				}
+				right, err := p.parseExpr(precCompare + 1)
+				if err != nil {
+					return nil, err
+				}
+				left = &IsDistinctExpr{Left: left, Right: right, Not: not}
+			} else {
+				if _, err := p.expect(KwNULL); err != nil {
+					return nil, err
+				}
+				left = &IsNullExpr{Expr: left, Not: not}
 			}
-			left = &IsNullExpr{Expr: left, Not: not}
 
 		case KwIN, KwBETWEEN, KwLIKE, KwILIKE:
 			var err error
@@ -2514,6 +2705,21 @@ func (p *parser) parsePrefix() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if p.cur.Kind == TokComma {
+			elems := []Expr{inner}
+			for p.cur.Kind == TokComma {
+				p.advance()
+				next, err := p.parseExpr(precLowest)
+				if err != nil {
+					return nil, err
+				}
+				elems = append(elems, next)
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+			return &RowExpr{Elems: elems}, nil
+		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
@@ -2526,6 +2732,30 @@ func (p *parser) parsePrefix() (Expr, error) {
 	// Identifier or Function call (also allow LEFT/RIGHT as string functions when followed by '(')
 	if tok.Kind == TokIdent || ((tok.Kind == KwLEFT || tok.Kind == KwRIGHT) && p.peek.Kind == TokLParen) ||
 		tok.Kind == KwKEY || tok.Kind == KwFIRST || tok.Kind == KwLAST || tok.Kind == KwOFFSET {
+		// PostgreSQL ROW(e1, e2, ...) tuple constructor
+		if tok.Kind == TokIdent && strings.EqualFold(tok.Text, "ROW") && p.peek.Kind == TokLParen {
+			p.advance() // ROW
+			p.advance() // (
+			var elems []Expr
+			if p.cur.Kind != TokRParen {
+				for {
+					e, err := p.parseExpr(precLowest)
+					if err != nil {
+						return nil, err
+					}
+					elems = append(elems, e)
+					if p.cur.Kind == TokComma {
+						p.advance()
+						continue
+					}
+					break
+				}
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+			return &RowExpr{Elems: elems}, nil
+		}
 		// SQL EXTRACT(field FROM expr)
 		if tok.Kind == TokIdent && strings.EqualFold(tok.Text, "EXTRACT") && p.peek.Kind == TokLParen {
 			return p.parseExtractExpr()
@@ -2574,6 +2804,15 @@ func (p *parser) parsePrefix() (Expr, error) {
 			col, err := p.expectIdent()
 			if err != nil {
 				return nil, err
+			}
+			if p.cur.Kind == TokDot {
+				// 3-part schema.table.column qualification
+				p.advance()
+				col2, err := p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+				return &IdentExpr{Table: name + "." + col, Name: col2}, nil
 			}
 			return &IdentExpr{Table: name, Name: col}, nil
 		}

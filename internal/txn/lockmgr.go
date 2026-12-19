@@ -16,10 +16,11 @@ const (
 	lockShardMask  = lockShardCount - 1
 )
 
-// LockKey identifies a single logical row in a table.
+// LockKey identifies a single logical row in a table or a UNIQUE index key.
 type LockKey struct {
 	TableID uint32
 	Key     string
+	IsIndex bool
 }
 
 type lockEntry struct {
@@ -56,6 +57,9 @@ func (lm *LockManager) shardFor(lk LockKey) *lockShard {
 	h = (h ^ ((lk.TableID >> 8) & 0xff)) * prime32
 	h = (h ^ ((lk.TableID >> 16) & 0xff)) * prime32
 	h = (h ^ ((lk.TableID >> 24) & 0xff)) * prime32
+	if lk.IsIndex {
+		h = (h ^ 1) * prime32
+	}
 	for i := 0; i < len(lk.Key); i++ {
 		h = (h ^ uint32(lk.Key[i])) * prime32
 	}
@@ -65,7 +69,12 @@ func (lm *LockManager) shardFor(lk LockKey) *lockShard {
 // Acquire acquires an exclusive write lock on (tableID, key) for txID.
 // Re-entrant for the same txID. Waits up to timeout if another transaction holds the lock.
 func (lm *LockManager) Acquire(txID uint64, tableID uint32, key []byte, timeout time.Duration) (LockKey, bool, error) {
-	lk := LockKey{TableID: tableID, Key: string(key)}
+	return lm.AcquireKey(txID, LockKey{TableID: tableID, Key: string(key)}, timeout)
+}
+
+// AcquireKey acquires an exclusive write lock on lk for txID.
+// Re-entrant for the same txID. Waits up to timeout if another transaction holds the lock.
+func (lm *LockManager) AcquireKey(txID uint64, lk LockKey, timeout time.Duration) (LockKey, bool, error) {
 	sh := lm.shardFor(lk)
 
 	var deadline time.Time

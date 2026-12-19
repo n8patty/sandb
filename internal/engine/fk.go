@@ -100,7 +100,7 @@ func (e *Engine) buildAndValidateFK(childTD *catalog.TableDef, spec sql.ForeignK
 	}
 
 	var refTD *catalog.TableDef
-	if strings.EqualFold(spec.RefTable, childTD.Name) {
+	if catalog.TableKey(spec.RefTable) == catalog.TableKey(childTD.Name) {
 		refTD = childTD
 	} else {
 		var ok bool

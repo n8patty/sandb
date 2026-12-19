@@ -92,6 +92,33 @@ func (e *BoundIsNull) String() string {
 	return fmt.Sprintf("(%s IS NULL)", e.Expr)
 }
 
+type BoundIsDistinct struct {
+	Left  BoundExpr
+	Right BoundExpr
+	Not   bool
+}
+
+func (*BoundIsDistinct) boundExprNode() {}
+func (e *BoundIsDistinct) String() string {
+	if e.Not {
+		return fmt.Sprintf("(%s IS NOT DISTINCT FROM %s)", e.Left, e.Right)
+	}
+	return fmt.Sprintf("(%s IS DISTINCT FROM %s)", e.Left, e.Right)
+}
+
+type BoundRow struct {
+	Elems []BoundExpr
+}
+
+func (*BoundRow) boundExprNode() {}
+func (e *BoundRow) String() string {
+	parts := make([]string, len(e.Elems))
+	for i, el := range e.Elems {
+		parts[i] = el.String()
+	}
+	return "ROW(" + strings.Join(parts, ", ") + ")"
+}
+
 type BoundInList struct {
 	Expr BoundExpr
 	Not  bool
@@ -330,6 +357,14 @@ func containsOuterRef(e BoundExpr) bool {
 		return containsOuterRef(x.Left) || containsOuterRef(x.Right)
 	case *BoundIsNull:
 		return containsOuterRef(x.Expr)
+	case *BoundIsDistinct:
+		return containsOuterRef(x.Left) || containsOuterRef(x.Right)
+	case *BoundRow:
+		for _, el := range x.Elems {
+			if containsOuterRef(el) {
+				return true
+			}
+		}
 	case *BoundInList:
 		if containsOuterRef(x.Expr) {
 			return true

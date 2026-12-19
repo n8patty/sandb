@@ -3,7 +3,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -666,6 +668,16 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 			Rows:    []types.Row{{types.TextValue(iso.String())}},
 		}, nil
 
+	case *sql.CreateSchemaStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
+		return e.execCreateSchema(s)
+	case *sql.DropSchemaStmt:
+		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
+			return nil, txn.ErrReadOnlyTx
+		}
+		return e.execDropSchema(s)
 	case *sql.CreateTableStmt:
 		if sess != nil && sess.InTx() && sess.tx.ReadOnly {
 			return nil, txn.ErrReadOnlyTx
@@ -734,6 +746,11 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 
 	case *sql.InsertStmt:
 		loc := e.effectiveLocation(sess)
+		if s.OnConflict != nil && (sess == nil || !sess.InTx()) {
+			return e.runUpsertAutoCommit(func(tx *txn.Tx) (*Result, error) {
+				return e.execInsert(ctx, tx, s, params, loc)
+			})
+		}
 		return e.runWriteTx(sess, func(tx *txn.Tx) (*Result, error) {
 			return e.execInsert(ctx, tx, s, params, loc)
 		})
@@ -768,6 +785,15 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 			return nil, err
 		}
 		return &Result{Message: "CHECKPOINT"}, nil
+
+	case *sql.ShowSchemasStmt:
+		schemas := e.cat.ListSchemas()
+		sort.Strings(schemas)
+		rows := make([]types.Row, len(schemas))
+		for i, sc := range schemas {
+			rows[i] = types.Row{types.TextValue(sc)}
+		}
+		return &Result{Columns: []string{"schema_name"}, Rows: rows}, nil
 
 	case *sql.ShowTablesStmt:
 		tables := e.cat.ListTables()
@@ -816,7 +842,7 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		tables := e.cat.ListTables()
 		sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
 		for _, td := range tables {
-			if s.TableName != "" && !strings.EqualFold(td.Name, s.TableName) {
+			if s.TableName != "" && catalog.TableKey(td.Name) != catalog.TableKey(s.TableName) {
 				continue
 			}
 			for _, idx := range td.Indexes {
@@ -835,7 +861,7 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		tables := e.cat.ListTables()
 		sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
 		for _, td := range tables {
-			if s.TableName != "" && !strings.EqualFold(td.Name, s.TableName) {
+			if s.TableName != "" && catalog.TableKey(td.Name) != catalog.TableKey(s.TableName) {
 				continue
 			}
 			if !td.HasImplicitRowID && len(td.PKCols) > 0 {
@@ -963,6 +989,41 @@ func (e *Engine) runWriteTx(sess *Session, fn func(tx *txn.Tx) (*Result, error))
 		return nil, err
 	}
 	return res, nil
+}
+
+// runUpsertAutoCommit executes an auto-commit INSERT ... ON CONFLICT statement in READ COMMITTED
+// isolation with automatic retry on transient Wait-Die / write-conflict races so concurrent
+// callers serialize cleanly without lost updates or spurious conflict errors.
+func (e *Engine) runUpsertAutoCommit(fn func(tx *txn.Tx) (*Result, error)) (*Result, error) {
+	const maxAttempts = 128
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		tx := e.BeginTxWithOptions(false, txn.IsolationReadCommitted)
+		res, err := fn(tx)
+		if err == nil {
+			if cerr := e.CommitTx(tx); cerr == nil {
+				return res, nil
+			} else {
+				err = cerr
+			}
+		} else {
+			_ = e.RollbackTx(tx)
+		}
+		if errors.Is(err, txn.ErrWriteConflict) {
+			lastErr = err
+			runtime.Gosched()
+			if attempt >= 4 {
+				d := time.Duration(attempt) * 100 * time.Microsecond
+				if d > 2*time.Millisecond {
+					d = 2 * time.Millisecond
+				}
+				time.Sleep(d)
+			}
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
 }
 
 func (e *Engine) execExplain(ctx context.Context, sess *Session, stmt *sql.ExplainStmt, params []types.Value) (*Result, error) {

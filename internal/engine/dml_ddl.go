@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,19 +30,78 @@ type Result struct {
 
 // --- DDL Execution ---
 
+func (e *Engine) execCreateSchema(stmt *sql.CreateSchemaStmt) (*Result, error) {
+	e.ddlMu.Lock()
+	defer e.ddlMu.Unlock()
+
+	if e.cat.HasSchema(stmt.Name) {
+		if stmt.IfNotExists {
+			return &Result{Message: "OK"}, nil
+		}
+		return nil, fmt.Errorf("%w: %s", catalog.ErrSchemaExists, stmt.Name)
+	}
+
+	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlCreateSchema, SchemaName: stmt.Name})
+	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+		e.ckptMu.RLock()
+		defer e.ckptMu.RUnlock()
+		if err := e.cat.CreateSchema(stmt.Name, stmt.IfNotExists); err != nil {
+			return err
+		}
+		e.txMgr.SetFloorTS(lsn)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Message: fmt.Sprintf("CREATE SCHEMA %s", stmt.Name)}, nil
+}
+
+func (e *Engine) execDropSchema(stmt *sql.DropSchemaStmt) (*Result, error) {
+	e.ddlMu.Lock()
+	defer e.ddlMu.Unlock()
+
+	existed, err := e.cat.ValidateDropSchema(stmt.Name, stmt.IfExists, stmt.Cascade)
+	if err != nil {
+		return nil, err
+	}
+	if !existed {
+		return &Result{Message: "OK"}, nil
+	}
+
+	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropSchema, SchemaName: stmt.Name, Cascade: stmt.Cascade})
+	_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
+		e.ckptMu.RLock()
+		defer e.ckptMu.RUnlock()
+		if err := e.cat.DropSchema(stmt.Name, stmt.IfExists, stmt.Cascade); err != nil {
+			return err
+		}
+		e.txMgr.SetFloorTS(lsn)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Message: fmt.Sprintf("DROP SCHEMA %s", stmt.Name)}, nil
+}
+
 func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) (*Result, error) {
 	e.ddlMu.Lock()
 	defer e.ddlMu.Unlock()
 
-	if _, exists := e.cat.GetTable(stmt.Name); exists {
+	schemaName, canonicalName := catalog.NormalizeTableName(stmt.Name)
+	if !strings.EqualFold(schemaName, "public") && !e.cat.HasSchema(schemaName) {
+		return nil, fmt.Errorf("%w: %s", catalog.ErrSchemaNotFound, schemaName)
+	}
+	if _, exists := e.cat.GetTable(canonicalName); exists {
 		if stmt.IfNotExists {
 			return &Result{Message: "OK"}, nil
 		}
-		return nil, fmt.Errorf("%w: %s", catalog.ErrTableExists, stmt.Name)
+		return nil, fmt.Errorf("%w: %s", catalog.ErrTableExists, canonicalName)
 	}
 
 	td := &catalog.TableDef{
-		Name:       stmt.Name,
+		Name:       canonicalName,
 		AutoIncCol: -1,
 	}
 
@@ -96,7 +156,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 				return nil, fmt.Errorf("AUTO_INCREMENT/IDENTITY column %q must be INTEGER", c.Name)
 			}
 			if td.AutoIncCol >= 0 {
-				return nil, fmt.Errorf("table %q can only have one auto-incrementing column", stmt.Name)
+				return nil, fmt.Errorf("table %q can only have one auto-incrementing column", td.Name)
 			}
 			td.AutoIncCol = i
 		}
@@ -105,12 +165,12 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		if c.Unique && !c.PrimaryKey {
 			uqName := c.UniqueName
 			if uqName == "" {
-				uqName = fmt.Sprintf("%s_%s_key", stmt.Name, c.Name)
+				uqName = fmt.Sprintf("%s_%s_key", td.Name, c.Name)
 			}
 			uqName = uniqueCheckName(uqName)
 			uniqueAutoIndexes = append(uniqueAutoIndexes, &catalog.IndexDef{
 				Name:       uqName,
-				TableName:  stmt.Name,
+				TableName:  td.Name,
 				Columns:    []string{c.Name},
 				ColIndices: []int{i},
 				DescFlags:  []bool{false},
@@ -124,7 +184,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 			}
 			cname := chk.Name
 			if cname == "" {
-				cname = uniqueCheckName(fmt.Sprintf("%s_%s_check", stmt.Name, c.Name))
+				cname = uniqueCheckName(fmt.Sprintf("%s_%s_check", td.Name, c.Name))
 			} else {
 				lcName := strings.ToLower(cname)
 				if _, dup := usedConstraintNames[lcName]; dup {
@@ -141,7 +201,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		if c.References != nil {
 			fkName := c.References.Name
 			if fkName == "" {
-				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", stmt.Name, c.Name))
+				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", td.Name, c.Name))
 			} else {
 				lcName := strings.ToLower(fkName)
 				if _, dup := usedConstraintNames[lcName]; dup {
@@ -160,7 +220,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 			}
 			cname := tc.Name
 			if cname == "" {
-				cname = uniqueCheckName(fmt.Sprintf("%s_check", stmt.Name))
+				cname = uniqueCheckName(fmt.Sprintf("%s_check", td.Name))
 			} else {
 				lcName := strings.ToLower(cname)
 				if _, dup := usedConstraintNames[lcName]; dup {
@@ -177,7 +237,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		if tc.IsForeignKey {
 			fkName := tc.Name
 			if fkName == "" {
-				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", stmt.Name, strings.Join(tc.ForeignKey.Columns, "_")))
+				fkName = uniqueCheckName(fmt.Sprintf("%s_%s_fkey", td.Name, strings.Join(tc.ForeignKey.Columns, "_")))
 			} else {
 				lcName := strings.ToLower(fkName)
 				if _, dup := usedConstraintNames[lcName]; dup {
@@ -199,7 +259,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		}
 		if tc.IsPrimaryKey {
 			if len(pkCols) > 0 {
-				return nil, fmt.Errorf("table %q has multiple PRIMARY KEY definitions", stmt.Name)
+				return nil, fmt.Errorf("table %q has multiple PRIMARY KEY definitions", td.Name)
 			}
 			pkCols = idxs
 			for _, ci := range pkCols {
@@ -209,7 +269,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		} else if tc.IsUnique {
 			uqName := tc.Name
 			if uqName == "" {
-				uqName = uniqueCheckName(fmt.Sprintf("%s_%s_key", stmt.Name, strings.Join(tc.Columns, "_")))
+				uqName = uniqueCheckName(fmt.Sprintf("%s_%s_key", td.Name, strings.Join(tc.Columns, "_")))
 			} else {
 				lcName := strings.ToLower(uqName)
 				if _, dup := usedConstraintNames[lcName]; dup {
@@ -219,7 +279,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 			}
 			uniqueAutoIndexes = append(uniqueAutoIndexes, &catalog.IndexDef{
 				Name:       uqName,
-				TableName:  stmt.Name,
+				TableName:  td.Name,
 				Columns:    tc.Columns,
 				ColIndices: idxs,
 				DescFlags:  make([]bool, len(idxs)),
@@ -930,12 +990,94 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 		}
 	}
 
+	// Prepare ON CONFLICT targets & bindings if present
+	alias := stmt.Alias
+	if alias == "" {
+		alias = td.Name
+	}
+	type boundUpsertAssign struct {
+		colIdx    int
+		expr      planner.BoundExpr
+		isDefault bool
+	}
+	var ocMatchPK bool
+	var ocMatchIndexes []*catalog.IndexDef
+	var ocAssigns []boundUpsertAssign
+	var ocWhere planner.BoundExpr
+	var allCols []int
+
+	if stmt.OnConflict != nil {
+		oc := stmt.OnConflict
+		allCols = make([]int, len(td.Columns))
+		for i := range allCols {
+			allCols[i] = i
+		}
+		if len(oc.TargetColumns) == 0 {
+			ocMatchPK = !td.HasImplicitRowID
+			for _, idx := range td.Indexes {
+				if idx.Unique {
+					ocMatchIndexes = append(ocMatchIndexes, idx)
+				}
+			}
+		} else {
+			targetSet := make(map[int]struct{}, len(oc.TargetColumns))
+			for _, cname := range oc.TargetColumns {
+				ci := td.ColIndex(cname)
+				if ci < 0 {
+					return nil, fmt.Errorf("unknown column %q in ON CONFLICT target of table %s", cname, td.Name)
+				}
+				targetSet[ci] = struct{}{}
+			}
+			if !td.HasImplicitRowID && colIndexSetEquals(td.PKCols, targetSet) {
+				ocMatchPK = true
+			}
+			for _, idx := range td.Indexes {
+				if idx.Unique && colIndexSetEquals(idx.ColIndices, targetSet) {
+					ocMatchIndexes = append(ocMatchIndexes, idx)
+				}
+			}
+			if !ocMatchPK && len(ocMatchIndexes) == 0 {
+				return nil, fmt.Errorf("there is no unique or exclusion constraint matching the ON CONFLICT specification")
+			}
+		}
+
+		if oc.Action == sql.OnConflictDoUpdate {
+			pl := planner.New(e.cat)
+			ocAssigns = make([]boundUpsertAssign, len(oc.Assignments))
+			for i, a := range oc.Assignments {
+				ci := td.ColIndex(a.Column)
+				if ci < 0 {
+					return nil, fmt.Errorf("unknown column %q in table %s", a.Column, td.Name)
+				}
+				if _, isDef := a.Value.(*sql.DefaultValueExpr); isDef {
+					ocAssigns[i] = boundUpsertAssign{colIdx: ci, isDefault: true}
+					continue
+				}
+				if td.Columns[ci].GeneratedAlways {
+					return nil, fmt.Errorf("cannot update column %q (GENERATED ALWAYS AS IDENTITY)", td.Columns[ci].Name)
+				}
+				be, err := pl.BindExprForUpsert(td, alias, a.Value)
+				if err != nil {
+					return nil, err
+				}
+				ocAssigns[i] = boundUpsertAssign{colIdx: ci, expr: be}
+			}
+			if oc.Where != nil {
+				var err error
+				ocWhere, err = pl.BindExprForUpsert(td, alias, oc.Where)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	// Prepare RETURNING expressions if present
 	var retCols []string
 	var retExprs []planner.BoundExpr
 	if len(stmt.Returning) > 0 {
 		var err error
-		retCols, retExprs, err = e.bindReturning(td, td.Name, stmt.Returning)
+		retCols, retExprs, err = e.bindReturning(td, alias, stmt.Returning)
 		if err != nil {
 			return nil, err
 		}
@@ -943,6 +1085,7 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 
 	res := &Result{Columns: retCols}
 	var insertedRows []types.Row
+	var upsertFKPairs []fkUpdatePair
 	for ri, inVals := range inputRows {
 		fullRow := make([]types.Value, len(td.Columns))
 		provided := make([]bool, len(td.Columns))
@@ -984,40 +1127,223 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 			}
 		}
 
-		// Enforce PostgreSQL-style CHECK constraints (TRUE or NULL passes; FALSE fails)
-		if len(td.Checks) > 0 {
-			if err := e.validateChecks(tx, td, fullRow, loc); err != nil {
+		// Check ON CONFLICT and apply upsert/insert (with bounded per-row retry on committed races in READ COMMITTED).
+		const maxUpsertRowRetries = 32
+		for rowAttempt := 0; ; rowAttempt++ {
+			if stmt.OnConflict != nil {
+				conflictPK, conflictIdx, conflicted, newerThanReadTS, err := e.findConflictRow(tx, td, fullRow, ocMatchPK, ocMatchIndexes, allCols)
+				if err != nil {
+					return nil, err
+				}
+				if conflicted {
+					if stmt.OnConflict.Action == sql.OnConflictDoNothing {
+						break
+					}
+					// ON CONFLICT DO UPDATE SET ... [WHERE ...]
+					// Acquire the row lock BEFORE evaluating expressions and re-verify the latest version!
+					if err := tx.AcquireRowLock(td.ID, conflictPK); err != nil {
+						return nil, err
+					}
+					existingRow, live, latestNewer, err := e.getLatestRowByPK(tx, td, conflictPK, allCols)
+					if err != nil {
+						return nil, err
+					}
+					stillMatches := live
+					if stillMatches && conflictIdx != nil {
+						exPrefix, exNull := conflictIdx.EncodeIndexPrefix(nil, existingRow)
+						prPrefix, prNull := conflictIdx.EncodeIndexPrefix(nil, fullRow)
+						stillMatches = !exNull && !prNull && bytes.Equal(exPrefix, prPrefix)
+					}
+					if !stillMatches {
+						// Row was concurrently deleted or its conflicting UNIQUE key was changed before we locked it.
+						if tx.Isolation == txn.IsolationReadCommitted {
+							if rowAttempt < maxUpsertRowRetries {
+								continue
+							}
+							return nil, txn.ErrWriteConflict
+						}
+						return nil, fmt.Errorf("%w: concurrent modification on table %s", txn.ErrSerializationFailure, td.Name)
+					}
+					if (newerThanReadTS || latestNewer) && tx.Isolation != txn.IsolationReadCommitted {
+						return nil, fmt.Errorf("%w: concurrent update on table %s", txn.ErrSerializationFailure, td.Name)
+					}
+
+					upsertRow := make(types.Row, 2*len(td.Columns))
+					copy(upsertRow, existingRow)
+					copy(upsertRow[len(td.Columns):], fullRow)
+
+					if ocWhere != nil {
+						ok, err := executor.EvalBool(ocWhere, upsertRow, execCtx)
+						if err != nil {
+							return nil, err
+						}
+						if !ok {
+							break
+						}
+					}
+
+					newRow := make(types.Row, len(existingRow))
+					copy(newRow, existingRow)
+					for _, a := range ocAssigns {
+						col := td.Columns[a.colIdx]
+						var v types.Value
+						if a.isDefault {
+							if col.AutoIncrement {
+								v = types.IntValue(td.AllocRowID())
+							} else {
+								v = evalColumnDefault(col, loc)
+							}
+						} else {
+							var err error
+							v, err = executor.Eval(a.expr, upsertRow, execCtx)
+							if err != nil {
+								return nil, err
+							}
+						}
+						cv, err := coerceColVal(v, col.Type, col.NotNull, loc)
+						if err != nil {
+							return nil, fmt.Errorf("column %s: %w", col.Name, err)
+						}
+						newRow[a.colIdx] = cv
+						if col.AutoIncrement && cv.Type == types.TypeInt {
+							td.BumpRowID(cv.Int)
+						}
+					}
+
+					if len(td.Checks) > 0 {
+						if err := e.validateChecks(tx, td, newRow, loc); err != nil {
+							return nil, err
+						}
+					}
+					if tx.Isolation != txn.IsolationReadCommitted {
+						if err := e.checkWriteConflict(tx, td, conflictPK); err != nil {
+							return nil, fmt.Errorf("%w: %v", txn.ErrSerializationFailure, err)
+						}
+					}
+
+					newPK := conflictPK
+					if !td.HasImplicitRowID {
+						newPK = td.EncodePK(nil, newRow, 0)
+					}
+					tb := tx.TableBuf(td.ID)
+					if !bytes.Equal(conflictPK, newPK) {
+						tb.Delete(conflictPK)
+						if err := tx.AcquireRowLock(td.ID, newPK); err != nil {
+							return nil, err
+						}
+						if err := e.checkKeyAvailableForInsert(tx, td, newPK); err != nil {
+							return nil, err
+						}
+					}
+					for _, idx := range td.Indexes {
+						oldPrefix, oldNull := idx.EncodeIndexPrefix(nil, existingRow)
+						oldIdxKey := append(append([]byte(nil), oldPrefix...), conflictPK...)
+						newPrefix, newNull := idx.EncodeIndexPrefix(nil, newRow)
+						newIdxKey := append(append([]byte(nil), newPrefix...), newPK...)
+						if bytes.Equal(oldIdxKey, newIdxKey) {
+							continue
+						}
+						ib := tx.IndexBuf(idx.ID)
+						if idx.Unique && !oldNull {
+							ib.DeleteUnique(oldIdxKey, oldPrefix)
+						} else {
+							ib.Delete(oldIdxKey)
+						}
+						if idx.Unique {
+							if !newNull {
+								if err := tx.AcquireUniqueLock(idx.ID, newPrefix); err != nil {
+									return nil, err
+								}
+							}
+							if err := e.checkUniqueIndex(tx, idx, newRow, conflictPK); err != nil {
+								return nil, err
+							}
+						}
+						if idx.Unique && !newNull {
+							ib.PutUnique(newIdxKey, newPrefix, newPK)
+						} else {
+							ib.Put(newIdxKey)
+						}
+					}
+					tb.Put(newPK, types.EncodeTuple(nil, newRow))
+					upsertFKPairs = append(upsertFKPairs, fkUpdatePair{oldRow: existingRow, newRow: newRow})
+					if len(td.ForeignKeys) > 0 {
+						insertedRows = append(insertedRows, newRow)
+					}
+					res.RowsAffected++
+					if len(retExprs) > 0 {
+						rr, err := evalReturning(retExprs, newRow, execCtx)
+						if err != nil {
+							return nil, err
+						}
+						res.Rows = append(res.Rows, rr)
+					}
+					break
+				}
+			}
+
+			// Enforce PostgreSQL-style CHECK constraints (TRUE or NULL passes; FALSE fails)
+			if len(td.Checks) > 0 {
+				if err := e.validateChecks(tx, td, fullRow, loc); err != nil {
+					return nil, err
+				}
+			}
+
+			var implicitRowID int64
+			if td.HasImplicitRowID {
+				implicitRowID = td.AllocRowID()
+				lastID = implicitRowID
+			} else if len(td.PKCols) == 1 && td.Columns[td.PKCols[0]].Type == types.TypeInt {
+				lastID = fullRow[td.PKCols[0]].Int
+			}
+
+			if err := e.insertRowIntoTx(tx, td, fullRow, implicitRowID); err != nil {
+				if errors.Is(err, txn.ErrWriteConflict) || errors.Is(err, txn.ErrLockTimeout) {
+					return nil, err
+				}
+				// If a concurrent transaction committed our ON CONFLICT key between findConflictRow
+				// and insertRowIntoTx, handle DO NOTHING or re-probe in READ COMMITTED.
+				if stmt.OnConflict != nil {
+					_, _, nowConflicted, _, probeErr := e.findConflictRow(tx, td, fullRow, ocMatchPK, ocMatchIndexes, allCols)
+					if probeErr == nil && nowConflicted {
+						if stmt.OnConflict.Action == sql.OnConflictDoNothing {
+							break
+						}
+						if tx.Isolation == txn.IsolationReadCommitted {
+							if rowAttempt < maxUpsertRowRetries {
+								continue
+							}
+							return nil, txn.ErrWriteConflict
+						}
+						return nil, fmt.Errorf("%w: concurrent insert conflict on table %s", txn.ErrSerializationFailure, td.Name)
+					}
+				}
 				return nil, err
 			}
-		}
-
-		var implicitRowID int64
-		if td.HasImplicitRowID {
-			implicitRowID = td.AllocRowID()
-			lastID = implicitRowID
-		} else if len(td.PKCols) == 1 && td.Columns[td.PKCols[0]].Type == types.TypeInt {
-			lastID = fullRow[td.PKCols[0]].Int
-		}
-
-		if err := e.insertRowIntoTx(tx, td, fullRow, implicitRowID); err != nil {
-			return nil, err
-		}
-		if len(td.ForeignKeys) > 0 {
-			insertedRows = append(insertedRows, fullRow)
-		}
-		res.RowsAffected++
-		res.LastInsertID = lastID
-
-		if len(retExprs) > 0 {
-			rr, err := evalReturning(retExprs, fullRow, execCtx)
-			if err != nil {
-				return nil, err
+			if len(td.ForeignKeys) > 0 {
+				insertedRows = append(insertedRows, fullRow)
 			}
-			res.Rows = append(res.Rows, rr)
+			res.RowsAffected++
+			res.LastInsertID = lastID
+
+			if len(retExprs) > 0 {
+				rr, err := evalReturning(retExprs, fullRow, execCtx)
+				if err != nil {
+					return nil, err
+				}
+				res.Rows = append(res.Rows, rr)
+			}
+			break
 		}
 	}
 
-	// Enforce FOREIGN KEY constraints across all rows inserted by this statement
+	// Enforce incoming referential actions (ON UPDATE) for any ON CONFLICT DO UPDATE rows
+	if len(upsertFKPairs) > 0 {
+		if err := e.enforceReferencingFKsOnUpdateBatch(tx, td, upsertFKPairs, loc, 0); err != nil {
+			return nil, err
+		}
+	}
+	// Enforce FOREIGN KEY constraints across all rows inserted/updated by this statement
 	// (deferred to end of statement so multi-row self-referencing INSERTs work regardless of order).
 	for _, fullRow := range insertedRows {
 		if err := e.checkForeignKeysOnRow(tx, td, fullRow, loc); err != nil {
@@ -1028,6 +1354,78 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 		stampRowsTimezone(res.Rows, loc)
 	}
 	return res, nil
+}
+
+func colIndexSetEquals(cols []int, target map[int]struct{}) bool {
+	if len(cols) != len(target) {
+		return false
+	}
+	for _, c := range cols {
+		if _, ok := target[c]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// getLatestRowByPK reads the latest live version of pkLogicalKey (checking tx's own write buffer
+// first, then the absolute newest committed version in the B+Tree regardless of ReadTS).
+func (e *Engine) getLatestRowByPK(tx *txn.Tx, td *catalog.TableDef, pkLogicalKey []byte, allCols []int) (types.Row, bool, bool, error) {
+	if tx != nil && tx.TableWrites != nil {
+		if tb, ok := tx.TableWrites[td.ID]; ok {
+			if op, found := tb.Get(pkLogicalKey); found {
+				if op.IsDelete {
+					return nil, false, false, nil
+				}
+				row, err := decodeRow(op.TupleBytes, td, allCols)
+				return row, true, false, err
+			}
+		}
+	}
+	tree, ok := e.cat.GetTableTree(td.ID)
+	if !ok {
+		return nil, false, false, fmt.Errorf("table tree not found for %s", td.Name)
+	}
+	val, latestTS, exists, err := e.latestCommittedVersion(tree, pkLogicalKey)
+	if err != nil || !exists || len(val) == 0 || val[0] == mvccTombstone {
+		return nil, false, false, err
+	}
+	row, err := decodeRow(val[1:], td, allCols)
+	if err != nil {
+		return nil, false, false, err
+	}
+	newer := tx != nil && latestTS > tx.ReadTS
+	return row, true, newer, nil
+}
+
+func (e *Engine) findConflictRow(tx *txn.Tx, td *catalog.TableDef, proposed types.Row, matchPK bool, matchIndexes []*catalog.IndexDef, allCols []int) ([]byte, *catalog.IndexDef, bool, bool, error) {
+	if matchPK {
+		pkBytes := td.EncodePK(nil, proposed, 0)
+		_, live, newer, err := e.getLatestRowByPK(tx, td, pkBytes, allCols)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if live {
+			return pkBytes, nil, true, newer, nil
+		}
+	}
+	for _, idx := range matchIndexes {
+		conflictPK, found, err := e.findUniqueIndexConflictPK(tx, idx, proposed, nil)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if !found {
+			continue
+		}
+		_, live, newer, err := e.getLatestRowByPK(tx, td, conflictPK, allCols)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if live {
+			return conflictPK, idx, true, newer, nil
+		}
+	}
+	return nil, nil, false, false, nil
 }
 
 func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStmt, params []types.Value, loc *time.Location) (*Result, error) {
@@ -1214,6 +1612,11 @@ func (e *Engine) execUpdate(ctx context.Context, tx *txn.Tx, stmt *sql.UpdateStm
 				continue
 			}
 			if idx.Unique {
+				if !newNull {
+					if err := tx.AcquireUniqueLock(idx.ID, newPrefix); err != nil {
+						return nil, err
+					}
+				}
 				if err := e.checkUniqueIndex(tx, idx, pair.newRow, nil); err != nil {
 					return nil, err
 				}
@@ -1362,9 +1765,15 @@ func (e *Engine) insertRowIntoTx(tx *txn.Tx, td *catalog.TableDef, row []types.V
 		return err
 	}
 
-	// Check UNIQUE secondary indexes!
+	// Lock & check UNIQUE secondary indexes!
 	for _, idx := range td.Indexes {
 		if idx.Unique {
+			prefix, hasNull := idx.EncodeIndexPrefix(nil, row)
+			if !hasNull {
+				if err := tx.AcquireUniqueLock(idx.ID, prefix); err != nil {
+					return err
+				}
+			}
 			if err := e.checkUniqueIndex(tx, idx, row, nil); err != nil {
 				return err
 			}
@@ -1423,6 +1832,11 @@ func (e *Engine) updateRowInTx(tx *txn.Tx, td *catalog.TableDef, oldPKKey []byte
 			continue
 		}
 		if idx.Unique {
+			if !newNull {
+				if err := tx.AcquireUniqueLock(idx.ID, newPrefix); err != nil {
+					return err
+				}
+			}
 			if err := e.checkUniqueIndex(tx, idx, newRow, oldPKKey); err != nil {
 				return err
 			}
@@ -1506,7 +1920,7 @@ func (e *Engine) checkKeyAvailableForInsert(tx *txn.Tx, td *catalog.TableDef, pk
 		return err
 	}
 	if exists {
-		if latestTS > tx.ReadTS {
+		if latestTS > tx.ReadTS && tx.Isolation != txn.IsolationReadCommitted {
 			return txn.ErrWriteConflict
 		}
 		// Only a duplicate if live AND not deleted earlier in our own tx!
@@ -1528,18 +1942,28 @@ func (e *Engine) checkKeyAvailableForInsert(tx *txn.Tx, td *catalog.TableDef, pk
 }
 
 func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types.Value, ignorePK []byte) error {
+	_, found, err := e.findUniqueIndexConflictPK(tx, idx, row, ignorePK)
+	if err != nil {
+		return err
+	}
+	if found {
+		return fmt.Errorf("UNIQUE constraint violation on index %s", idx.Name)
+	}
+	return nil
+}
+
+func (e *Engine) findUniqueIndexConflictPK(tx *txn.Tx, idx *catalog.IndexDef, row []types.Value, ignorePK []byte) ([]byte, bool, error) {
 	prefix, hasNull := idx.EncodeIndexPrefix(nil, row)
 	if hasNull {
 		// SQL standard: NULL values do not collide in UNIQUE indexes.
-		return nil
+		return nil, false, nil
 	}
 	end := types.PrefixEnd(prefix)
 
 	// Check both committed latest state and tx's own index buffer!
-	// Scan committed index entries in [prefix, end) at latest visible TS.
 	itree, ok := e.cat.GetIndexTree(idx.ID)
 	if !ok {
-		return nil
+		return nil, false, nil
 	}
 
 	var ib *txn.IndexWriteBuf
@@ -1551,7 +1975,7 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 	if ib != nil {
 		if existingPK, exists := ib.UniqueLookup(prefix); exists {
 			if ignorePK == nil || !bytes.Equal(existingPK, ignorePK) {
-				return fmt.Errorf("UNIQUE constraint violation on index %s", idx.Name)
+				return append([]byte(nil), existingPK...), true, nil
 			}
 		}
 	}
@@ -1559,10 +1983,10 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 	// 2. Fast-path O(log N) single lookup on committed B+Tree!
 	firstKey, firstVal, found, err := itree.GetPrefixFirst(prefix)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	if !found {
-		return nil // 99.9% of inserts exit right here in 1 B+Tree probe!
+		return nil, false, nil // 99.9% of inserts exit right here in 1 B+Tree probe!
 	}
 	if len(firstKey) >= 8 {
 		logical, _ := types.SplitVersionedKey(firstKey)
@@ -1576,7 +2000,7 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 			if !deletedInSelf {
 				_, pkBytes, err := types.DecodeKey(logical, len(idx.ColIndices), idx.DescFlags)
 				if err != nil || ignorePK == nil || !bytes.Equal(pkBytes, ignorePK) {
-					return fmt.Errorf("UNIQUE constraint violation on index %s", idx.Name)
+					return append([]byte(nil), pkBytes...), true, nil
 				}
 			}
 		}
@@ -1585,14 +2009,14 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 	// Fallback full prefix scan ONLY if the first matching committed key was a tombstone, ignorePK, or deleted in self.
 	cur := itree.NewCursor(false)
 	if err := cur.Seek(prefix); err != nil {
-		return err
+		return nil, false, err
 	}
 	var batch []btree.KV
 	var lastLogical []byte
 	for cur.Valid() {
 		batch, err = cur.NextBatch(batch, 16, end, false)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if len(batch) == 0 {
 			break
@@ -1603,7 +2027,7 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 			}
 			logical, _ := types.SplitVersionedKey(kv.Key)
 			if !bytes.HasPrefix(logical, prefix) {
-				return nil
+				return nil, false, nil
 			}
 			if lastLogical != nil && bytes.Equal(logical, lastLogical) {
 				continue
@@ -1621,10 +2045,10 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 			if err == nil && ignorePK != nil && bytes.Equal(pkBytes, ignorePK) {
 				continue
 			}
-			return fmt.Errorf("UNIQUE constraint violation on index %s", idx.Name)
+			return append([]byte(nil), pkBytes...), true, nil
 		}
 	}
-	return nil
+	return nil, false, nil
 }
 
 // --- Helpers ---
@@ -1635,6 +2059,24 @@ func (e *Engine) bindReturning(td *catalog.TableDef, alias string, items []sql.S
 	var exprs []planner.BoundExpr
 	for i, it := range items {
 		if it.Star {
+			if it.StarTable != "" {
+				lStar := strings.ToLower(it.StarTable)
+				lAlias := strings.ToLower(alias)
+				matched := lStar == lAlias
+				if !matched && alias == td.Name {
+					lName := strings.ToLower(td.Name)
+					if strings.HasPrefix(lStar, "public.") {
+						matched = lName == lStar[len("public."):]
+					} else if !strings.Contains(lStar, ".") {
+						if dot := strings.IndexByte(lName, '.'); dot >= 0 && lName[dot+1:] == lStar {
+							matched = true
+						}
+					}
+				}
+				if !matched {
+					return nil, nil, fmt.Errorf("unknown table alias %q in %s.*", it.StarTable, it.StarTable)
+				}
+			}
 			for ci, c := range td.Columns {
 				cols = append(cols, c.Name)
 				exprs = append(exprs, &planner.BoundColRef{Idx: ci, Name: c.Name, Type: c.Type})
@@ -1904,6 +2346,14 @@ func exprContainsSubquery(e sql.Expr) bool {
 		return exprContainsSubquery(x.Left) || exprContainsSubquery(x.Right)
 	case *sql.IsNullExpr:
 		return exprContainsSubquery(x.Expr)
+	case *sql.IsDistinctExpr:
+		return exprContainsSubquery(x.Left) || exprContainsSubquery(x.Right)
+	case *sql.RowExpr:
+		for _, el := range x.Elems {
+			if exprContainsSubquery(el) {
+				return true
+			}
+		}
 	case *sql.BetweenExpr:
 		return exprContainsSubquery(x.Expr) || exprContainsSubquery(x.Low) || exprContainsSubquery(x.High)
 	case *sql.LikeExpr:
@@ -2012,6 +2462,14 @@ func exprReferencesColumn(e sql.Expr, colName string) bool {
 		return exprReferencesColumn(x.Left, colName) || exprReferencesColumn(x.Right, colName)
 	case *sql.IsNullExpr:
 		return exprReferencesColumn(x.Expr, colName)
+	case *sql.IsDistinctExpr:
+		return exprReferencesColumn(x.Left, colName) || exprReferencesColumn(x.Right, colName)
+	case *sql.RowExpr:
+		for _, el := range x.Elems {
+			if exprReferencesColumn(el, colName) {
+				return true
+			}
+		}
 	case *sql.BetweenExpr:
 		return exprReferencesColumn(x.Expr, colName) || exprReferencesColumn(x.Low, colName) || exprReferencesColumn(x.High, colName)
 	case *sql.InExpr:

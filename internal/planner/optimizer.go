@@ -32,6 +32,25 @@ type scope struct {
 	outer *scope
 }
 
+// tableQualifierMatches reports whether a column's table qualifier colTable matches a SQL
+// reference qualifier queryTable (both already lowercased).
+func tableQualifierMatches(colTable, queryTable string) bool {
+	if colTable == queryTable {
+		return true
+	}
+	if strings.HasPrefix(queryTable, "public.") {
+		// "public.tbl" matches an un-prefixed public table "tbl", never "vsp.tbl".
+		return colTable == queryTable[len("public."):]
+	}
+	if !strings.Contains(queryTable, ".") {
+		// Unqualified "tbl" also matches schema-qualified "vsp.tbl".
+		if dot := strings.IndexByte(colTable, '.'); dot >= 0 && colTable[dot+1:] == queryTable {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *scope) resolve(table, name string) (*BoundColRef, error) {
 	lName := strings.ToLower(name)
 	lTbl := strings.ToLower(table)
@@ -45,7 +64,7 @@ func (s *scope) resolve(table, name string) (*BoundColRef, error) {
 				continue
 			}
 			if lTbl != "" {
-				if strings.ToLower(c.Table) != lTbl {
+				if !tableQualifierMatches(strings.ToLower(c.Table), lTbl) {
 					continue
 				}
 			} else if c.HiddenFromUnqualified {
@@ -116,6 +135,27 @@ func (p *Planner) BindExprForTable(td *catalog.TableDef, alias string, expr sql.
 	cols := make([]OutCol, len(td.Columns))
 	for i, c := range td.Columns {
 		cols[i] = OutCol{Table: alias, Name: c.Name, Type: c.Type}
+	}
+	sc := &scope{cols: cols}
+	be, err := p.bindExpr(expr, sc)
+	if err != nil {
+		return nil, err
+	}
+	return foldConstants(be), nil
+}
+
+// BindExprForUpsert binds an ON CONFLICT DO UPDATE SET / WHERE expression against a combined row:
+//   - indices [0 .. N-1]: existing table row (qualified by alias or table name, and unqualified)
+//   - indices [N .. 2N-1]: EXCLUDED proposed row (qualified strictly as EXCLUDED.<col>)
+func (p *Planner) BindExprForUpsert(td *catalog.TableDef, alias string, expr sql.Expr) (BoundExpr, error) {
+	if alias == "" {
+		alias = td.Name
+	}
+	n := len(td.Columns)
+	cols := make([]OutCol, 2*n)
+	for i, c := range td.Columns {
+		cols[i] = OutCol{Table: alias, Name: c.Name, Type: c.Type}
+		cols[n+i] = OutCol{Table: "excluded", Name: c.Name, Type: c.Type, HiddenFromUnqualified: true}
 	}
 	sc := &scope{cols: cols}
 	be, err := p.bindExpr(expr, sc)
@@ -475,11 +515,23 @@ func (p *Planner) planFrom(
 		if !ok {
 			return nil, nil, false, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, r.Name)
 		}
+		if r.Alias == "" {
+			alias = td.Name
+		}
 
 		// Determine projected columns (column pruning pushdown!).
 		projCols := computeProjectedCols(td, needAllCols, refColNames)
 		// Filter conjuncts belonging exclusively to this table (no outer-table refs from siblings).
-		tableAliases := map[string]struct{}{strings.ToLower(alias): {}, strings.ToLower(td.Name): {}}
+		tableAliases := map[string]struct{}{strings.ToLower(alias): {}}
+		if r.Alias == "" {
+			lName := strings.ToLower(td.Name)
+			tableAliases[lName] = struct{}{}
+			if dot := strings.IndexByte(lName, '.'); dot >= 0 {
+				tableAliases[lName[dot+1:]] = struct{}{}
+			} else {
+				tableAliases["public."+lName] = struct{}{}
+			}
+		}
 		var pushed, leftover []sql.Expr
 		for _, c := range whereConjuncts {
 			if exprBelongsToTable(c, td, tableAliases) {
@@ -1355,6 +1407,14 @@ func (p *Planner) exprIsVolatile(e BoundExpr) bool {
 		return p.exprIsVolatile(x.Left) || p.exprIsVolatile(x.Right)
 	case *BoundIsNull:
 		return p.exprIsVolatile(x.Expr)
+	case *BoundIsDistinct:
+		return p.exprIsVolatile(x.Left) || p.exprIsVolatile(x.Right)
+	case *BoundRow:
+		for _, el := range x.Elems {
+			if p.exprIsVolatile(el) {
+				return true
+			}
+		}
 	case *BoundInList:
 		if p.exprIsVolatile(x.Expr) {
 			return true
@@ -1659,6 +1719,26 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 				return nil, err
 			}
 			return &BoundIsNull{Expr: inner, Not: x.Not}, nil
+		case *sql.IsDistinctExpr:
+			l, err := rewriteForAgg(x.Left)
+			if err != nil {
+				return nil, err
+			}
+			r, err := rewriteForAgg(x.Right)
+			if err != nil {
+				return nil, err
+			}
+			return &BoundIsDistinct{Left: l, Right: r, Not: x.Not}, nil
+		case *sql.RowExpr:
+			elems := make([]BoundExpr, len(x.Elems))
+			for i, el := range x.Elems {
+				be, err := rewriteForAgg(el)
+				if err != nil {
+					return nil, err
+				}
+				elems[i] = be
+			}
+			return &BoundRow{Elems: elems}, nil
 		case *sql.InExpr:
 			if x.Subquery != nil {
 				sub, err := p.planSelectWithOuter(x.Subquery, outer)
@@ -1920,7 +2000,7 @@ func (p *Planner) bindSelectItems(items []sql.SelectItem, sc *scope) ([]BoundExp
 			lTbl := strings.ToLower(item.StarTable)
 			for ci, c := range sc.cols {
 				if lTbl != "" {
-					if strings.ToLower(c.Table) != lTbl {
+					if !tableQualifierMatches(strings.ToLower(c.Table), lTbl) {
 						continue
 					}
 				} else if c.HiddenFromUnqualified {
@@ -1987,6 +2067,26 @@ func (p *Planner) bindExpr(e sql.Expr, sc *scope) (BoundExpr, error) {
 			return nil, err
 		}
 		return &BoundIsNull{Expr: inner, Not: x.Not}, nil
+	case *sql.IsDistinctExpr:
+		l, err := p.bindExpr(x.Left, sc)
+		if err != nil {
+			return nil, err
+		}
+		r, err := p.bindExpr(x.Right, sc)
+		if err != nil {
+			return nil, err
+		}
+		return &BoundIsDistinct{Left: l, Right: r, Not: x.Not}, nil
+	case *sql.RowExpr:
+		elems := make([]BoundExpr, len(x.Elems))
+		for i, el := range x.Elems {
+			be, err := p.bindExpr(el, sc)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = be
+		}
+		return &BoundRow{Elems: elems}, nil
 	case *sql.InExpr:
 		left, err := p.bindExpr(x.Expr, sc)
 		if err != nil {
@@ -2271,6 +2371,14 @@ func hasLocalColRef(e BoundExpr) bool {
 		return hasLocalColRef(x.Left) || hasLocalColRef(x.Right)
 	case *BoundIsNull:
 		return hasLocalColRef(x.Expr)
+	case *BoundIsDistinct:
+		return hasLocalColRef(x.Left) || hasLocalColRef(x.Right)
+	case *BoundRow:
+		for _, el := range x.Elems {
+			if hasLocalColRef(el) {
+				return true
+			}
+		}
 	case *BoundCast:
 		return hasLocalColRef(x.Expr)
 	case *BoundAtTimeZone:
@@ -2447,6 +2555,14 @@ func exprHasAggregate(e sql.Expr) bool {
 		return exprHasAggregate(x.Left) || exprHasAggregate(x.Right)
 	case *sql.IsNullExpr:
 		return exprHasAggregate(x.Expr)
+	case *sql.IsDistinctExpr:
+		return exprHasAggregate(x.Left) || exprHasAggregate(x.Right)
+	case *sql.RowExpr:
+		for _, el := range x.Elems {
+			if exprHasAggregate(el) {
+				return true
+			}
+		}
 	case *sql.CastExpr:
 		return exprHasAggregate(x.Expr)
 	case *sql.AtTimeZoneExpr:
@@ -2485,6 +2601,13 @@ func collectReferencedCols(stmt *sql.SelectStmt) map[string]struct{} {
 			walkExpr(x.Right)
 		case *sql.IsNullExpr:
 			walkExpr(x.Expr)
+		case *sql.IsDistinctExpr:
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *sql.RowExpr:
+			for _, el := range x.Elems {
+				walkExpr(el)
+			}
 		case *sql.InExpr:
 			walkExpr(x.Expr)
 			for _, it := range x.List {
@@ -2607,6 +2730,13 @@ func findTableColIndices(e sql.Expr, td *catalog.TableDef) []int {
 			walk(x.Right)
 		case *sql.IsNullExpr:
 			walk(x.Expr)
+		case *sql.IsDistinctExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *sql.RowExpr:
+			for _, el := range x.Elems {
+				walk(el)
+			}
 		case *sql.InExpr:
 			walk(x.Expr)
 			for _, it := range x.List {
@@ -2672,6 +2802,13 @@ func exprBelongsToTable(e sql.Expr, td *catalog.TableDef, aliases map[string]str
 			walk(x.Right)
 		case *sql.IsNullExpr:
 			walk(x.Expr)
+		case *sql.IsDistinctExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *sql.RowExpr:
+			for _, el := range x.Elems {
+				walk(el)
+			}
 		case *sql.InExpr:
 			walk(x.Expr)
 			for _, it := range x.List {
@@ -2723,6 +2860,14 @@ func exprHasSubquery(e sql.Expr) bool {
 		return exprHasSubquery(x.Left) || exprHasSubquery(x.Right)
 	case *sql.IsNullExpr:
 		return exprHasSubquery(x.Expr)
+	case *sql.IsDistinctExpr:
+		return exprHasSubquery(x.Left) || exprHasSubquery(x.Right)
+	case *sql.RowExpr:
+		for _, el := range x.Elems {
+			if exprHasSubquery(el) {
+				return true
+			}
+		}
 	case *sql.CastExpr:
 		return exprHasSubquery(x.Expr)
 	case *sql.AtTimeZoneExpr:
@@ -2797,6 +2942,13 @@ func exprReferencedTables(e sql.Expr) map[string]struct{} {
 			walk(x.Right)
 		case *sql.IsNullExpr:
 			walk(x.Expr)
+		case *sql.IsDistinctExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *sql.RowExpr:
+			for _, el := range x.Elems {
+				walk(el)
+			}
 		case *sql.InExpr:
 			walk(x.Expr)
 			for _, it := range x.List {
@@ -2852,6 +3004,13 @@ func exprUnqualifiedCols(e sql.Expr) []string {
 			walk(x.Right)
 		case *sql.IsNullExpr:
 			walk(x.Expr)
+		case *sql.IsDistinctExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *sql.RowExpr:
+			for _, el := range x.Elems {
+				walk(el)
+			}
 		case *sql.InExpr:
 			walk(x.Expr)
 			for _, it := range x.List {
@@ -2998,7 +3157,7 @@ func (p *Planner) inferExprType(e BoundExpr) types.DataType {
 		return types.TypeTimestamptz
 	case *BoundExtract:
 		return types.TypeFloat
-	case *BoundIsNull, *BoundInList, *BoundInSubquery, *BoundBetween, *BoundLike, *BoundExists:
+	case *BoundIsNull, *BoundIsDistinct, *BoundInList, *BoundInSubquery, *BoundBetween, *BoundLike, *BoundExists:
 		return types.TypeBool
 	case *BoundCall:
 		switch strings.ToUpper(x.Name) {

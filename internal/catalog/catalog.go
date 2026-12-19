@@ -25,7 +25,30 @@ var (
 	ErrForeignKeyDependency = errors.New("foreign key dependency")
 	ErrFunctionExists       = errors.New("function already exists")
 	ErrFunctionNotFound     = errors.New("function not found")
+	ErrSchemaExists         = errors.New("schema already exists")
+	ErrSchemaNotFound       = errors.New("schema not found")
 )
+
+// NormalizeTableName splits an optional "schema.table" name into (schema, canonicalName).
+// Unqualified names and "public.table" both normalize to schema "public" and canonicalName "table"
+// so unqualified lookups remain 100% compatible with existing tables.
+func NormalizeTableName(name string) (schema, canonical string) {
+	if dot := strings.IndexByte(name, '.'); dot >= 0 {
+		s := strings.TrimSpace(name[:dot])
+		t := strings.TrimSpace(name[dot+1:])
+		if s == "" || strings.EqualFold(s, "public") {
+			return "public", t
+		}
+		return s, s + "." + t
+	}
+	return "public", name
+}
+
+// TableKey returns the normalized lowercase catalog lookup key for a table name.
+func TableKey(name string) string {
+	_, canonical := NormalizeTableName(name)
+	return strings.ToLower(canonical)
+}
 
 // FuncParamDef describes a single input parameter of a persisted custom SQL function.
 type FuncParamDef struct {
@@ -360,6 +383,7 @@ type Catalog struct {
 	tableTrees    map[uint32]*btree.BTree
 	indexTrees    map[uint32]*btree.BTree
 	functions     map[string]*FunctionDef
+	schemas       map[string]string // lowercase schema name -> canonical name
 	nextTableID   uint32
 	nextIndexID   uint32
 	schemaVersion atomic.Uint64
@@ -393,6 +417,7 @@ func OpenCatalog(bp *storage.BufferPool, catRoot storage.PageID, nextTableID, ne
 		tableTrees:  make(map[uint32]*btree.BTree),
 		indexTrees:  make(map[uint32]*btree.BTree),
 		functions:   make(map[string]*FunctionDef),
+		schemas:     map[string]string{"public": "public"},
 		nextTableID: nextTableID,
 		nextIndexID: nextIndexID,
 	}
@@ -418,6 +443,13 @@ func (c *Catalog) loadFromTree() error {
 			if len(kv.Key) < 2 || kv.Key[1] != ':' {
 				continue
 			}
+			if kv.Key[0] == 'S' {
+				name := string(kv.Val)
+				if name != "" {
+					c.schemas[strings.ToLower(name)] = name
+				}
+				continue
+			}
 			if kv.Key[0] == 'F' {
 				var fn FunctionDef
 				if err := json.Unmarshal(kv.Val, &fn); err != nil {
@@ -434,6 +466,13 @@ func (c *Catalog) loadFromTree() error {
 				return fmt.Errorf("corrupt catalog entry %q: %w", string(kv.Key), err)
 			}
 			td.InitRuntime()
+			schema, canonical := NormalizeTableName(td.Name)
+			td.Name = canonical
+			if schema != "" && !strings.EqualFold(schema, "public") {
+				if _, ok := c.schemas[strings.ToLower(schema)]; !ok {
+					c.schemas[strings.ToLower(schema)] = schema
+				}
+			}
 			lname := strings.ToLower(td.Name)
 			c.tables[lname] = &td
 			c.tablesByID[td.ID] = &td
@@ -509,9 +548,110 @@ func (c *Catalog) persistTableLocked(td *TableDef) error {
 
 func (c *Catalog) GetTable(name string) (*TableDef, bool) {
 	c.mu.RLock()
-	td, ok := c.tables[strings.ToLower(name)]
+	td, ok := c.tables[TableKey(name)]
 	c.mu.RUnlock()
 	return td, ok
+}
+
+// HasSchema reports whether schema name exists in the catalog (case-insensitive).
+func (c *Catalog) HasSchema(name string) bool {
+	c.mu.RLock()
+	_, ok := c.schemas[strings.ToLower(name)]
+	c.mu.RUnlock()
+	return ok
+}
+
+// ListSchemas returns all schema names in the catalog.
+func (c *Catalog) ListSchemas() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]string, 0, len(c.schemas))
+	for _, s := range c.schemas {
+		out = append(out, s)
+	}
+	return out
+}
+
+// CreateSchema creates and persists a new schema namespace.
+func (c *Catalog) CreateSchema(name string, ifNotExists bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lname := strings.ToLower(strings.TrimSpace(name))
+	if lname == "" {
+		return fmt.Errorf("schema name cannot be empty")
+	}
+	if _, exists := c.schemas[lname]; exists {
+		if ifNotExists {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrSchemaExists, name)
+	}
+	if err := c.catTree.Put([]byte("S:"+lname), []byte(name)); err != nil {
+		return err
+	}
+	c.schemas[lname] = name
+	c.schemaVersion.Add(1)
+	return nil
+}
+
+// ValidateDropSchema checks whether schema name can be dropped before writing to WAL.
+func (c *Catalog) ValidateDropSchema(name string, ifExists, cascade bool) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	lname := strings.ToLower(strings.TrimSpace(name))
+	if lname == "public" {
+		return false, fmt.Errorf("cannot drop default schema %q", "public")
+	}
+	if _, exists := c.schemas[lname]; !exists {
+		if ifExists {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: %s", ErrSchemaNotFound, name)
+	}
+	if !cascade {
+		prefix := lname + "."
+		for tkey, td := range c.tables {
+			if strings.HasPrefix(tkey, prefix) {
+				return false, fmt.Errorf("cannot drop schema %q because table %q depends on it (use CASCADE)", name, td.Name)
+			}
+		}
+	}
+	return true, nil
+}
+
+// DropSchema removes a schema (and its tables when cascade is true).
+func (c *Catalog) DropSchema(name string, ifExists, cascade bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lname := strings.ToLower(strings.TrimSpace(name))
+	if lname == "public" {
+		return fmt.Errorf("cannot drop default schema %q", "public")
+	}
+	if _, exists := c.schemas[lname]; !exists {
+		if ifExists {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrSchemaNotFound, name)
+	}
+	prefix := lname + "."
+	var toDrop []string
+	for tkey, td := range c.tables {
+		if strings.HasPrefix(tkey, prefix) {
+			if !cascade {
+				return fmt.Errorf("cannot drop schema %q because table %q depends on it (use CASCADE)", name, td.Name)
+			}
+			toDrop = append(toDrop, td.Name)
+		}
+	}
+	for _, tname := range toDrop {
+		if _, err := c.dropTableLocked(tname, true); err != nil {
+			return err
+		}
+	}
+	_, _ = c.catTree.Delete([]byte("S:" + lname))
+	delete(c.schemas, lname)
+	c.schemaVersion.Add(1)
+	return nil
 }
 
 func (c *Catalog) GetTableByID(id uint32) (*TableDef, bool) {
@@ -557,6 +697,18 @@ func (c *Catalog) ListTables() []*TableDef {
 func (c *Catalog) CreateTable(td *TableDef, forcedID uint32) (*TableDef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	schema, canonical := NormalizeTableName(td.Name)
+	td.Name = canonical
+	if !strings.EqualFold(schema, "public") {
+		if _, ok := c.schemas[strings.ToLower(schema)]; !ok {
+			if forcedID > 0 {
+				c.schemas[strings.ToLower(schema)] = schema
+			} else {
+				return nil, fmt.Errorf("%w: %s", ErrSchemaNotFound, schema)
+			}
+		}
+	}
 
 	lname := strings.ToLower(td.Name)
 	if existing, exists := c.tables[lname]; exists {
@@ -620,10 +772,11 @@ func (c *Catalog) CreateTable(td *TableDef, forcedID uint32) (*TableDef, error) 
 func (c *Catalog) ReferencingForeignKeys(parentTable string) []ReferencingFK {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	parentKey := TableKey(parentTable)
 	var refs []ReferencingFK
 	for _, td := range c.tables {
 		for _, fk := range td.ForeignKeys {
-			if strings.EqualFold(fk.RefTable, parentTable) {
+			if TableKey(fk.RefTable) == parentKey {
 				refs = append(refs, ReferencingFK{ChildTable: td, FK: fk})
 			}
 		}
@@ -638,8 +791,11 @@ func (c *Catalog) ReferencingForeignKeys(parentTable string) []ReferencingFK {
 func (c *Catalog) DropTable(name string, cascade bool) (*TableDef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.dropTableLocked(name, cascade)
+}
 
-	lname := strings.ToLower(name)
+func (c *Catalog) dropTableLocked(name string, cascade bool) (*TableDef, error) {
+	lname := TableKey(name)
 	td, ok := c.tables[lname]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrTableNotFound, name)
@@ -703,7 +859,7 @@ func (c *Catalog) CreateIndex(idx *IndexDef, forcedID uint32) (*IndexDef, *btree
 		}
 		return nil, nil, fmt.Errorf("%w: %s", ErrIndexExists, idx.Name)
 	}
-	td, ok := c.tables[strings.ToLower(idx.TableName)]
+	td, ok := c.tables[TableKey(idx.TableName)]
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: %s", ErrTableNotFound, idx.TableName)
 	}
@@ -789,7 +945,7 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConst
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -849,7 +1005,7 @@ func (c *Catalog) ValidateDropColumn(tableName, colName string, ifExists, cascad
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return nil, -1, false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -889,7 +1045,7 @@ func (c *Catalog) DropColumn(tableName, colName string, ifExists, cascade bool, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1056,7 +1212,7 @@ func (c *Catalog) AddCheckConstraint(tableName string, chk CheckConstraint) erro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1076,7 +1232,7 @@ func (c *Catalog) AddForeignKey(tableName string, fk ForeignKeyDef) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1096,7 +1252,7 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1193,13 +1349,33 @@ func (c *Catalog) checkUniqueIndexNotReferencedByFKLocked(parentTD *TableDef, dr
 	return nil
 }
 
+// resolveRenameTarget keeps an unqualified newName inside oldName's schema
+// (matching PostgreSQL ALTER TABLE schema.old RENAME TO new -> schema.new),
+// while honoring an explicit schema prefix in newName.
+func resolveRenameTarget(oldName, newName string) (targetSchema, targetCanonical string) {
+	if strings.ContainsRune(newName, '.') {
+		return NormalizeTableName(newName)
+	}
+	oldSchema, _ := NormalizeTableName(oldName)
+	if strings.EqualFold(oldSchema, "public") {
+		return "public", newName
+	}
+	return oldSchema, oldSchema + "." + newName
+}
+
 // RenameTable renames a table in the catalog.
 func (c *Catalog) RenameTable(oldName, newName string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	lOld := strings.ToLower(oldName)
-	lNew := strings.ToLower(newName)
+	lOld := TableKey(oldName)
+	targetSchema, newCanonical := resolveRenameTarget(oldName, newName)
+	if !strings.EqualFold(targetSchema, "public") {
+		if _, ok := c.schemas[strings.ToLower(targetSchema)]; !ok {
+			return fmt.Errorf("%w: %s", ErrSchemaNotFound, targetSchema)
+		}
+	}
+	lNew := strings.ToLower(newCanonical)
 	td, ok := c.tables[lOld]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, oldName)
@@ -1209,17 +1385,17 @@ func (c *Catalog) RenameTable(oldName, newName string) error {
 	}
 	_, _ = c.catTree.Delete([]byte("T:" + lOld))
 	delete(c.tables, lOld)
-	td.Name = newName
+	td.Name = newCanonical
 	for _, idx := range td.Indexes {
-		idx.TableName = newName
+		idx.TableName = newCanonical
 	}
 	c.tables[lNew] = td
 	// Update any foreign keys (including self-references) pointing at oldName.
 	for _, other := range c.tables {
 		updated := false
 		for i := range other.ForeignKeys {
-			if strings.EqualFold(other.ForeignKeys[i].RefTable, oldName) {
-				other.ForeignKeys[i].RefTable = newName
+			if TableKey(other.ForeignKeys[i].RefTable) == lOld {
+				other.ForeignKeys[i].RefTable = newCanonical
 				updated = true
 			}
 		}
@@ -1241,7 +1417,7 @@ func (c *Catalog) ValidateDropTable(name string, cascade bool) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	td, ok := c.tables[strings.ToLower(name)]
+	td, ok := c.tables[TableKey(name)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, name)
 	}
@@ -1283,7 +1459,7 @@ func (c *Catalog) ValidateAddColumn(tableName string, col ColumnDef, checks []Ch
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1308,7 +1484,7 @@ func (c *Catalog) ValidateAddConstraintName(tableName, constraintName string) er
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1324,7 +1500,7 @@ func (c *Catalog) ValidateDropConstraint(tableName, constraintName string, ifExi
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return false, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
@@ -1357,11 +1533,17 @@ func (c *Catalog) ValidateRenameTable(oldName, newName string) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if _, ok := c.tables[strings.ToLower(oldName)]; !ok {
+	if _, ok := c.tables[TableKey(oldName)]; !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, oldName)
 	}
-	if _, dup := c.tables[strings.ToLower(newName)]; dup {
-		return fmt.Errorf("%w: %s", ErrTableExists, newName)
+	targetSchema, newCanonical := resolveRenameTarget(oldName, newName)
+	if !strings.EqualFold(targetSchema, "public") {
+		if _, ok := c.schemas[strings.ToLower(targetSchema)]; !ok {
+			return fmt.Errorf("%w: %s", ErrSchemaNotFound, targetSchema)
+		}
+	}
+	if _, dup := c.tables[strings.ToLower(newCanonical)]; dup {
+		return fmt.Errorf("%w: %s", ErrTableExists, newCanonical)
 	}
 	return nil
 }
@@ -1469,7 +1651,7 @@ func (c *Catalog) UpdateStats(tableName string, stats TableStats) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	td, ok := c.tables[strings.ToLower(tableName)]
+	td, ok := c.tables[TableKey(tableName)]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}

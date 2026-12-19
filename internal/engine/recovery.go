@@ -177,6 +177,8 @@ const (
 	ddlDropConstraint ddlWALKind = "drop_constraint"
 	ddlCreateFunction ddlWALKind = "create_function"
 	ddlDropFunction   ddlWALKind = "drop_function"
+	ddlCreateSchema   ddlWALKind = "create_schema"
+	ddlDropSchema     ddlWALKind = "drop_schema"
 )
 
 type ddlWALPayload struct {
@@ -187,6 +189,7 @@ type ddlWALPayload struct {
 	TableName      string                    `json:"table_name,omitempty"`
 	IndexName      string                    `json:"index_name,omitempty"`
 	FunctionName   string                    `json:"function_name,omitempty"`
+	SchemaName     string                    `json:"schema_name,omitempty"`
 	NewName        string                    `json:"new_name,omitempty"`
 	Column         *catalog.ColumnDef        `json:"column,omitempty"`
 	ColumnName     string                    `json:"column_name,omitempty"`
@@ -289,6 +292,10 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 		}
 	case ddlDropFunction:
 		_ = e.cat.DropFunction(p.FunctionName, true)
+	case ddlCreateSchema:
+		_ = e.cat.CreateSchema(p.SchemaName, true)
+	case ddlDropSchema:
+		_ = e.cat.DropSchema(p.SchemaName, true, p.Cascade)
 	}
 	return nil
 }

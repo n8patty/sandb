@@ -79,6 +79,9 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		}
 		return types.BoolValue(isNull), nil
 
+	case *planner.BoundIsDistinct:
+		return evalIsDistinct(x, row, ctx)
+
 	case *planner.BoundInList:
 		if len(x.List) == 0 {
 			return types.BoolValue(x.Not), nil
@@ -380,7 +383,163 @@ func toBool(v types.Value) (bool, error) {
 	}
 }
 
+func evalIsDistinct(x *planner.BoundIsDistinct, row types.Row, ctx *ExecCtx) (types.Value, error) {
+	distinct, err := exprsAreDistinct(x.Left, x.Right, row, ctx)
+	if err != nil {
+		return types.NullValue(), err
+	}
+	if x.Not {
+		return types.BoolValue(!distinct), nil
+	}
+	return types.BoolValue(distinct), nil
+}
+
+// exprsAreDistinct recursively evaluates PostgreSQL IS DISTINCT FROM on scalars and (nested) ROW tuples.
+func exprsAreDistinct(left, right planner.BoundExpr, row types.Row, ctx *ExecCtx) (bool, error) {
+	lRow, lIsRow := left.(*planner.BoundRow)
+	rRow, rIsRow := right.(*planner.BoundRow)
+	if lIsRow || rIsRow {
+		if !lIsRow || !rIsRow {
+			return false, fmt.Errorf("cannot compare row value with scalar value")
+		}
+		if len(lRow.Elems) != len(rRow.Elems) {
+			return false, fmt.Errorf("cannot compare rows of different lengths (%d vs %d)", len(lRow.Elems), len(rRow.Elems))
+		}
+		for i := range lRow.Elems {
+			d, err := exprsAreDistinct(lRow.Elems[i], rRow.Elems[i], row, ctx)
+			if err != nil {
+				return false, err
+			}
+			if d {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	lv, err := Eval(left, row, ctx)
+	if err != nil {
+		return false, err
+	}
+	rv, err := Eval(right, row, ctx)
+	if err != nil {
+		return false, err
+	}
+	if lv.IsNull() && rv.IsNull() {
+		return false, nil
+	}
+	if lv.IsNull() != rv.IsNull() {
+		return true, nil
+	}
+	return compareValues(lv, rv, ctx) != 0, nil
+}
+
+// evalRowComparison evaluates SQL standard 3-valued tuple comparisons (=, !=, <, <=, >, >=),
+// including nested ROW(...) constructors.
+func evalRowComparison(op sql.TokenKind, left, right planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error) {
+	lRow, okL := left.(*planner.BoundRow)
+	rRow, okR := right.(*planner.BoundRow)
+	if !okL || !okR {
+		return types.NullValue(), fmt.Errorf("cannot compare row value with scalar value")
+	}
+	if len(lRow.Elems) != len(rRow.Elems) {
+		return types.NullValue(), fmt.Errorf("cannot compare rows of different lengths (%d vs %d)", len(lRow.Elems), len(rRow.Elems))
+	}
+	switch op {
+	case sql.TokEq, sql.TokNeq:
+		hasNull := false
+		for i := range lRow.Elems {
+			if _, subL := lRow.Elems[i].(*planner.BoundRow); subL {
+				subRes, err := evalRowComparison(sql.TokEq, lRow.Elems[i], rRow.Elems[i], row, ctx)
+				if err != nil {
+					return types.NullValue(), err
+				}
+				if subRes.IsNull() {
+					hasNull = true
+					continue
+				}
+				if !subRes.AsBool() {
+					return types.BoolValue(op == sql.TokNeq), nil
+				}
+				continue
+			}
+			if _, subR := rRow.Elems[i].(*planner.BoundRow); subR {
+				return types.NullValue(), fmt.Errorf("cannot compare row value with scalar value")
+			}
+			lv, err := Eval(lRow.Elems[i], row, ctx)
+			if err != nil {
+				return types.NullValue(), err
+			}
+			rv, err := Eval(rRow.Elems[i], row, ctx)
+			if err != nil {
+				return types.NullValue(), err
+			}
+			if lv.IsNull() || rv.IsNull() {
+				hasNull = true
+				continue
+			}
+			if compareValues(lv, rv, ctx) != 0 {
+				return types.BoolValue(op == sql.TokNeq), nil
+			}
+		}
+		if hasNull {
+			return types.NullValue(), nil
+		}
+		return types.BoolValue(op == sql.TokEq), nil
+
+	case sql.TokLt, sql.TokLte, sql.TokGt, sql.TokGte:
+		for i := range lRow.Elems {
+			_, subL := lRow.Elems[i].(*planner.BoundRow)
+			_, subR := rRow.Elems[i].(*planner.BoundRow)
+			if subL || subR {
+				eqRes, err := evalRowComparison(sql.TokEq, lRow.Elems[i], rRow.Elems[i], row, ctx)
+				if err != nil {
+					return types.NullValue(), err
+				}
+				if eqRes.IsNull() {
+					return types.NullValue(), nil
+				}
+				if eqRes.AsBool() {
+					continue
+				}
+				return evalRowComparison(op, lRow.Elems[i], rRow.Elems[i], row, ctx)
+			}
+			lv, err := Eval(lRow.Elems[i], row, ctx)
+			if err != nil {
+				return types.NullValue(), err
+			}
+			rv, err := Eval(rRow.Elems[i], row, ctx)
+			if err != nil {
+				return types.NullValue(), err
+			}
+			if lv.IsNull() || rv.IsNull() {
+				return types.NullValue(), nil
+			}
+			cmp := compareValues(lv, rv, ctx)
+			if cmp != 0 {
+				switch op {
+				case sql.TokLt, sql.TokLte:
+					return types.BoolValue(cmp < 0), nil
+				case sql.TokGt, sql.TokGte:
+					return types.BoolValue(cmp > 0), nil
+				}
+			}
+		}
+		return types.BoolValue(op == sql.TokLte || op == sql.TokGte), nil
+
+	default:
+		return types.NullValue(), fmt.Errorf("unsupported row comparison operator")
+	}
+}
+
 func evalBinary(x *planner.BoundBinary, row types.Row, ctx *ExecCtx) (types.Value, error) {
+	// Support tuple comparisons: ROW(a, b) = / != / < / <= / > / >= ROW(c, d)
+	_, okL := x.Left.(*planner.BoundRow)
+	_, okR := x.Right.(*planner.BoundRow)
+	if okL || okR {
+		return evalRowComparison(x.Op, x.Left, x.Right, row, ctx)
+	}
+
 	// Short-circuit 3-valued boolean AND / OR!
 	if x.Op == sql.KwAND {
 		lv, err := Eval(x.Left, row, ctx)

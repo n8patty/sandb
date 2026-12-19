@@ -82,6 +82,21 @@ type TableConstraint struct {
 	ForeignKey   ForeignKeySpec
 }
 
+type CreateSchemaStmt struct {
+	Name        string
+	IfNotExists bool
+}
+
+func (*CreateSchemaStmt) stmtNode() {}
+
+type DropSchemaStmt struct {
+	Name     string
+	IfExists bool
+	Cascade  bool
+}
+
+func (*DropSchemaStmt) stmtNode() {}
+
 type CreateTableStmt struct {
 	Name        string
 	IfNotExists bool
@@ -182,12 +197,29 @@ func (*AlterTableStmt) stmtNode() {}
 
 // --- DML Statements ---
 
+type OnConflictAction uint8
+
+const (
+	OnConflictNone OnConflictAction = iota
+	OnConflictDoNothing
+	OnConflictDoUpdate
+)
+
+type OnConflictClause struct {
+	TargetColumns []string // optional for DO NOTHING; required for DO UPDATE
+	Action        OnConflictAction
+	Assignments   []UpdateAssign
+	Where         Expr
+}
+
 type InsertStmt struct {
-	TableName string
-	Columns   []string
-	Values    [][]Expr    // non-nil for INSERT ... VALUES
-	Select    *SelectStmt // non-nil for INSERT ... SELECT
-	Returning []SelectItem
+	TableName  string
+	Alias      string // optional: INSERT INTO tbl AS existing ...
+	Columns    []string
+	Values     [][]Expr          // non-nil for INSERT ... VALUES
+	Select     *SelectStmt       // non-nil for INSERT ... SELECT
+	OnConflict *OnConflictClause // optional: ON CONFLICT ...
+	Returning  []SelectItem
 }
 
 func (*InsertStmt) stmtNode() {}
@@ -407,6 +439,8 @@ type ShowConstraintsStmt struct {
 
 type ShowFunctionsStmt struct{}
 
+type ShowSchemasStmt struct{}
+
 type SetTimeZoneStmt struct {
 	Zone string
 }
@@ -433,6 +467,7 @@ func (*DescribeStmt) stmtNode()        {}
 func (*ShowIndexesStmt) stmtNode()     {}
 func (*ShowConstraintsStmt) stmtNode() {}
 func (*ShowFunctionsStmt) stmtNode()   {}
+func (*ShowSchemasStmt) stmtNode()     {}
 func (*SetTimeZoneStmt) stmtNode()     {}
 func (*ShowTimeZoneStmt) stmtNode()    {}
 func (*CopyStmt) stmtNode()            {}
@@ -484,6 +519,22 @@ type IsNullExpr struct {
 }
 
 func (*IsNullExpr) exprNode() {}
+
+// IsDistinctExpr represents PostgreSQL-style "left IS [NOT] DISTINCT FROM right".
+type IsDistinctExpr struct {
+	Left  Expr
+	Right Expr
+	Not   bool // true for IS NOT DISTINCT FROM
+}
+
+func (*IsDistinctExpr) exprNode() {}
+
+// RowExpr represents a PostgreSQL-style tuple / ROW(e1, e2, ...) constructor.
+type RowExpr struct {
+	Elems []Expr
+}
+
+func (*RowExpr) exprNode() {}
 
 type InExpr struct {
 	Expr     Expr

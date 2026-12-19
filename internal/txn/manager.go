@@ -87,13 +87,22 @@ type Tx struct {
 
 // AcquireRowLock acquires an exclusive write lock on (tableID, logicalKey) for this transaction.
 func (tx *Tx) AcquireRowLock(tableID uint32, logicalKey []byte) error {
-	lk := LockKey{TableID: tableID, Key: string(logicalKey)}
+	return tx.acquireLockKey(LockKey{TableID: tableID, Key: string(logicalKey)})
+}
+
+// AcquireUniqueLock acquires an exclusive write lock on a UNIQUE index key (indexID, uniquePrefix)
+// so concurrent transactions with distinct PKs cannot race to violate UNIQUE constraints or upserts.
+func (tx *Tx) AcquireUniqueLock(indexID uint32, uniquePrefix []byte) error {
+	return tx.acquireLockKey(LockKey{TableID: indexID, Key: string(uniquePrefix), IsIndex: true})
+}
+
+func (tx *Tx) acquireLockKey(lk LockKey) error {
 	if tx.lockSet != nil {
 		if _, held := tx.lockSet[lk]; held {
 			return nil
 		}
 	}
-	acquiredKey, isNew, err := tx.mgr.locks.Acquire(tx.ID, tableID, logicalKey, tx.mgr.lockTimeout)
+	acquiredKey, isNew, err := tx.mgr.locks.AcquireKey(tx.ID, lk, tx.mgr.lockTimeout)
 	if err != nil {
 		return err
 	}

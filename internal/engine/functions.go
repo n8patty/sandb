@@ -426,6 +426,14 @@ func exprHasAggregate(e sql.Expr) bool {
 		return exprHasAggregate(x.Left) || exprHasAggregate(x.Right)
 	case *sql.IsNullExpr:
 		return exprHasAggregate(x.Expr)
+	case *sql.IsDistinctExpr:
+		return exprHasAggregate(x.Left) || exprHasAggregate(x.Right)
+	case *sql.RowExpr:
+		for _, el := range x.Elems {
+			if exprHasAggregate(el) {
+				return true
+			}
+		}
 	case *sql.InExpr:
 		if exprHasAggregate(x.Expr) {
 			return true
