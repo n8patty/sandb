@@ -44,21 +44,21 @@ BEGIN TRANSACTION;
 -- =============================================================================
 -- 1. Sites (2 Active/DR Peer Sites with IANA Timezones)
 -- =============================================================================
-INSERT INTO site (site_id, site_code, name, city, state, timezone, tier_level, replication_role, ntp_server, created_at) VALUES
-    (1, 'DC1-EAST', 'Ashburn Primary Data Center',     'Ashburn', 'VA', 'America/New_York', 'TIER-4', 'PRIMARY', '10.10.0.10', '2024-01-15 00:00:00-05:00'),
-    (2, 'DC2-WEST', 'Phoenix DR & Active Peer Center', 'Phoenix', 'AZ', 'America/Phoenix',  'TIER-4', 'DR_PEER', '10.20.0.10', '2024-01-15 00:00:00-07:00');
+INSERT INTO site (site_id, site_code, name, city, state, timezone, created_at) VALUES
+    (1, 'DC1-EAST', 'Ashburn Primary Data Center',     'Ashburn', 'VA', 'America/New_York', '2024-01-15 00:00:00-05:00'),
+    (2, 'DC2-WEST', 'Phoenix DR & Active Peer Center', 'Phoenix', 'AZ', 'America/Phoenix',  '2024-01-15 00:00:00-07:00');
 
 -- Servers & Physical FC HBAs
-INSERT INTO server (server_id, site_id, hostname, fqdn, server_role, os_family, os_version, cluster_name, environment, mgmt_ip, owner_team, multipath_policy, status) VALUES
-    (1, 1, 'esx01',       'esx01.dc1.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'PROD', '10.10.100.11', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
-    (2, 1, 'esx02',       'esx02.dc1.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'PROD', '10.10.100.12', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
-    (3, 1, 'ora01',       'ora01.dc1.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP RAC',           'PROD', '10.10.110.21', 'ERP Database Team',  'HDLM',        'ONLINE'),
-    (4, 1, 'ora02',       'ora02.dc1.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP RAC',           'PROD', '10.10.110.22', 'ERP Database Team',  'HDLM',        'ONLINE'),
-    (5, 1, 'hnas5300-n1', 'hnas5300-n1.dc1.corp.local', 'NAS_NODE',   'HNAS_OS',      '14.8',   'HNAS5300-DC1-CL01',            'PROD', '10.10.40.12',  'Storage Engineering','NATIVE',      'ONLINE'),
-    (6, 2, 'esx01',       'esx01.dc2.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'DR',   '10.20.100.11', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
-    (7, 2, 'esx02',       'esx02.dc2.corp.local',       'HYPERVISOR', 'VMWARE_ESXI',  '8.0 U3', 'VMware vSphere Metro Cluster', 'DR',   '10.20.100.12', 'Virtualization Ops', 'ROUND_ROBIN', 'ONLINE'),
-    (8, 2, 'ora01',       'ora01.dc2.corp.local',       'DATABASE',   'ORACLE_LINUX', '9.4',    'Oracle 19c ERP DR Standby',    'DR',   '10.20.110.21', 'ERP Database Team',  'HDLM',        'ONLINE'),
-    (9, 2, 'hnas5300-n1', 'hnas5300-n1.dc2.corp.local', 'NAS_NODE',   'HNAS_OS',      '14.8',   'HNAS5300-DC2-CL01',            'DR',   '10.20.40.12',  'Storage Engineering','NATIVE',      'ONLINE');
+INSERT INTO server (server_id, site_id, hostname, primary_application, os_family, os_version, environment, mgmt_ip, owner_team) VALUES
+    (1, 1, 'esx01',       'VMware vSphere Metro Cluster', 'VMWARE_ESXI',  '8.0 U3', 'PROD', '10.10.100.11', 'Virtualization Ops'),
+    (2, 1, 'esx02',       'VMware vSphere Metro Cluster', 'VMWARE_ESXI',  '8.0 U3', 'PROD', '10.10.100.12', 'Virtualization Ops'),
+    (3, 1, 'ora01',       'Oracle 19c ERP RAC',           'ORACLE_LINUX', '9.4',    'PROD', '10.10.110.21', 'ERP Database Team'),
+    (4, 1, 'ora02',       'Oracle 19c ERP RAC',           'ORACLE_LINUX', '9.4',    'PROD', '10.10.110.22', 'ERP Database Team'),
+    (5, 1, 'hnas5300-n1', 'Hitachi NAS File Services',    'HNAS_OS',      '14.8',   'PROD', '10.10.40.12',  'Storage Engineering'),
+    (6, 2, 'esx01',       'VMware vSphere Metro Cluster', 'VMWARE_ESXI',  '8.0 U3', 'DR',   '10.20.100.11', 'Virtualization Ops'),
+    (7, 2, 'esx02',       'VMware vSphere Metro Cluster', 'VMWARE_ESXI',  '8.0 U3', 'DR',   '10.20.100.12', 'Virtualization Ops'),
+    (8, 2, 'ora01',       'Oracle 19c ERP DR Standby',    'ORACLE_LINUX', '9.4',    'DR',   '10.20.110.21', 'ERP Database Team'),
+    (9, 2, 'hnas5300-n1', 'Hitachi NAS File Services',    'HNAS_OS',      '14.8',   'DR',   '10.20.40.12',  'Storage Engineering');
 
 INSERT INTO server_hba (hba_id, server_id, hba_slot, wwpn, wwnn, fabric_side, speed_gbps, vendor_model, status) VALUES
     (101, 1, 'PCIe-1-P0', '21:00:00:24:ff:11:aa:01', '20:00:00:24:ff:11:aa:01', 'FABRIC-A', 32, 'QLogic QLE2772',  'ONLINE'),
@@ -77,26 +77,7 @@ INSERT INTO server_hba (hba_id, server_id, hba_slot, wwpn, wwnn, fabric_side, sp
     (114, 9, 'FC-0',      '50:01:43:80:09:dd:01:00', '50:01:43:80:09:dd:01:ff', 'FABRIC-A', 32, 'Hitachi HNAS FC', 'ONLINE');
 
 -- =============================================================================
--- 2. Unified Cross-Site Replication Policies
--- =============================================================================
-INSERT INTO replication_policy (
-    policy_id, policy_name, platform, source_site_id, target_site_id,
-    source_asset, target_asset, replication_mode, schedule_cron_or_interval,
-    rpo_target_seconds, rto_target_seconds, retention_days, bandwidth_limit_mbps,
-    compression_enabled, encryption_in_transit, failover_mode, last_run_status, last_run_at
-) VALUES
-    (10, 'POL_BLK_GAD_METRO_ZERO_RPO',   'BLOCK_GAD',        1, 2, 'VSP5600-DC1-01',    'VSP5600-DC2-01',    'SYNC_ACTIVE_ACTIVE', 'CONTINUOUS',  0,    60,    0,  0,     FALSE, TRUE, 'AUTOMATIC_QUORUM', 'HEALTHY', '2026-12-14T16:15:00Z'),
-    (11, 'POL_BLK_HUR_TIER1_ERP_DR',     'BLOCK_HUR',        1, 2, 'VSP5600-DC1-01',    'VSP5600-DC2-01',    'ASYNC_CONTINUOUS',   'CONTINUOUS',  30,   900,   0,  10000, TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:14:48Z'),
-    (12, 'POL_BLK_TC_K8S_SYNC_DR',       'BLOCK_TC',         1, 2, 'VSPE1090-DC1-02',   'VSPE1090-DC2-02',   'SYNC_ACTIVE_PASSIVE','CONTINUOUS',  0,    300,   0,  4000,  FALSE, TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:15:00Z'),
-    (13, 'POL_BLK_HTI_ORA_HOURLY_SNAP',  'BLOCK_HTI',        1, 1, 'VSP5600-DC1-01',    'VSP5600-DC1-01',    'SCHEDULED_SNAPSHOT', '0 * * * *',   3600, 300,   7,  0,     FALSE, FALSE,'LOCAL_RESTORE',    'HEALTHY', '2026-12-14T16:00:00Z'),
-    (18, 'POL_BLK_SI_ORA_NIGHTLY_CLONE', 'BLOCK_SI',         1, 1, 'VSP5600-DC1-01',    'VSP5600-DC1-01',    'SCHEDULED_SNAPSHOT', '0 2 * * *',   86400, 600,  1,  0,     FALSE, FALSE,'LOCAL_RESTORE',    'HEALTHY', '2026-12-14T07:00:00Z'),
-    (14, 'POL_NAS_CORP_SMB_REPL_15M',    'NAS_FILE_REPL',    1, 2, 'HNAS5300-DC1-CL01', 'HNAS5300-DC2-CL01', 'SCHEDULED_SNAPSHOT', 'EVERY_15M',   900,  1800, 14,  5000,  TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:15:00Z'),
-    (15, 'POL_NAS_ENG_NFS_REPL_1H',      'NAS_FILE_REPL',    1, 2, 'HNAS5300-DC1-CL01', 'HNAS5300-DC2-CL01', 'SCHEDULED_SNAPSHOT', '0 * * * *',   3600, 3600,  7,  4000,  TRUE,  TRUE, 'MANUAL_DR',        'HEALTHY', '2026-12-14T16:00:00Z'),
-    (16, 'POL_OBJ_COMPLIANCE_BIDIR',     'OBJECT_LINK_REPL', 1, 2, 'HCP-DC1-PROD01',    'HCP-DC2-PROD01',    'BI_DIRECTIONAL',     'CONTINUOUS',  60,   300, 2555, 10000, TRUE,  TRUE, 'ACTIVE_ACTIVE',    'HEALTHY', '2026-12-14T16:14:55Z'),
-    (17, 'POL_OBJ_ENTERPRISE_BIDIR',     'OBJECT_LINK_REPL', 1, 2, 'HCP-DC1-PROD01',    'HCP-DC2-PROD01',    'BI_DIRECTIONAL',     'CONTINUOUS',  300,  600,  365, 8000,  TRUE,  TRUE, 'ACTIVE_ACTIVE',    'HEALTHY', '2026-12-14T16:14:50Z');
-
--- =============================================================================
--- 3. Block Storage (Arrays, Pools, Volumes/LDEVs, V-VOLs, Ports, Host Groups, WWPNs, LUNs & Pairs)
+-- 2. Block Storage (Arrays, Pools, Volumes/LDEVs, HORCMs, Copy Groups, V-VOLs, Ports, Host Groups, WWPNs, LUNs & Pairs)
 -- =============================================================================
 INSERT INTO block_array (array_id, site_id, array_name, vendor, model, serial_number, microcode_version, mgmt_ip, total_raw_tb, usable_tb, status) VALUES
     (101, 1, 'VSP5600-DC1-01',  'Hitachi', 'VSP 5600H', 531201, '90-09-21-00/00', '10.10.20.11', 1200.0, 860.0, 'ONLINE'),
@@ -175,11 +156,24 @@ INSERT INTO block_horcm_instance (
     (2211, 202, 213, 'SHADOWIMAGE', 'SVOL',       'cci01.dc2.corp.local', 11213, 1000, 3000, 20102, '/dev/mapper/cmd_e1090_dc2',   '/etc/horcm213.conf', 2210, 'RUNNING'),
     (2220, 202, 221, 'TRUECOPY',    'SVOL',       'cci01.dc2.corp.local', 11221, 1000, 3000, 20102, '/dev/mapper/cmd_e1090_dc2',   '/etc/horcm221.conf', 1220, 'RUNNING');
 
+-- RAIDCOM Copy Groups & Paired Device Groups
+INSERT INTO block_copy_group (
+    copy_group_id, copy_group_name, copy_type,
+    pvol_array_id, pvol_device_group, pvol_horcm_id,
+    svol_array_id, svol_device_group, svol_horcm_id,
+    mirror_id, ctg_id, quorum_id, journal_id, fence_level, application, status
+) VALUES
+    (10, 'CG_VMW_PROD_GAD', 'GAD', 101, 'DG_VMW_PROD_P', 1120, 201, 'DG_VMW_PROD_S', 2120, 0, 10,   0,    NULL, 'NEVER', 'VMware vSphere Metro Cluster', 'ACTIVE'),
+    (11, 'CG_ORA_ERP_HUR',  'HUR', 101, 'DG_ORA_ERP_P',  1120, 201, 'DG_ORA_ERP_S',  2120, 0, 11,   NULL, 1,    'ASYNC', 'Oracle 19c ERP RAC',           'ACTIVE'),
+    (12, 'CG_K8S_SYNC_TC',  'TC',  102, 'DG_K8S_SYNC_P', 1220, 202, 'DG_K8S_SYNC_S', 2220, 0, 12,   NULL, NULL, 'DATA',  'Kubernetes Persistent Vols',   'ACTIVE'),
+    (13, 'CG_ORA_ERP_HTI',  'HTI', 101, 'DG_ORA_SNAP_P', 1100, 101, 'DG_ORA_SNAP_S', 1100, 0, NULL, NULL, NULL, 'NEVER', 'Oracle 19c Hourly Snapshots',  'ACTIVE'),
+    (14, 'CG_ORA_ERP_SI',   'SI',  101, 'DG_ORA_CLN_P',  1110, 101, 'DG_ORA_CLN_S',  1111, 1, 20,   NULL, NULL, 'NEVER', 'Oracle 19c Nightly Clone',     'SPLIT');
+
 -- Block V-VOLs: HTI Snapshot V-VOLs & VMware vVols
 INSERT INTO block_vvol (
     vvol_id, array_id, ldev_hex, vvol_name, vvol_type, parent_volume_id, pool_id,
     snapshot_group_name, mu_number, storage_container_name, protocol_endpoint_ldev,
-    policy_id, capacity_gb, used_delta_gb, retention_hours, pair_status, created_at
+    copy_group_id, capacity_gb, used_delta_gb, retention_hours, pair_status, created_at
 ) VALUES
     (15001, 101, '00:70:00', 'VVOL_HTI_ORA_DATA_H00', 'HTI_SNAPSHOT',       10003, 1004, 'SG_ORA_ERP_HOURLY', 0, NULL,               NULL,      13, 32768.0, 412.5, 168, 'PSUS', '2026-12-14 10:00:00-05:00'),
     (15002, 101, '00:70:01', 'VVOL_HTI_ORA_DATA_H01', 'HTI_SNAPSHOT',       10003, 1004, 'SG_ORA_ERP_HOURLY', 1, NULL,               NULL,      13, 32768.0, 198.2, 168, 'PAIR', '2026-12-14 11:00:00-05:00'),
@@ -274,13 +268,13 @@ INSERT INTO block_lun_mapping (mapping_id, array_id, hg_id, volume_id, lun_id, m
     (4021, 201, 3008, 20010, 2,   '2025-02-18T11:49:00Z'),
     (4022, 201, 3008, 20011, 3,   '2025-02-18T11:51:00Z');
 
-INSERT INTO block_replication_pair (pair_id, policy_id, pair_type, copy_group_name, pair_name, pvol_array_id, pvol_volume_id, pvol_horcm_id, svol_array_id, svol_volume_id, svol_horcm_id, quorum_id, journal_id, fence_level, pair_status, rpo_seconds, last_sync_at) VALUES
-    (5001, 10, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds01',  101, 10001, 1120, 201, 20001, 2120, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
-    (5002, 10, 'GAD', 'CG_VMW_PROD_GAD', 'vmw_ds02',  101, 10002, 1120, 201, 20002, 2120, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
-    (5003, 11, 'HUR', 'CG_ORA_ERP_HUR',  'ora_dat1',  101, 10003, 1120, 201, 20003, 2120, NULL, 1,    'ASYNC', 'PAIR', 12, '2026-12-14T16:14:48Z'),
-    (5004, 11, 'HUR', 'CG_ORA_ERP_HUR',  'ora_fra1',  101, 10004, 1120, 201, 20004, 2120, NULL, 1,    'ASYNC', 'PAIR', 14, '2026-12-14T16:14:46Z'),
-    (5005, 12, 'TC',  'CG_K8S_SYNC_TC',  'k8s_vol1',  102, 10102, 1220, 202, 20101, 2220, NULL, NULL, 'DATA',  'PAIR', 0,  '2026-12-14T16:15:00Z'),
-    (5006, 18, 'SI',  'CG_ORA_ERP_SI',   'ora_clone', 101, 10003, 1110, 101, 10012, 1111, NULL, NULL, 'NEVER', 'PSUS', 0,  '2026-12-14T07:00:00Z');
+INSERT INTO block_replication_pair (pair_id, copy_group_id, pair_type, pair_name, pvol_array_id, pvol_volume_id, pvol_horcm_id, svol_array_id, svol_volume_id, svol_horcm_id, quorum_id, journal_id, fence_level, pair_status, rpo_seconds, last_sync_at) VALUES
+    (5001, 10, 'GAD', 'vmw_ds01',  101, 10001, 1120, 201, 20001, 2120, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
+    (5002, 10, 'GAD', 'vmw_ds02',  101, 10002, 1120, 201, 20002, 2120, 0,    NULL, 'NEVER', 'PAIR', 0,  '2026-12-14T16:15:00Z'),
+    (5003, 11, 'HUR', 'ora_dat1',  101, 10003, 1120, 201, 20003, 2120, NULL, 1,    'ASYNC', 'PAIR', 12, '2026-12-14T16:14:48Z'),
+    (5004, 11, 'HUR', 'ora_fra1',  101, 10004, 1120, 201, 20004, 2120, NULL, 1,    'ASYNC', 'PAIR', 14, '2026-12-14T16:14:46Z'),
+    (5005, 12, 'TC',  'k8s_vol1',  102, 10102, 1220, 202, 20101, 2220, NULL, NULL, 'DATA',  'PAIR', 0,  '2026-12-14T16:15:00Z'),
+    (5006, 14, 'SI',  'ora_clone', 101, 10003, 1110, 101, 10012, 1111, NULL, NULL, 'NEVER', 'PSUS', 0,  '2026-12-14T07:00:00Z');
 
 -- =============================================================================
 -- 4. SAN Fibre Channel Fabric (Cisco MDS Switches w/ Mutual ISL Peer FKs, VSANs, Ports & Zones)
@@ -360,13 +354,13 @@ INSERT INTO nas_system_drive (sd_id, cluster_id, pool_id, sd_number, array_id, v
     (7177, 702, 7154, 2, 201, 20010, 0, 65536.0, 'HEALTHY', TRUE),
     (7178, 702, 7154, 3, 201, 20011, 0, 65536.0, 'HEALTHY', TRUE);
 
-INSERT INTO nas_filesystem (fs_id, cluster_id, evs_id, pool_id, fs_name, capacity_tb, used_tb, block_size_kb, dedup_enabled, worm_enabled, snapshot_reserve_pct, replication_policy_id, dr_peer_fs_name, status) VALUES
-    (7201, 701, 7101, 7151, 'FS_CORP_HOME_DC1',    80.0, 54.2, 32, TRUE, FALSE, 10, 14, 'FS_CORP_HOME_DC2',   'MOUNTED'),
-    (7202, 701, 7101, 7151, 'FS_FINANCE_SMB_DC1',  40.0, 28.9, 32, TRUE, TRUE,  15, 14, 'FS_FINANCE_SMB_DC2', 'MOUNTED'),
-    (7203, 701, 7102, 7152, 'FS_ENG_BUILDS_DC1',  100.0, 71.5, 32, TRUE, FALSE, 10, 15, 'FS_ENG_BUILDS_DC2',  'MOUNTED'),
-    (7204, 702, 7103, 7153, 'FS_CORP_HOME_DC2',    80.0, 54.1, 32, TRUE, FALSE, 10, 14, 'FS_CORP_HOME_DC1',   'MOUNTED'),
-    (7205, 702, 7103, 7153, 'FS_FINANCE_SMB_DC2',  40.0, 28.9, 32, TRUE, TRUE,  15, 14, 'FS_FINANCE_SMB_DC1', 'MOUNTED'),
-    (7206, 702, 7104, 7154, 'FS_ENG_BUILDS_DC2',  100.0, 71.2, 32, TRUE, FALSE, 10, 15, 'FS_ENG_BUILDS_DC1',  'MOUNTED');
+INSERT INTO nas_filesystem (fs_id, cluster_id, evs_id, pool_id, fs_name, capacity_tb, used_tb, block_size_kb, dedup_enabled, worm_enabled, snapshot_reserve_pct, dr_peer_fs_name, status) VALUES
+    (7201, 701, 7101, 7151, 'FS_CORP_HOME_DC1',    80.0, 54.2, 32, TRUE, FALSE, 10, 'FS_CORP_HOME_DC2',   'MOUNTED'),
+    (7202, 701, 7101, 7151, 'FS_FINANCE_SMB_DC1',  40.0, 28.9, 32, TRUE, TRUE,  15, 'FS_FINANCE_SMB_DC2', 'MOUNTED'),
+    (7203, 701, 7102, 7152, 'FS_ENG_BUILDS_DC1',  100.0, 71.5, 32, TRUE, FALSE, 10, 'FS_ENG_BUILDS_DC2',  'MOUNTED'),
+    (7204, 702, 7103, 7153, 'FS_CORP_HOME_DC2',    80.0, 54.1, 32, TRUE, FALSE, 10, 'FS_CORP_HOME_DC1',   'MOUNTED'),
+    (7205, 702, 7103, 7153, 'FS_FINANCE_SMB_DC2',  40.0, 28.9, 32, TRUE, TRUE,  15, 'FS_FINANCE_SMB_DC1', 'MOUNTED'),
+    (7206, 702, 7104, 7154, 'FS_ENG_BUILDS_DC2',  100.0, 71.2, 32, TRUE, FALSE, 10, 'FS_ENG_BUILDS_DC1',  'MOUNTED');
 
 INSERT INTO nas_vvol (vvol_id, cluster_id, evs_id, fs_id, vvol_name, root_path, status, created_at) VALUES
     (7301, 701, 7101, 7201, 'vv_corp_home',    '/home',         'ACTIVE', '2025-02-20T09:00:00Z'),
@@ -423,13 +417,13 @@ INSERT INTO object_cluster (cluster_id, site_id, cluster_name, fqdn, vendor, pro
     (801, 1, 'HCP-DC1-PROD01', 'hcp-dc1.storage.corp.local', 'Hitachi', 'HCP Classic', '9.6.1.12', 'G11/S11', 8, 'EC-6+3', 1800.0, 1142.5, 485200000, '10.10.50.10', 'HEALTHY'),
     (802, 2, 'HCP-DC2-PROD01', 'hcp-dc2.storage.corp.local', 'Hitachi', 'HCP Classic', '9.6.1.12', 'G11/S11', 8, 'EC-6+3', 1800.0, 1138.9, 484950000, '10.20.50.10', 'HEALTHY');
 
-INSERT INTO object_tenant (tenant_id, cluster_id, tenant_name, hard_quota_tb, soft_quota_pct, used_tb, object_count, auth_type, compliance_mode, replication_policy_id, peer_cluster_id, status) VALUES
-    (8101, 801, 'tenant-sec-archive', 600.0, 85, 448.2, 210500000, 'AD',    'COMPLIANCE', 16, 802, 'ACTIVE'),
-    (8102, 801, 'tenant-med-imaging', 750.0, 85, 512.4, 192300000, 'AD',    'ENTERPRISE', 17, 802, 'ACTIVE'),
-    (8103, 801, 'tenant-backup-s3',   450.0, 80, 181.9,  82400000, 'LOCAL', 'ENTERPRISE', 17, 802, 'ACTIVE'),
-    (8104, 802, 'tenant-sec-archive', 600.0, 85, 448.0, 210480000, 'AD',    'COMPLIANCE', 16, 801, 'ACTIVE'),
-    (8105, 802, 'tenant-med-imaging', 750.0, 85, 510.1, 192150000, 'AD',    'ENTERPRISE', 17, 801, 'ACTIVE'),
-    (8106, 802, 'tenant-backup-s3',   450.0, 80, 180.8,  82320000, 'LOCAL', 'ENTERPRISE', 17, 801, 'ACTIVE');
+INSERT INTO object_tenant (tenant_id, cluster_id, tenant_name, hard_quota_tb, soft_quota_pct, used_tb, object_count, auth_type, compliance_mode, peer_cluster_id, status) VALUES
+    (8101, 801, 'tenant-sec-archive', 600.0, 85, 448.2, 210500000, 'AD',    'COMPLIANCE', 802, 'ACTIVE'),
+    (8102, 801, 'tenant-med-imaging', 750.0, 85, 512.4, 192300000, 'AD',    'ENTERPRISE', 802, 'ACTIVE'),
+    (8103, 801, 'tenant-backup-s3',   450.0, 80, 181.9,  82400000, 'LOCAL', 'ENTERPRISE', 802, 'ACTIVE'),
+    (8104, 802, 'tenant-sec-archive', 600.0, 85, 448.0, 210480000, 'AD',    'COMPLIANCE', 801, 'ACTIVE'),
+    (8105, 802, 'tenant-med-imaging', 750.0, 85, 510.1, 192150000, 'AD',    'ENTERPRISE', 801, 'ACTIVE'),
+    (8106, 802, 'tenant-backup-s3',   450.0, 80, 180.8,  82320000, 'LOCAL', 'ENTERPRISE', 801, 'ACTIVE');
 
 INSERT INTO object_namespace (namespace_id, tenant_id, cluster_id, namespace_name, hard_quota_tb, used_tb, object_count, protocol_s3, protocol_hs3_rest, protocol_nfs, versioning_enabled, retention_default_days, shredding_enabled, mqe_search_enabled, status) VALUES
     (8201, 8101, 801, 'ns-sec-17a4-worm',   400.0, 312.6, 145000000, TRUE, TRUE, FALSE, TRUE, 2555, TRUE,  TRUE,  'ONLINE'),
@@ -487,15 +481,18 @@ ORDER BY s.site_id ASC;
 "
 
 echo ""
-echo "=== 2. Unified Cross-Site Replication Policies ==="
+echo "=== 2. RAIDCOM Copy Groups & Device Groups ==="
 "${SANDB_CMD[@]}" -db "${DB_PATH}" -c "
-SELECT p.policy_name, p.platform, src.site_code AS src_site, tgt.site_code AS tgt_site,
-       p.replication_mode, p.schedule_cron_or_interval AS schedule,
-       p.rpo_target_seconds AS rpo_s, p.last_run_status AS status
-FROM replication_policy p
-JOIN site src ON p.source_site_id = src.site_id
-JOIN site tgt ON p.target_site_id = tgt.site_id
-ORDER BY p.policy_id;
+SELECT cg.copy_group_name, cg.copy_type,
+       pa.array_name AS pvol_array, cg.pvol_device_group AS pvol_dg, ph.instance_number AS p_horcm,
+       sa.array_name AS svol_array, cg.svol_device_group AS svol_dg, sh.instance_number AS s_horcm,
+       cg.mirror_id AS mu, cg.ctg_id, cg.fence_level, cg.status
+FROM block_copy_group cg
+JOIN block_array pa ON cg.pvol_array_id = pa.array_id
+JOIN block_array sa ON cg.svol_array_id = sa.array_id
+LEFT JOIN block_horcm_instance ph ON cg.pvol_horcm_id = ph.horcm_id
+LEFT JOIN block_horcm_instance sh ON cg.svol_horcm_id = sh.horcm_id
+ORDER BY cg.copy_group_id;
 "
 
 echo ""
@@ -600,7 +597,7 @@ hg_lun_counts AS (
     GROUP BY hg_id
 )
 SELECT s.site_code, a.array_name, p.port_name, p.fabric_side,
-       hg.host_group_name, srv.fqdn, srv.server_role, srv.owner_team,
+       hg.host_group_name, srv.hostname, srv.primary_application, srv.owner_team,
        COALESCE(lc.mapped_luns, 0) AS luns,
        spc.total_array_ports AS array_paths,
        CASE WHEN spc.total_array_ports <= 1 THEN 'SINGLE_PATH_RISK' ELSE 'REDUNDANT' END AS path_status
@@ -613,7 +610,7 @@ JOIN server srv                ON srv.server_id = m.server_id
 JOIN server_port_counts spc    ON spc.server_id = srv.server_id AND spc.array_id = a.array_id
 LEFT JOIN hg_lun_counts lc     ON lc.hg_id = hg.hg_id
 WHERE p.port_name = 'CL1-A'
-ORDER BY site_code, array_name, path_status DESC, fqdn;
+ORDER BY site_code, array_name, path_status DESC, hostname;
 "
 
 echo ""
