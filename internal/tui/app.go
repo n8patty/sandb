@@ -563,10 +563,14 @@ func (a *App) HandleEvent(ev Event) {
 		if a.modal == ModalNone && !a.running {
 			a.focus = FocusEditor
 			ed := a.activeTab().Editor
+			if ed.InCommand() {
+				ed.insertCommandText(ev.PasteText)
+				return
+			}
 			if ed.mode == ModeVisual || ed.mode == ModeVisualLine {
 				ed.mode = ModeNormal
 			}
-			ed.searchActive = false
+			ed.cancelPrompt()
 			ed.clearPending()
 			ed.InsertText(ev.PasteText)
 			if ed.mode == ModeNormal {
@@ -578,6 +582,7 @@ func (a *App) HandleEvent(ev Event) {
 	if !ev.IsKey {
 		return
 	}
+	a.activeTab().Editor.msg = ""
 
 	// Cancel in-flight query with Ctrl-C or Esc
 	if a.running {
@@ -717,14 +722,14 @@ func (a *App) HandleEvent(ev Event) {
 		a.focus = FocusEditor
 		return
 	case KeyCtrlW:
-		if a.focus == FocusEditor && a.activeTab().Editor.Mode() == ModeInsert {
+		if ed := a.activeTab().Editor; a.focus == FocusEditor && (ed.Mode() == ModeInsert || ed.InCommand()) {
 			a.activeTab().Editor.HandleKey(ev, a.schema.Tables)
 			return
 		}
 		// Close any open prompt or half-typed command in the pane being left
 		ed := a.activeTab().Editor
 		ed.clearPending()
-		ed.searchActive = false
+		ed.cancelPrompt()
 		ed.compOpen = false
 		a.schema.Filtering = false
 		a.activeTab().Grid.Filtering = false
@@ -1548,6 +1553,8 @@ func (a *App) Render() {
 	switch {
 	case a.running:
 		edRightHint = fmt.Sprintf("%c Running %.1fs (Esc cancel)", spinnerFrames[a.runSpinner], time.Since(a.runStart).Seconds())
+	case ed.InCommand():
+		edRightHint = "[range]s/old/new/[gci] | Enter Run | Esc Cancel"
 	case ed.Mode() == ModeInsert:
 		edRightHint = "F8 Run | Tab Complete | Esc Normal"
 	case ed.Mode() == ModeVisual || ed.Mode() == ModeVisualLine:
@@ -1591,7 +1598,8 @@ func (a *App) Render() {
 		tag := " " + pend + " "
 		sc.DrawTextEllipsis(rightX+2, remY+edH-1, maxInt(1, rightW/2-3), tag, th.TopBarTZ)
 	}
-	if rightW >= 18 {
+	promptOpen := a.renderEditorPrompt(sc, ed, rightX+2, remY+edH-1, rightW-4)
+	if rightW >= 18 && !promptOpen {
 		grip := " ═ ↕ ═ "
 		gripW := utf8.RuneCountInString(grip)
 		gx := rightX + (rightW-gripW)/2
@@ -1602,6 +1610,11 @@ func (a *App) Render() {
 		sc.DrawText(gx, remY+edH-1, gripW, grip, gripStyle)
 	}
 	ed.Render(sc, th, rightX+1, remY+1, rightW-2, edH-2, a.focus == FocusEditor && a.modal == ModalNone)
+	if ed.InCommand() && a.focus == FocusEditor && a.modal == ModalNone {
+		_, cur := commandView(ed, rightW-4)
+		sc.SetCursorShape(CursorBar)
+		sc.ShowCursor(rightX+2+cur, remY+edH-1)
+	}
 
 	// Results Pane
 	resY := remY + edH
@@ -1616,6 +1629,38 @@ func (a *App) Render() {
 	if a.modal != ModalNone {
 		a.renderModal(sc)
 	}
+}
+
+// commandView returns the part of the ":" line that fits in w cells and the cursor's column in it.
+func commandView(ed *SQLEditor, w int) (string, int) {
+	line := append([]rune{':'}, ed.cmdInput...)
+	cur := ed.cmdPos + 1
+	from := maxInt(0, cur-maxInt(1, w)+1)
+	return string(line[from:minInt(len(line), from+maxInt(1, w))]), cur - from
+}
+
+// renderEditorPrompt draws the ":" line, a :s confirmation or a command result over the
+// editor's bottom border and reports whether there was one.
+func (a *App) renderEditorPrompt(sc *Screen, ed *SQLEditor, x, y, w int) bool {
+	th := a.theme
+	w = maxInt(1, w)
+	switch {
+	case ed.InCommand():
+		text, _ := commandView(ed, w)
+		sc.FillRect(x, y, w, 1, ' ', th.Base)
+		sc.DrawText(x, y, w, text, th.Base)
+	case ed.confirm != nil:
+		sc.DrawTextEllipsis(x, y, w, " "+ed.ConfirmPrompt()+" ", th.MatchHi)
+	case ed.msg != "":
+		st := th.SuccessText
+		if ed.msgErr {
+			st = th.ErrorText
+		}
+		sc.DrawTextEllipsis(x, y, w, " "+ed.msg+" ", st)
+	default:
+		return false
+	}
+	return true
 }
 
 func (a *App) renderTopBar(sc *Screen, w int) {
@@ -1844,7 +1889,7 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 		default:
 			hints = []hint{
 				{"F8", "Run"}, {"i/a/o", "Insert"}, {"v/V", "Visual"},
-				{"d/c/y/p", "Edit"}, {"u/Ctrl-R", "Undo/Redo"}, {"/", "Search"},
+				{"d/c/y/p", "Edit"}, {"u/Ctrl-R", "Undo/Redo"}, {"/", "Search"}, {":s", "Replace"},
 				{"Alt+↑↓", "Resize"}, {"F3", "History"}, {"^W hjkl", "Pane"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 			}
 		}

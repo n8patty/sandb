@@ -72,6 +72,9 @@ type SQLEditor struct {
 	lastEditSeq  []Event
 	replayingDot bool
 
+	// ":" command line and :substitute
+	exState
+
 	lastViewH int
 
 	// Autocomplete popup state
@@ -116,7 +119,7 @@ func (e *SQLEditor) SetText(s string) {
 	e.recordingDot = false
 	e.curEditSeq = nil
 	e.clearPending()
-	e.searchActive = false
+	e.cancelPrompt()
 }
 
 func (e *SQLEditor) pushUndo() {
@@ -457,7 +460,7 @@ func (e *SQLEditor) Scroll(deltaY int) {
 
 func (e *SQLEditor) Click(relX, relY, gutterW int) {
 	e.compOpen = false
-	e.searchActive = false
+	e.cancelPrompt()
 	e.clearPending()
 	targetRow := e.scrollY + relY
 	if targetRow < 0 {
@@ -792,7 +795,7 @@ func (e *SQLEditor) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) {
 			st.BG = rowBG
 			if hasVis && e.cellInVisual(lineIdx, ci, visS, visE) {
 				st = th.Selected
-			} else if matchMask != nil && matchMask[ci] {
+			} else if e.cellInConfirm(lineIdx, ci) || (matchMask != nil && matchMask[ci]) {
 				st = th.MatchHi
 			}
 			sc.SetCell(x+gutterW+vx, sy, ln[ci], st)

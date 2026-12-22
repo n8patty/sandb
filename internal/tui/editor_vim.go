@@ -25,6 +25,9 @@ func (e *SQLEditor) Mode() VimMode {
 
 // ModeLabel returns a short display badge for the active Vim mode.
 func (e *SQLEditor) ModeLabel() string {
+	if e.cmdActive {
+		return "COMMAND"
+	}
 	switch e.mode {
 	case ModeInsert:
 		return "INSERT"
@@ -54,7 +57,7 @@ func (e *SQLEditor) PendingDisplay() string {
 // HasPendingOrModalState reports whether Esc/Ctrl-C should stay inside the editor
 // (cancelling Insert/Visual/Search/Pending/Autocomplete) rather than leaving or quitting.
 func (e *SQLEditor) HasPendingOrModalState() bool {
-	return e.mode != ModeNormal || e.compOpen || e.searchActive ||
+	return e.mode != ModeNormal || e.compOpen || e.searchActive || e.cmdActive || e.confirm != nil ||
 		e.countBuf != "" || e.opCountBuf != "" || e.pendingOp != 0 || e.pendingSub != 0
 }
 
@@ -168,7 +171,15 @@ func (e *SQLEditor) exitInsertMode() {
 
 // HandleKey processes a single keyboard event using Vim modal keybindings.
 func (e *SQLEditor) HandleKey(ev Event, tables []TableMeta) {
-	if e.searchActive {
+	e.msg = ""
+	switch {
+	case e.confirm != nil:
+		e.handleConfirmKey(ev)
+		return
+	case e.cmdActive:
+		e.handleCommandKey(ev)
+		return
+	case e.searchActive:
 		e.handleSearchKey(ev)
 		return
 	}
@@ -194,6 +205,7 @@ func (e *SQLEditor) handleSearchKey(ev Event) {
 		e.searchActive = false
 		if e.searchInput != "" {
 			e.searchPattern = e.searchInput
+			e.lastPatIsSub = false
 			e.jumpSearch(e.searchBack, true)
 		}
 		e.searchInput = ""
@@ -941,6 +953,21 @@ func (e *SQLEditor) handleNormalKey(ev Event, tables []TableMeta) {
 		resetSeq()
 		return
 
+	// Command line and repeated :s
+	case ':':
+		prefill := ""
+		if hasCount {
+			prefill = ".,.+" + strconv.Itoa(minInt(count, len(e.lines)-e.row)-1)
+		}
+		e.openCommand(prefill)
+		resetSeq()
+		return
+	case '&':
+		e.clearPending()
+		e.repeatSubstitute()
+		resetSeq()
+		return
+
 	// In-buffer search
 	case '/':
 		e.clearPending()
@@ -974,6 +1001,7 @@ func (e *SQLEditor) handleNormalKey(ev Event, tables []TableMeta) {
 		e.clearPending()
 		if w := e.wordUnderCursor(); w != "" {
 			e.searchPattern = w
+			e.lastPatIsSub = false
 			e.searchBack = (r == '#')
 			e.jumpSearch(e.searchBack, false)
 		}
@@ -1138,6 +1166,12 @@ func (e *SQLEditor) handleVisualKey(ev Event) {
 	count, hasCount := e.effectiveCount()
 
 	switch r {
+	case ':':
+		s, end := e.visualBounds()
+		e.visFirst, e.visLast, e.visSet = s.row, end.row, true
+		e.mode = ModeNormal
+		e.openCommand("'<,'>")
+		return
 	case 'v':
 		e.clearPending()
 		if e.mode == ModeVisual {

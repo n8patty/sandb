@@ -371,6 +371,8 @@ func (a *App) renderHelpModal(sc *Screen) {
 		{"iw aw i' a' i\" i( a(", "Text objects with d/c/y/v (e.g. ci' di( ciw)", false},
 		{"v / V / u / Ctrl-R / .", "Visual / V-Line (u/U case) / Undo / Redo / Dot-repeat", false},
 		{"/ ? n N * #", "In-buffer search & word match", false},
+		{":%s/old/new/g", "Replace, Vim regex (:s line, V then : selection, & again)", false},
+		{"  flags g c i n", "All on line / confirm each (y n a q l) / no case / count", false},
 		{"Tab / Ctrl-N / Ctrl-P", "Insert mode schema-aware autocomplete (Ctrl-W del word)", false},
 		{"", "", false},
 		{"RESULTS GRID", "", true},

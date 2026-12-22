@@ -488,7 +488,7 @@ func TestStressVimFuzzAndInvariants(t *testing.T) {
 		'g', 'G', '{', '}', '%', 'f', 'F', 't', 'T', ';', ',',
 		'd', 'c', 'y', '>', '<', 'x', 'X', 'D', 'C', 'Y', 's', 'S', 'r', '~', 'J', 'p', 'P',
 		'i', 'I', 'a', 'A', 'o', 'O', 'v', 'V', 'u', '.', '/', '?', 'n', 'N', '*', '#',
-		'1', '2', '3', '9', '\'', '"', '(', ')', '[', ']', '{', '}', 'a', 'e', ' ', 'K', 'İ',
+		':', '&', '1', '2', '3', '9', '\'', '"', '(', ')', '[', ']', '{', '}', 'a', 'e', ' ', 'K', 'İ',
 	}
 	specialKeys := []KeyCode{
 		KeyEsc, KeyEnter, KeyBackspace, KeyDelete, KeyTab,
@@ -1087,7 +1087,7 @@ func TestStressFullAppChaosFuzz(t *testing.T) {
 	runes := []rune{
 		'i', 'a', 'o', 'v', 'V', 'd', 'c', 'y', 'p', 'u', '.', '/', '?', 'n', 'N',
 		'h', 'j', 'k', 'l', 'w', 'b', 'e', 'g', 'G', '0', '$', '%', 's', 'r', 'x',
-		'1', '2', '3', '[', ']', '+', '-', ' ', '\'', '(', ')', ';', 'A', 'K', 'İ',
+		':', '&', ',', '1', '2', '3', '[', ']', '+', '-', ' ', '\'', '(', ')', ';', 'A', 'K', 'İ',
 	}
 	buttons := []MouseButton{MouseLeft, MouseRight, MouseWheelUp, MouseWheelDown, MouseWheelLeft, MouseWheelRight}
 	actions := []MouseAction{MousePress, MouseDrag, MouseRelease}
