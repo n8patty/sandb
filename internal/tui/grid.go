@@ -40,6 +40,7 @@ type ResultGrid struct {
 	lastGutterW int
 	lastColPos  []colScreenSpan
 	lastDataH   int
+	lastAvailW  int // width left for columns after the row-number gutter
 }
 
 type colScreenSpan struct {
@@ -243,6 +244,34 @@ func (g *ResultGrid) ScrollRows(delta int) {
 	}
 }
 
+// ScrollCols scrolls horizontally by whole columns, stopping once the last column is fully visible.
+func (g *ResultGrid) ScrollCols(delta int) {
+	if g.Res == nil || len(g.Res.Columns) == 0 || g.lastAvailW <= 0 {
+		return
+	}
+	last := len(g.Res.Columns) - 1
+
+	// Leftmost column from which everything through the last column fits.
+	maxScroll := last
+	used := g.colWidths[last] + 3
+	for maxScroll > 0 && used+g.colWidths[maxScroll-1]+3 <= g.lastAvailW {
+		maxScroll--
+		used += g.colWidths[maxScroll] + 3
+	}
+	// If the pane was widened after scrolling, don't jump backwards.
+	maxScroll = maxInt(maxScroll, g.scrollCol)
+	g.scrollCol = minInt(maxInt(0, g.scrollCol+delta), maxScroll)
+
+	// Keep selCol inside the visible viewport so Render does not snap scrollCol back
+	lastVisible := g.scrollCol
+	used = g.colWidths[lastVisible] + 3
+	for lastVisible < last && used+g.colWidths[lastVisible+1]+3 <= g.lastAvailW {
+		lastVisible++
+		used += g.colWidths[lastVisible] + 3
+	}
+	g.selCol = minInt(maxInt(g.selCol, g.scrollCol), lastVisible)
+}
+
 func (g *ResultGrid) SelectedRowData() (int, sandb.Row, bool) {
 	if g.Res == nil || g.selRow < 0 || g.selRow >= len(g.viewIdx) {
 		return 0, nil, false
@@ -290,6 +319,7 @@ func (g *ResultGrid) Render(sc *Screen, th Theme, x, y, w, h int, focused bool) 
 	gutterW := gutterDigits + 2 // " # │"
 	g.lastGutterW = gutterW
 	availW := w - gutterW
+	g.lastAvailW = availW
 	if availW < 4 {
 		return
 	}

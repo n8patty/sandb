@@ -746,9 +746,18 @@ func TestStressInputParserFuzzAndEdgeCases(t *testing.T) {
 		t.Fatalf("CPR sequence ESC[24;1R misparsed as F3: ev=%+v n=%d", ev, n)
 	}
 
-	// 4. Horizontal mouse wheel (<66;10;5M / <67;10;5M) must NOT misfire as MouseWheelDown,
+	// 4. Horizontal mouse wheel (66/67, or Shift+wheel 68/69) must NOT misfire as MouseWheelDown,
 	//    and motion without button (<35;10;5M) must NOT emit a drag event!
-	for _, raw := range []string{"\x1b[<66;10;5M", "\x1b[<67;10;5M", "\x1b[<35;10;5M"} {
+	for raw, want := range map[string]MouseButton{
+		"\x1b[<66;10;5M": MouseWheelLeft, "\x1b[<67;10;5M": MouseWheelRight,
+		"\x1b[<68;10;5M": MouseWheelLeft, "\x1b[<69;10;5M": MouseWheelRight,
+	} {
+		ev, n, needMore := ParseInputEvent([]byte(raw))
+		if needMore || n != len(raw) || !ev.IsMouse || ev.MouseBtn != want {
+			t.Fatalf("horizontal wheel %q: got ev=%+v n=%d, want button %v", raw, ev, n, want)
+		}
+	}
+	for _, raw := range []string{"\x1b[<35;10;5M"} {
 		ev, n, needMore := ParseInputEvent([]byte(raw))
 		if needMore || n != len(raw) || ev.IsMouse {
 			t.Fatalf("non-action mouse seq %q should be ignored, got ev=%+v n=%d", raw, ev, n)
@@ -1080,7 +1089,7 @@ func TestStressFullAppChaosFuzz(t *testing.T) {
 		'h', 'j', 'k', 'l', 'w', 'b', 'e', 'g', 'G', '0', '$', '%', 's', 'r', 'x',
 		'1', '2', '3', '[', ']', '+', '-', ' ', '\'', '(', ')', ';', 'A', 'K', 'İ',
 	}
-	buttons := []MouseButton{MouseLeft, MouseRight, MouseWheelUp, MouseWheelDown}
+	buttons := []MouseButton{MouseLeft, MouseRight, MouseWheelUp, MouseWheelDown, MouseWheelLeft, MouseWheelRight}
 	actions := []MouseAction{MousePress, MouseDrag, MouseRelease}
 
 	for step := 0; step < 3000; step++ {

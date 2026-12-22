@@ -88,6 +88,8 @@ const (
 	MouseRight
 	MouseWheelUp
 	MouseWheelDown
+	MouseWheelLeft
+	MouseWheelRight
 )
 
 type MouseAction int
@@ -466,14 +468,20 @@ func parseCSI(data []byte) (Event, int, bool) {
 				isWheel := (btnCode & 64) != 0
 				base := btnCode & 3
 				if isWheel {
+					// 64/65 are vertical and 66/67 horizontal. Shift (+4) turns a plain
+					// wheel into a horizontal one, for mice without a tilt wheel.
+					if btnCode&4 != 0 {
+						base |= 2
+					}
 					switch base {
 					case 0:
 						ev.MouseBtn = MouseWheelUp
 					case 1:
 						ev.MouseBtn = MouseWheelDown
-					default:
-						// Ignore horizontal scroll buttons (66/67)
-						return Event{}, consumed, false
+					case 2:
+						ev.MouseBtn = MouseWheelLeft
+					case 3:
+						ev.MouseBtn = MouseWheelRight
 					}
 					ev.MouseAction = MousePress
 				} else {

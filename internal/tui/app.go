@@ -47,18 +47,20 @@ func (r rect) contains(px, py int) bool {
 }
 
 type QueryTab struct {
-	Title         string
-	Editor        *SQLEditor
-	Grid          *ResultGrid
-	ExplainLines  []string
-	ExplainScroll int
-	JSONLines     []string
-	JSONScroll    int
-	JSONDirty     bool
-	SubView       SubView
-	StatusMsg     string
-	ErrMsg        string
-	Duration      time.Duration
+	Title          string
+	Editor         *SQLEditor
+	Grid           *ResultGrid
+	ExplainLines   []string
+	ExplainScroll  int
+	ExplainHScroll int
+	JSONLines      []string
+	JSONScroll     int
+	JSONHScroll    int
+	JSONDirty      bool
+	SubView        SubView
+	StatusMsg      string
+	ErrMsg         string
+	Duration       time.Duration
 }
 
 func newQueryTab(num int, initialSQL string) *QueryTab {
@@ -93,6 +95,9 @@ type App struct {
 	nextID int
 
 	focus        FocusPane
+	prevFocus    FocusPane // last focused pane (Ctrl-W p)
+	lastRight    FocusPane // last focused pane right of the sidebar (Ctrl-W l)
+	winPending   bool      // Ctrl-W pressed, waiting for the window command key
 	showSidebar  bool
 	sidebarW     int
 	editorHeight int
@@ -161,6 +166,8 @@ func NewApp(db *sandb.DB, dbPath string) *App {
 		screen:       NewScreen(120, 36),
 		schema:       &SchemaTree{},
 		focus:        FocusEditor,
+		prevFocus:    FocusEditor,
+		lastRight:    FocusEditor,
 		showSidebar:  true,
 		sidebarW:     29,
 		editorHeight: 9,
@@ -442,6 +449,7 @@ func (a *App) handleQueryDone(qm queryResultMsg) {
 		}
 		tab.ExplainLines = lines
 		tab.ExplainScroll = 0
+		tab.ExplainHScroll = 0
 		tab.SubView = SubViewExplain
 		tab.StatusMsg = fmt.Sprintf("EXPLAIN completed in %s", formatDur(qm.dur))
 		return
@@ -452,6 +460,7 @@ func (a *App) handleQueryDone(qm queryResultMsg) {
 		tab.JSONDirty = true
 		tab.JSONLines = nil
 		tab.JSONScroll = 0
+		tab.JSONHScroll = 0
 		tab.SubView = SubViewData
 		tab.StatusMsg = fmt.Sprintf("%d rows × %d cols (%s)", len(qm.res.Rows), len(qm.res.Columns), formatDur(qm.dur))
 	} else if qm.res != nil {
@@ -533,6 +542,19 @@ func sqlContainsAnyKeyword(src string, keywords ...string) bool {
 
 // HandleEvent processes a single keyboard, mouse, or paste event.
 func (a *App) HandleEvent(ev Event) {
+	before := a.focus
+	defer func() {
+		if a.focus != before {
+			a.prevFocus = before
+		}
+		if a.focus != FocusSidebar {
+			a.lastRight = a.focus
+		}
+	}()
+
+	if ev.IsMouse || ev.IsPaste {
+		a.winPending = false
+	}
 	if ev.IsMouse {
 		a.handleMouse(ev)
 		return
@@ -580,6 +602,14 @@ func (a *App) HandleEvent(ev Event) {
 		}
 		a.handleModalKey(ev)
 		return
+	}
+
+	if a.winPending {
+		a.winPending = false
+		if ev.Key != KeyCtrlQ {
+			a.handleWindowKey(ev)
+			return
+		}
 	}
 
 	// Global shortcuts
@@ -691,13 +721,14 @@ func (a *App) HandleEvent(ev Event) {
 			a.activeTab().Editor.HandleKey(ev, a.schema.Tables)
 			return
 		}
-		if len(a.tabs) > 1 {
-			a.tabs = append(a.tabs[:a.curTab], a.tabs[a.curTab+1:]...)
-			if a.curTab >= len(a.tabs) {
-				a.curTab = len(a.tabs) - 1
-			}
-			return
-		}
+		// Close any open prompt or half-typed command in the pane being left
+		ed := a.activeTab().Editor
+		ed.clearPending()
+		ed.searchActive = false
+		ed.compOpen = false
+		a.schema.Filtering = false
+		a.activeTab().Grid.Filtering = false
+		a.winPending = true
 		return
 	case KeyAltDigit:
 		idx := int(ev.Rune - '1')
@@ -748,6 +779,76 @@ func (a *App) resizeSidebar(delta int) {
 	maxW := a.maxSidebarWidth()
 	cur := minInt(maxInt(a.sidebarW, 18), maxW)
 	a.sidebarW = minInt(maxInt(cur+delta, 18), maxW)
+}
+
+// handleWindowKey runs the command following a Ctrl-W prefix, as in Vim. As there, the
+// Ctrl modifier may still be held for the second key. Unknown keys cancel the prefix.
+func (a *App) handleWindowKey(ev Event) {
+	cmd := ev.Rune
+	switch ev.Key {
+	case KeyRune:
+	case KeyLeft, KeyCtrlLeft, KeyCtrlH, KeyBackspace:
+		cmd = 'h'
+	case KeyDown, KeyCtrlDown, KeyCtrlJ:
+		cmd = 'j'
+	case KeyUp, KeyCtrlUp, KeyCtrlK:
+		cmd = 'k'
+	case KeyRight, KeyCtrlRight, KeyCtrlL:
+		cmd = 'l'
+	case KeyCtrlW:
+		cmd = 'w'
+	case KeyCtrlP:
+		cmd = 'p'
+	default:
+		return
+	}
+
+	switch cmd {
+	case 'h':
+		if a.showSidebar {
+			a.focus = FocusSidebar
+		}
+	case 'j':
+		if a.focus == FocusEditor {
+			a.focus = FocusResults
+		}
+	case 'k':
+		if a.focus == FocusResults {
+			a.focus = FocusEditor
+		}
+	case 'l':
+		if a.focus == FocusSidebar {
+			a.focus = a.lastRight
+		}
+	case 'w':
+		a.cycleFocus()
+	case 'W':
+		switch {
+		case a.focus == FocusResults:
+			a.focus = FocusEditor
+		case a.focus == FocusEditor && a.showSidebar:
+			a.focus = FocusSidebar
+		default:
+			a.focus = FocusResults
+		}
+	case 'p':
+		if a.prevFocus != FocusSidebar || a.showSidebar {
+			a.focus = a.prevFocus
+		}
+	case 'c', 'q':
+		a.closeTab()
+	}
+}
+
+// closeTab closes the current query tab unless it is the only one.
+func (a *App) closeTab() {
+	if len(a.tabs) <= 1 {
+		return
+	}
+	a.tabs = append(a.tabs[:a.curTab], a.tabs[a.curTab+1:]...)
+	if a.curTab >= len(a.tabs) {
+		a.curTab = len(a.tabs) - 1
+	}
 }
 
 func (a *App) cycleFocus() {
@@ -1111,7 +1212,29 @@ func (a *App) switchToJSONView(tab *QueryTab) {
 		}
 		tab.JSONDirty = false
 		tab.JSONScroll = 0
+		tab.JSONHScroll = 0
 	}
+}
+
+// scrollTextH returns the new horizontal offset for a text view of width viewW,
+// stopping where the end of the longest line becomes visible.
+func scrollTextH(lines []string, cur, delta, viewW int) int {
+	longest := 0
+	for _, ln := range lines {
+		longest = maxInt(longest, utf8.RuneCountInString(ln))
+	}
+	return minInt(maxInt(0, cur+delta), maxInt(0, longest-viewW))
+}
+
+// dropRunes returns s without its first n runes.
+func dropRunes(s string, n int) string {
+	for i := range s {
+		if n <= 0 {
+			return s[i:]
+		}
+		n--
+	}
+	return ""
 }
 
 func (a *App) handleMouse(ev Event) {
@@ -1161,6 +1284,28 @@ func (a *App) handleMouse(ev Event) {
 			case SubViewJSON:
 				tab.JSONScroll = maxInt(0, tab.JSONScroll+delta)
 			}
+		}
+		return
+	}
+
+	// Horizontal wheel (or Shift+wheel) over the Results pane
+	if ev.MouseBtn == MouseWheelLeft || ev.MouseBtn == MouseWheelRight {
+		if !a.resultsRect.contains(mx, my) {
+			return
+		}
+		dir := -1
+		if ev.MouseBtn == MouseWheelRight {
+			dir = 1
+		}
+		tab := a.activeTab()
+		viewW := a.resultsRect.w - 4
+		switch tab.SubView {
+		case SubViewData:
+			tab.Grid.ScrollCols(dir)
+		case SubViewExplain:
+			tab.ExplainHScroll = scrollTextH(tab.ExplainLines, tab.ExplainHScroll, dir*6, viewW)
+		case SubViewJSON:
+			tab.JSONHScroll = scrollTextH(tab.JSONLines, tab.JSONHScroll, dir*6, viewW)
 		}
 		return
 	}
@@ -1650,7 +1795,7 @@ func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
 			tab.ExplainScroll = maxS
 		}
 		for i := 0; i < inH && tab.ExplainScroll+i < len(tab.ExplainLines); i++ {
-			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, tab.ExplainLines[tab.ExplainScroll+i], th.SynFunc)
+			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, dropRunes(tab.ExplainLines[tab.ExplainScroll+i], tab.ExplainHScroll), th.SynFunc)
 		}
 
 	case SubViewJSON:
@@ -1664,7 +1809,7 @@ func (a *App) renderResultsPane(sc *Screen, x, y, w, h int) {
 			tab.JSONScroll = maxS
 		}
 		for i := 0; i < inH && tab.JSONScroll+i < len(tab.JSONLines); i++ {
-			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, tab.JSONLines[tab.JSONScroll+i], th.SynString)
+			sc.DrawTextEllipsis(inX+1, inY+i, inW-2, dropRunes(tab.JSONLines[tab.JSONScroll+i], tab.JSONHScroll), th.SynString)
 		}
 	}
 }
@@ -1680,7 +1825,7 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 		hints = []hint{
 			{"Enter", "Preview"}, {"Space", "Expand"}, {"d", "Describe"},
 			{"i", "Indexes"}, {"c", "Constraints"}, {"s", "Template"},
-			{"/", "Filter"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+			{"/", "Filter"}, {"^W hjkl", "Pane"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 		}
 	case FocusEditor:
 		switch a.activeTab().Editor.Mode() {
@@ -1700,14 +1845,21 @@ func (a *App) renderBottomBar(sc *Screen, w, y int) {
 			hints = []hint{
 				{"F8", "Run"}, {"i/a/o", "Insert"}, {"v/V", "Visual"},
 				{"d/c/y/p", "Edit"}, {"u/Ctrl-R", "Undo/Redo"}, {"/", "Search"},
-				{"Alt+↑↓", "Resize"}, {"F3", "History"}, {"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+				{"Alt+↑↓", "Resize"}, {"F3", "History"}, {"^W hjkl", "Pane"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
 			}
 		}
 	case FocusResults:
 		hints = []hint{
 			{"F8", "Run"}, {"Enter", "Inspect"}, {"o", "Sort"}, {"/", "Filter"},
 			{"1/2/3", "Data/Plan/JSON"}, {"Alt+↑↓/+/-", "Resize"}, {"Ctrl-S", "Export"},
-			{"F2", "Focus"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+			{"^W hjkl", "Pane"}, {"F1", "Help"}, {"Ctrl-Q", "Quit"},
+		}
+	}
+
+	if a.winPending {
+		hints = []hint{
+			{"Ctrl-W", "Window"}, {"h/j/k/l", "Go to pane"}, {"w/W", "Next/Prev"},
+			{"p", "Last pane"}, {"c", "Close tab"}, {"Esc", "Cancel"},
 		}
 	}
 
