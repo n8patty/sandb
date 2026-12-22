@@ -9,6 +9,8 @@
 #   - The links to sites, arrays and volumes may be NULL, as may smu_ip, admin_ip
 #     and tier_class, so NAS data can be loaded first and linked later.
 #   - span_instance_id is TEXT, because HNAS pool IDs can exceed a 64-bit INTEGER.
+#   - nas_filesystem has object_replication_target (NULL if HNAS does not report it),
+#     and nas_cifs_share has access_config, the hosts allowed to connect.
 #   - nas_evs has no VLAN or Active Directory columns.
 #   - EVS and filesystem names are unique per cluster, not across all clusters.
 #   - block_volume has no pool_id, because block_pool is not created.
@@ -172,6 +174,7 @@ CREATE TABLE IF NOT EXISTS nas_filesystem (
     worm_enabled          BOOLEAN NOT NULL DEFAULT FALSE,
     snapshot_reserve_pct  INTEGER NOT NULL DEFAULT 10 CHECK (snapshot_reserve_pct BETWEEN 0 AND 90),
     dr_peer_fs_name       TEXT,
+    object_replication_target BOOLEAN,
     status                TEXT NOT NULL DEFAULT 'MOUNTED' CHECK (status IN ('MOUNTED', 'UNMOUNTED', 'READ_ONLY', 'OFFLINE')),
     CONSTRAINT uq_nas_fs_cl_name UNIQUE (cluster_id, fs_name),
     CONSTRAINT chk_nas_fs_used CHECK (used_tb <= capacity_tb)
@@ -234,6 +237,7 @@ CREATE TABLE IF NOT EXISTS nas_cifs_share (
     show_snapshots    BOOLEAN NOT NULL DEFAULT TRUE,
     follow_symlinks   BOOLEAN NOT NULL DEFAULT FALSE,
     max_users         INTEGER NOT NULL DEFAULT 0 CHECK (max_users >= 0),
+    access_config     TEXT NOT NULL,
     share_permissions TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'DISABLED')),
     CONSTRAINT uq_nas_cifs_evs_name UNIQUE (evs_id, share_name)
