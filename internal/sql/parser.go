@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -66,6 +67,31 @@ type parser struct {
 	lex  *Lexer
 	cur  Token
 	peek Token
+
+	depth int // current nesting of expressions and subqueries
+}
+
+// Limits on statement shape. Parsing, planning and evaluation all recurse over the syntax
+// tree, and exhausting the Go stack kills the process rather than failing the query.
+const (
+	maxNesting       = 1000
+	maxOperatorChain = 50000
+)
+
+// nest enters one nesting level; the caller must undo it with p.depth--.
+func (p *parser) nest() error {
+	p.depth++
+	if p.depth > maxNesting {
+		return p.errorf("statement is nested too deeply (limit %d)", maxNesting)
+	}
+	return nil
+}
+
+func chainLength(e Expr) int {
+	if b, ok := e.(*BinaryExpr); ok {
+		return b.chain
+	}
+	return 0
 }
 
 func newParser(src string) *parser {
@@ -1882,6 +1908,10 @@ func (p *parser) parseDeleteStmt() (*DeleteStmt, error) {
 // --- SELECT Parsing ---
 
 func (p *parser) parseSelectStmt() (*SelectStmt, error) {
+	defer func() { p.depth-- }()
+	if err := p.nest(); err != nil {
+		return nil, err
+	}
 	var ctes []CTE
 	if p.cur.Kind == KwWITH {
 		p.advance()
@@ -2386,6 +2416,10 @@ func infixPrecedence(k TokenKind) int {
 }
 
 func (p *parser) parseExpr(minPrec int) (Expr, error) {
+	defer func() { p.depth-- }()
+	if err := p.nest(); err != nil {
+		return nil, err
+	}
 	left, err := p.parsePrefix()
 	if err != nil {
 		return nil, err
@@ -2474,7 +2508,11 @@ func (p *parser) parseExprContinuing(left Expr, minPrec int) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			left = &BinaryExpr{Op: op, Left: left, Right: right}
+			chain := max(chainLength(left), chainLength(right)) + 1
+			if chain > maxOperatorChain {
+				return nil, p.errorf("expression has too many operators (limit %d)", maxOperatorChain)
+			}
+			left = &BinaryExpr{Op: op, Left: left, Right: right, chain: chain}
 		}
 	}
 	return left, nil
@@ -2612,6 +2650,10 @@ func (p *parser) parsePrefix() (Expr, error) {
 
 	case TokMinus, TokPlus:
 		p.advance()
+		if tok.Kind == TokMinus && p.cur.Kind == TokInt && p.cur.Text == "9223372036854775808" {
+			p.advance()
+			return &LiteralExpr{Val: types.IntValue(math.MinInt64)}, nil
+		}
 		inner, err := p.parseExpr(precUnary)
 		if err != nil {
 			return nil, err
@@ -2619,7 +2661,7 @@ func (p *parser) parsePrefix() (Expr, error) {
 		// Fold negative numeric literal immediately for cleaner AST & index bounds.
 		if tok.Kind == TokMinus {
 			if lit, ok := inner.(*LiteralExpr); ok {
-				if lit.Val.Type == types.TypeInt {
+				if lit.Val.Type == types.TypeInt && lit.Val.Int != math.MinInt64 {
 					return &LiteralExpr{Val: types.IntValue(-lit.Val.Int)}, nil
 				}
 				if lit.Val.Type == types.TypeFloat {

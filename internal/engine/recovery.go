@@ -3,8 +3,10 @@ package engine
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"sandb/internal/btree"
 	"sandb/internal/catalog"
 	"sandb/internal/storage"
 	"sandb/internal/txn"
@@ -216,6 +218,11 @@ func (e *Engine) recoverFromWAL(walPath string, checkpointLSN uint64) (uint64, e
 			if err != nil {
 				return maxLSN, err
 			}
+			if hasOversizedKey(tblOps, idxOps) {
+				// Older versions logged such commits before rejecting them. The client was told
+				// that the commit failed, so it must not be replayed.
+				continue
+			}
 			if err := e.applyOpsAtTS(tblOps, idxOps, rec.LSN, false); err != nil {
 				return maxLSN, err
 			}
@@ -231,6 +238,20 @@ func (e *Engine) recoverFromWAL(walPath string, checkpointLSN uint64) (uint64, e
 		e.txMgr.SetFloorTS(rec.LSN)
 	}
 	return maxLSN, nil
+}
+
+func hasOversizedKey(tblOps []walTableOp, idxOps []walIndexOp) bool {
+	for _, op := range tblOps {
+		if len(op.LogicalKey) > txn.MaxLogicalKeyLen {
+			return true
+		}
+	}
+	for _, op := range idxOps {
+		if len(op.LogicalKey) > txn.MaxLogicalKeyLen {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
@@ -254,7 +275,12 @@ func (e *Engine) replayDDL(p *ddlWALPayload, lsn uint64) error {
 			}
 			td, ok := e.cat.GetTableByID(idx.TableID)
 			if ok {
-				return e.backfillIndex(td, idx, itree, lsn)
+				err := e.backfillIndex(td, idx, itree, lsn)
+				if errors.Is(err, btree.ErrKeyTooLarge) {
+					// Logged by an older version that then reported failure.
+					return e.cat.DropIndex(idx.Name)
+				}
+				return err
 			}
 		}
 	case ddlDropIndex:

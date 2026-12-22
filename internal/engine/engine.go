@@ -90,8 +90,15 @@ type Engine struct {
 	meta   storage.MetaState
 	metaMu sync.Mutex
 	ddlMu  sync.Mutex
-	ckptMu sync.RWMutex // RLock during Apply, Lock during Checkpoint
-	closed bool
+	// ckptMu is held shared from before a commit is logged until it is applied, and exclusively
+	// by Checkpoint, so that truncating the WAL never discards a commit whose pages have not
+	// been flushed.
+	ckptMu sync.RWMutex
+
+	layoutMu  sync.RWMutex
+	layoutSeq atomic.Uint64     // odd while stored tuples are being rewritten
+	alteredTS map[uint32]uint64 // guarded by commitOrderMu, see invalidatePendingWrites
+	closed    bool
 }
 
 // Open creates or opens a database according to opts, running crash recovery automatically.
@@ -159,12 +166,15 @@ func Open(opts Options) (*Engine, error) {
 		funcCache:     make(map[string]compiledFunc),
 		goFuncs:       make(map[string]goFuncEntry),
 		tableCommitTS: make(map[uint32]uint64),
+		alteredTS:     make(map[uint32]uint64),
 		meta:          meta,
 	}
 	eng.defaultLoc.Store(time.UTC)
 
 	// Phase 2 Recovery: replay committed WAL records with LSN > CheckpointLSN!
-	startLSN := meta.CheckpointLSN
+	// New LSNs must start above every timestamp handed out before: the transaction counter can
+	// be ahead of the log, and commits below the visible timestamp would leak into snapshots.
+	startLSN := max(meta.NextTxID, meta.CheckpointLSN)
 	if !inMemory {
 		walPath := opts.Path + ".wal"
 		maxLSN, err := eng.recoverFromWAL(walPath, meta.CheckpointLSN)
@@ -325,30 +335,42 @@ func (e *Engine) CommitTx(tx *txn.Tx) error {
 	}
 
 	isSerial := tx.Isolation == txn.IsolationSerializable
+	var err error
 	if isSerial {
 		e.commitOrderMu.Lock()
-		if err := e.validateSerializableCommit(tx); err != nil {
-			e.commitOrderMu.Unlock()
-			_ = e.RollbackTx(tx)
-			return err
-		}
+		err = e.validateSerializableCommit(tx)
 	} else {
 		e.commitOrderMu.RLock()
+	}
+	if err == nil {
+		err = e.reconcileSchema(tx)
+	}
+	if err == nil {
+		err = tx.CheckKeySizes()
+	}
+	if err != nil {
+		if isSerial {
+			e.commitOrderMu.Unlock()
+		} else {
+			e.commitOrderMu.RUnlock()
+		}
+		_ = e.RollbackTx(tx)
+		return err
 	}
 
 	// Build WAL payload + collect ops for ordered Group Commit apply!
 	payload, tblOps, idxOps := encodeTxnWAL(tx)
 
+	e.ckptMu.RLock()
 	commitLSN, err := e.wal.AppendAndApply(storage.WALRecordTxnCommit, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
 		err := e.applyOpsAtTS(tblOps, idxOps, lsn, true)
 		if err == nil {
 			e.recordTableCommitTS(tblOps, lsn)
 			e.txMgr.SetFloorTS(lsn)
 		}
-		e.ckptMu.RUnlock()
 		return err
 	})
+	e.ckptMu.RUnlock()
 	if isSerial {
 		e.commitOrderMu.Unlock()
 	} else {
@@ -509,6 +531,7 @@ func (e *Engine) Prepare(query string) (*PreparedStmt, error) {
 
 // ExecPrepared executes a PreparedStmt with parameter values.
 func (e *Engine) ExecPrepared(ctx context.Context, sess *Session, ps *PreparedStmt, params []types.Value) (*Result, error) {
+	planSeq := e.stableLayoutSeq()
 	// Re-compile transparently if DDL changed schema since Prepare!
 	if ps.schemaVer != e.cat.SchemaVersion() {
 		fresh, err := e.Prepare(ps.query)
@@ -517,14 +540,15 @@ func (e *Engine) ExecPrepared(ctx context.Context, sess *Session, ps *PreparedSt
 		}
 		ps = fresh
 	}
-	return e.execStmt(ctx, sess, ps.stmt, ps.plan, params)
+	return e.execStmtPlanned(ctx, sess, ps.stmt, ps.plan, planSeq, params)
 }
 
 // Exec executes a SQL string (using the parse/plan cache automatically for zero-overhead OLTP!).
 func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params []types.Value) (*Result, error) {
+	planSeq := e.stableLayoutSeq()
 	ver := e.cat.SchemaVersion()
 	if cached, ok := e.planCache.Get(query, ver); ok {
-		return e.execStmt(ctx, sess, cached.Stmt, cached.Plan, params)
+		return e.execStmtPlanned(ctx, sess, cached.Stmt, cached.Plan, planSeq, params)
 	}
 
 	stmts, err := sql.ParseMulti(query)
@@ -549,7 +573,7 @@ func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params [
 			Stmt:      stmt,
 			Plan:      plan,
 		})
-		return e.execStmt(ctx, sess, stmt, plan, params)
+		return e.execStmtPlanned(ctx, sess, stmt, plan, planSeq, params)
 	}
 
 	// Multiple semicolon-separated statements (provide a scoped Session so BEGIN/COMMIT & SET TIME ZONE work in scripts)
@@ -560,7 +584,7 @@ func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params [
 	}
 	var lastRes *Result
 	for _, st := range stmts {
-		r, err := e.execStmt(ctx, sess, st, nil, params)
+		r, err := e.execStmt(ctx, sess, st, params)
 		if err != nil {
 			return nil, err
 		}
@@ -569,7 +593,75 @@ func (e *Engine) Exec(ctx context.Context, sess *Session, query string, params [
 	return lastRes, nil
 }
 
-func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cachedPlan planner.PlanNode, params []types.Value) (*Result, error) {
+func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, params []types.Value) (*Result, error) {
+	return e.execStmtPlanned(ctx, sess, stmt, nil, e.stableLayoutSeq(), params)
+}
+
+// execStmtPlanned executes stmt. cachedPlan, if not nil, was built no earlier than planSeq.
+func (e *Engine) execStmtPlanned(ctx context.Context, sess *Session, stmt sql.Stmt, cachedPlan planner.PlanNode, planSeq uint64, params []types.Value) (*Result, error) {
+	res, err := e.dispatchStmt(ctx, sess, stmt, cachedPlan, planSeq, params)
+	if res != nil {
+		res.CommandTag = commandTag(stmt, res)
+	}
+	return res, err
+}
+
+// commandTag returns PostgreSQL's completion tag for stmt. Client drivers parse it, for example
+// to report the number of affected rows.
+func commandTag(stmt sql.Stmt, res *Result) string {
+	switch stmt.(type) {
+	case *sql.InsertStmt:
+		return fmt.Sprintf("INSERT 0 %d", res.RowsAffected)
+	case *sql.UpdateStmt:
+		return fmt.Sprintf("UPDATE %d", res.RowsAffected)
+	case *sql.DeleteStmt:
+		return fmt.Sprintf("DELETE %d", res.RowsAffected)
+	case *sql.CopyStmt:
+		return fmt.Sprintf("COPY %d", res.RowsAffected)
+	case *sql.BeginStmt:
+		return "BEGIN"
+	case *sql.CommitStmt:
+		return "COMMIT"
+	case *sql.RollbackStmt:
+		return "ROLLBACK"
+	case *sql.SavepointStmt:
+		return "SAVEPOINT"
+	case *sql.ReleaseSavepointStmt:
+		return "RELEASE"
+	case *sql.SetTransactionStmt, *sql.SetTimeZoneStmt:
+		return "SET"
+	case *sql.CreateSchemaStmt:
+		return "CREATE SCHEMA"
+	case *sql.DropSchemaStmt:
+		return "DROP SCHEMA"
+	case *sql.CreateTableStmt:
+		return "CREATE TABLE"
+	case *sql.DropTableStmt:
+		return "DROP TABLE"
+	case *sql.CreateIndexStmt:
+		return "CREATE INDEX"
+	case *sql.DropIndexStmt:
+		return "DROP INDEX"
+	case *sql.CreateFunctionStmt:
+		return "CREATE FUNCTION"
+	case *sql.DropFunctionStmt:
+		return "DROP FUNCTION"
+	case *sql.AlterTableStmt:
+		return "ALTER TABLE"
+	case *sql.AnalyzeStmt:
+		return "ANALYZE"
+	case *sql.VacuumStmt:
+		return "VACUUM"
+	case *sql.CheckpointStmt:
+		return "CHECKPOINT"
+	case *sql.ExplainStmt:
+		return "EXPLAIN"
+	default:
+		return fmt.Sprintf("SELECT %d", len(res.Rows))
+	}
+}
+
+func (e *Engine) dispatchStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cachedPlan planner.PlanNode, planSeq uint64, params []types.Value) (*Result, error) {
 	switch s := stmt.(type) {
 	case *sql.BeginStmt:
 		if sess == nil {
@@ -734,15 +826,17 @@ func (e *Engine) execStmt(ctx context.Context, sess *Session, stmt sql.Stmt, cac
 		}, nil
 
 	case *sql.SelectStmt:
-		plan := cachedPlan
-		if plan == nil {
-			var err error
-			plan, err = planner.New(e.cat).PlanSelect(s)
-			if err != nil {
-				return nil, err
+		return e.stableSchema(planSeq, func(attempt int) (*Result, error) {
+			plan := cachedPlan
+			if plan == nil || attempt > 0 {
+				var err error
+				plan, err = planner.New(e.cat).PlanSelect(s)
+				if err != nil {
+					return nil, err
+				}
 			}
-		}
-		return e.execSelectPlan(ctx, sess, plan, params)
+			return e.execSelectPlan(ctx, sess, plan, params)
+		})
 
 	case *sql.InsertStmt:
 		loc := e.effectiveLocation(sess)
@@ -972,23 +1066,28 @@ func (e *Engine) runWriteTx(sess *Session, fn func(tx *txn.Tx) (*Result, error))
 		}
 		sess.tx.HasExecutedStmt = true
 		snap := sess.tx.SnapshotWrites()
-		res, err := fn(sess.tx)
+		res, err := e.writeSafely(sess.tx, func() { sess.tx.RestoreWrites(snap) }, fn)
 		if err != nil {
 			sess.tx.RestoreWrites(snap)
 			return nil, err
 		}
 		return res, nil
 	}
-	tx := e.BeginTx(false)
-	res, err := fn(tx)
-	if err != nil {
-		_ = e.RollbackTx(tx)
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		tx := e.BeginTx(false)
+		res, err := e.writeSafely(tx, func() { tx.RestoreWrites(txn.WriteSnapshot{}) }, fn)
+		if err != nil {
+			_ = e.RollbackTx(tx)
+		} else {
+			err = e.CommitTx(tx)
+		}
+		if err == nil {
+			return res, nil
+		}
+		if !isSchemaRace(err) || attempt >= maxSchemaRetries {
+			return nil, err
+		}
 	}
-	if err := e.CommitTx(tx); err != nil {
-		return nil, err
-	}
-	return res, nil
 }
 
 // runUpsertAutoCommit executes an auto-commit INSERT ... ON CONFLICT statement in READ COMMITTED
@@ -999,7 +1098,7 @@ func (e *Engine) runUpsertAutoCommit(fn func(tx *txn.Tx) (*Result, error)) (*Res
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		tx := e.BeginTxWithOptions(false, txn.IsolationReadCommitted)
-		res, err := fn(tx)
+		res, err := e.writeSafely(tx, func() { tx.RestoreWrites(txn.WriteSnapshot{}) }, fn)
 		if err == nil {
 			if cerr := e.CommitTx(tx); cerr == nil {
 				return res, nil
@@ -1009,7 +1108,7 @@ func (e *Engine) runUpsertAutoCommit(fn func(tx *txn.Tx) (*Result, error)) (*Res
 		} else {
 			_ = e.RollbackTx(tx)
 		}
-		if errors.Is(err, txn.ErrWriteConflict) {
+		if errors.Is(err, txn.ErrWriteConflict) || isSchemaRace(err) {
 			lastErr = err
 			runtime.Gosched()
 			if attempt >= 4 {
@@ -1065,9 +1164,20 @@ func (e *Engine) execExplain(ctx context.Context, sess *Session, stmt *sql.Expla
 	return &Result{Columns: []string{"QUERY PLAN"}, Rows: rows}, nil
 }
 
+// beginMaintenance excludes DDL and checkpoints, but not commits, until the returned function runs.
+func (e *Engine) beginMaintenance() func() {
+	e.ddlMu.Lock()
+	e.ckptMu.RLock()
+	return func() {
+		e.ckptMu.RUnlock()
+		e.ddlMu.Unlock()
+	}
+}
+
 // --- Maintenance: ANALYZE, VACUUM, CHECKPOINT, Stats ---
 
 func (e *Engine) execAnalyze(tableName string) (*Result, error) {
+	defer e.beginMaintenance()()
 	var tables []*catalog.TableDef
 	if tableName != "" {
 		td, ok := e.cat.GetTable(tableName)
@@ -1207,8 +1317,7 @@ func (e *Engine) Vacuum() (int64, error) {
 		return nil
 	}
 
-	e.ckptMu.RLock()
-	defer e.ckptMu.RUnlock()
+	defer e.beginMaintenance()()
 	for _, td := range e.cat.ListTables() {
 		if tt, ok := e.cat.GetTableTree(td.ID); ok {
 			if err := cleanTree(tt); err != nil {

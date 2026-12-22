@@ -17,6 +17,10 @@ var (
 	ErrReadOnlyTx           = errors.New("cannot execute write statement in a read-only transaction")
 	ErrSerializationFailure = errors.New("could not serialize access due to read/write dependencies among transactions")
 	ErrSavepointNotFound    = errors.New("savepoint does not exist")
+	// ErrSchemaChanged reports that a table was altered or dropped by another session while a
+	// transaction held uncommitted writes to it.
+	ErrSchemaChanged = errors.New("table was altered or dropped by a concurrent session, please retry transaction")
+	ErrKeyTooLong    = errors.New("primary key or index key is too long")
 )
 
 // IsolationLevel controls MVCC visibility and conflict detection semantics for a Tx.
@@ -60,6 +64,7 @@ const (
 // Tx represents an active MVCC transaction.
 type Tx struct {
 	ID              uint64
+	BeginTS         uint64 // snapshot when the transaction began; unlike ReadTS it never advances
 	ReadTS          uint64
 	CommitTS        uint64
 	ReadOnly        bool
@@ -81,6 +86,8 @@ type Tx struct {
 	// Held row-level exclusive write locks
 	HeldLocks []LockKey
 	lockSet   map[LockKey]struct{}
+
+	undo undoLog
 
 	mgr *Manager
 }
@@ -124,6 +131,7 @@ func (tx *Tx) TableBuf(tableID uint32) *TableWriteBuf {
 	b, ok := tx.TableWrites[tableID]
 	if !ok {
 		b = NewTableWriteBuf(tableID)
+		b.undo = &tx.undo
 		tx.TableWrites[tableID] = b
 	}
 	return b
@@ -137,6 +145,7 @@ func (tx *Tx) IndexBuf(indexID uint32) *IndexWriteBuf {
 	b, ok := tx.IndexWrites[indexID]
 	if !ok {
 		b = NewIndexWriteBuf(indexID)
+		b.undo = &tx.undo
 		tx.IndexWrites[indexID] = b
 	}
 	return b
@@ -157,53 +166,63 @@ func (tx *Tx) HasWrites() bool {
 	return false
 }
 
-// WriteSnapshot captures a transaction's write buffers for statement-level rollback.
-type WriteSnapshot struct {
-	tableWrites map[uint32]*TableWriteBuf
-	indexWrites map[uint32]*IndexWriteBuf
+// CheckKeySizes rejects writes whose encoded keys cannot be stored in a B+Tree. It must run
+// before the writes are logged: a WAL record that cannot be applied would break recovery.
+func (tx *Tx) CheckKeySizes() error {
+	for _, tb := range tx.TableWrites {
+		if tb.oversized {
+			return fmt.Errorf("%w (maximum is %d bytes)", ErrKeyTooLong, MaxLogicalKeyLen)
+		}
+	}
+	for _, ib := range tx.IndexWrites {
+		if ib.oversized {
+			return fmt.Errorf("%w (maximum is %d bytes)", ErrKeyTooLong, MaxLogicalKeyLen)
+		}
+	}
+	return nil
 }
 
-// SnapshotWrites saves a copy of the transaction's current write buffers.
+// WriteSnapshot is a position in a transaction's undo log. The zero value is the state before
+// the first write.
+type WriteSnapshot struct{ pos int }
+
+// undoLog records how to revert each buffered write. Taking a snapshot is O(1), so a
+// transaction may run any number of statements without copying its pending writes.
+type undoLog struct {
+	enabled bool // set by the first snapshot; auto-commit statements never need one
+	entries []func()
+}
+
+func (u *undoLog) add(revert func()) {
+	if u.enabled {
+		u.entries = append(u.entries, revert)
+	}
+}
+
+// SnapshotWrites marks the current state of the transaction's write buffers.
 func (tx *Tx) SnapshotWrites() WriteSnapshot {
-	var snap WriteSnapshot
-	if len(tx.TableWrites) > 0 {
-		snap.tableWrites = make(map[uint32]*TableWriteBuf, len(tx.TableWrites))
-		for id, tb := range tx.TableWrites {
-			snap.tableWrites[id] = tb.Clone()
+	if !tx.undo.enabled {
+		if tx.HasWrites() {
+			panic("txn: the first snapshot must precede the first write")
 		}
+		tx.undo.enabled = true
 	}
-	if len(tx.IndexWrites) > 0 {
-		snap.indexWrites = make(map[uint32]*IndexWriteBuf, len(tx.IndexWrites))
-		for id, ib := range tx.IndexWrites {
-			snap.indexWrites[id] = ib.Clone()
-		}
-	}
-	return snap
+	return WriteSnapshot{pos: len(tx.undo.entries)}
 }
 
-// Clone creates an independent copy of snap so repeated ROLLBACK TO SAVEPOINT calls
-// always restore the exact original state without mutating the saved snapshot.
-func (s WriteSnapshot) Clone() WriteSnapshot {
-	var cp WriteSnapshot
-	if len(s.tableWrites) > 0 {
-		cp.tableWrites = make(map[uint32]*TableWriteBuf, len(s.tableWrites))
-		for id, tb := range s.tableWrites {
-			cp.tableWrites[id] = tb.Clone()
-		}
-	}
-	if len(s.indexWrites) > 0 {
-		cp.indexWrites = make(map[uint32]*IndexWriteBuf, len(s.indexWrites))
-		for id, ib := range s.indexWrites {
-			cp.indexWrites[id] = ib.Clone()
-		}
-	}
-	return cp
-}
-
-// RestoreWrites rolls back a transaction's write buffers to a previously captured snapshot.
+// RestoreWrites reverts all writes buffered since snap was taken. Snapshots taken after snap
+// become invalid; snap itself can be restored again.
 func (tx *Tx) RestoreWrites(snap WriteSnapshot) {
-	tx.TableWrites = snap.tableWrites
-	tx.IndexWrites = snap.indexWrites
+	if snap.pos == 0 {
+		tx.TableWrites = nil
+		tx.IndexWrites = nil
+	} else {
+		for i := len(tx.undo.entries) - 1; i >= snap.pos; i-- {
+			tx.undo.entries[i]()
+		}
+	}
+	clear(tx.undo.entries[snap.pos:])
+	tx.undo.entries = tx.undo.entries[:snap.pos]
 }
 
 // Savepoint pushes a named savepoint onto tx's savepoint stack.
@@ -219,7 +238,7 @@ func (tx *Tx) Savepoint(name string) {
 func (tx *Tx) RollbackToSavepoint(name string) error {
 	for i := len(tx.Savepoints) - 1; i >= 0; i-- {
 		if strings.EqualFold(tx.Savepoints[i].Name, name) {
-			tx.RestoreWrites(tx.Savepoints[i].Snap.Clone())
+			tx.RestoreWrites(tx.Savepoints[i].Snap)
 			tx.Savepoints = tx.Savepoints[:i+1]
 			return nil
 		}
@@ -304,6 +323,7 @@ func (m *Manager) BeginWithOptions(readOnly bool, isolation IsolationLevel) *Tx 
 
 	return &Tx{
 		ID:        id,
+		BeginTS:   readTS,
 		ReadTS:    readTS,
 		ReadOnly:  readOnly,
 		Isolation: isolation,

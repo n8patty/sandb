@@ -200,8 +200,21 @@ type BoundCase struct {
 	Else    BoundExpr
 }
 
-func (*BoundCase) boundExprNode()   {}
-func (e *BoundCase) String() string { return "CASE ... END" }
+func (*BoundCase) boundExprNode() {}
+func (e *BoundCase) String() string {
+	var sb strings.Builder
+	sb.WriteString("CASE")
+	if e.Operand != nil {
+		sb.WriteString(" " + e.Operand.String())
+	}
+	for _, w := range e.Whens {
+		fmt.Fprintf(&sb, " WHEN %s THEN %s", w.When, w.Then)
+	}
+	if e.Else != nil {
+		sb.WriteString(" ELSE " + e.Else.String())
+	}
+	return sb.String() + " END"
+}
 
 type BoundCast struct {
 	Expr   BoundExpr

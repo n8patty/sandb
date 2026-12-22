@@ -509,6 +509,7 @@ type BinaryExpr struct {
 	Op    TokenKind // +, -, *, /, %, ||, =, !=, <, <=, >, >=, AND, OR
 	Left  Expr
 	Right Expr
+	chain int // longest path of BinaryExpr nodes below and including this one
 }
 
 func (*BinaryExpr) exprNode() {}

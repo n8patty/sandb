@@ -314,7 +314,7 @@ func (e *Engine) execCopy(ctx context.Context, sess *Session, stmt *sql.CopyStmt
 		}
 	}
 
-	res, err := e.execStmt(ctx, sess, selStmt, nil, params)
+	res, err := e.execStmt(ctx, sess, selStmt, params)
 	if err != nil {
 		return nil, err
 	}
@@ -407,7 +407,7 @@ func (e *Engine) ExportDatabaseJSON(ctx context.Context, w io.Writer, pretty boo
 			Columns: []sql.SelectItem{{Star: true}},
 			From:    &sql.TableNameRef{Name: td.Name},
 		}
-		res, err := e.execStmt(ctx, sess, sel, nil, nil)
+		res, err := e.execStmt(ctx, sess, sel, nil)
 		if err != nil {
 			return err
 		}
@@ -445,7 +445,7 @@ func (e *Engine) ExportDatabaseCSVDir(ctx context.Context, dir string) (int, err
 			Columns: []sql.SelectItem{{Star: true}},
 			From:    &sql.TableNameRef{Name: td.Name},
 		}
-		res, err := e.execStmt(ctx, sess, sel, nil, nil)
+		res, err := e.execStmt(ctx, sess, sel, nil)
 		if err != nil {
 			return 0, err
 		}

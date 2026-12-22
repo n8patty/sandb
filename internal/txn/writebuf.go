@@ -5,6 +5,10 @@ import (
 	"sort"
 )
 
+// MaxLogicalKeyLen is the longest key accepted before the 8-byte version suffix is added.
+// It matches btree.MaxKeyLen.
+const MaxLogicalKeyLen = 1800 - 8
+
 // RowWrite represents a buffered INSERT, UPDATE, or DELETE on a table's primary B+Tree.
 type RowWrite struct {
 	LogicalKey []byte
@@ -24,6 +28,33 @@ type TableWriteBuf struct {
 	Ops     map[string]RowWrite
 	sorted  []string
 	dirty   bool
+	// oversized is set once any buffered key exceeds MaxLogicalKeyLen.
+	oversized bool
+	undo      *undoLog
+}
+
+// set stores op under k and records how to revert it.
+func (b *TableWriteBuf) set(k string, op RowWrite) {
+	prev, existed := b.Ops[k]
+	if b.undo != nil && b.undo.enabled {
+		oversized := b.oversized
+		b.undo.add(func() {
+			b.oversized = oversized
+			if existed {
+				b.Ops[k] = prev
+			} else {
+				delete(b.Ops, k)
+				b.dirty = true
+			}
+		})
+	}
+	if !existed {
+		b.dirty = true
+	}
+	if !op.IsDelete && len(k) > MaxLogicalKeyLen {
+		b.oversized = true
+	}
+	b.Ops[k] = op
 }
 
 func NewTableWriteBuf(tableID uint32) *TableWriteBuf {
@@ -34,44 +65,23 @@ func NewTableWriteBuf(tableID uint32) *TableWriteBuf {
 }
 
 func (b *TableWriteBuf) Put(logicalKey, tupleBytes []byte) {
-	k := string(logicalKey)
-	if _, exists := b.Ops[k]; !exists {
-		b.dirty = true
-	}
-	b.Ops[k] = RowWrite{
+	b.set(string(logicalKey), RowWrite{
 		LogicalKey: append([]byte(nil), logicalKey...),
 		TupleBytes: append([]byte(nil), tupleBytes...),
 		IsDelete:   false,
-	}
+	})
 }
 
 func (b *TableWriteBuf) Delete(logicalKey []byte) {
-	k := string(logicalKey)
-	if _, exists := b.Ops[k]; !exists {
-		b.dirty = true
-	}
-	b.Ops[k] = RowWrite{
+	b.set(string(logicalKey), RowWrite{
 		LogicalKey: append([]byte(nil), logicalKey...),
 		IsDelete:   true,
-	}
+	})
 }
 
 func (b *TableWriteBuf) Get(logicalKey []byte) (RowWrite, bool) {
 	op, ok := b.Ops[string(logicalKey)]
 	return op, ok
-}
-
-// Clone makes a shallow copy of the buffered operations for statement-level rollback.
-func (b *TableWriteBuf) Clone() *TableWriteBuf {
-	cp := &TableWriteBuf{
-		TableID: b.TableID,
-		Ops:     make(map[string]RowWrite, len(b.Ops)),
-		dirty:   true,
-	}
-	for k, v := range b.Ops {
-		cp.Ops[k] = v
-	}
-	return cp
 }
 
 // SortedKeys returns all modified logical keys in ascending byte order.
@@ -134,6 +144,32 @@ type IndexWriteBuf struct {
 	uniqueLive map[string][]byte // O(1) lookup for UNIQUE prefix -> active pkBytes in this tx
 	sorted     []string
 	dirty      bool
+	oversized  bool
+	undo       *undoLog
+}
+
+// set stores op under k and records how to revert it.
+func (b *IndexWriteBuf) set(k string, op IndexWrite) {
+	prev, existed := b.Ops[k]
+	if b.undo != nil && b.undo.enabled {
+		oversized := b.oversized
+		b.undo.add(func() {
+			b.oversized = oversized
+			if existed {
+				b.Ops[k] = prev
+			} else {
+				delete(b.Ops, k)
+				b.dirty = true
+			}
+		})
+	}
+	if !existed {
+		b.dirty = true
+	}
+	if !op.IsDelete && len(k) > MaxLogicalKeyLen {
+		b.oversized = true
+	}
+	b.Ops[k] = op
 }
 
 func NewIndexWriteBuf(indexID uint32) *IndexWriteBuf {
@@ -144,14 +180,10 @@ func NewIndexWriteBuf(indexID uint32) *IndexWriteBuf {
 }
 
 func (b *IndexWriteBuf) Put(logicalKey []byte) {
-	k := string(logicalKey)
-	if _, exists := b.Ops[k]; !exists {
-		b.dirty = true
-	}
-	b.Ops[k] = IndexWrite{
+	b.set(string(logicalKey), IndexWrite{
 		LogicalKey: append([]byte(nil), logicalKey...),
 		IsDelete:   false,
-	}
+	})
 }
 
 func (b *IndexWriteBuf) PutUnique(logicalKey, prefix, pkBytes []byte) {
@@ -160,26 +192,38 @@ func (b *IndexWriteBuf) PutUnique(logicalKey, prefix, pkBytes []byte) {
 		if b.uniqueLive == nil {
 			b.uniqueLive = make(map[string][]byte)
 		}
+		b.saveUnique(string(prefix))
 		b.uniqueLive[string(prefix)] = append([]byte(nil), pkBytes...)
 	}
 }
 
 func (b *IndexWriteBuf) Delete(logicalKey []byte) {
-	k := string(logicalKey)
-	if _, exists := b.Ops[k]; !exists {
-		b.dirty = true
-	}
-	b.Ops[k] = IndexWrite{
+	b.set(string(logicalKey), IndexWrite{
 		LogicalKey: append([]byte(nil), logicalKey...),
 		IsDelete:   true,
-	}
+	})
 }
 
 func (b *IndexWriteBuf) DeleteUnique(logicalKey, prefix []byte) {
 	b.Delete(logicalKey)
 	if b.uniqueLive != nil && len(prefix) > 0 {
+		b.saveUnique(string(prefix))
 		delete(b.uniqueLive, string(prefix))
 	}
+}
+
+func (b *IndexWriteBuf) saveUnique(prefix string) {
+	if b.undo == nil || !b.undo.enabled {
+		return
+	}
+	prev, existed := b.uniqueLive[prefix]
+	b.undo.add(func() {
+		if existed {
+			b.uniqueLive[prefix] = prev
+		} else {
+			delete(b.uniqueLive, prefix)
+		}
+	})
 }
 
 // UniqueLookup returns (pkBytes, true) in O(1) if this tx has a live pending entry for prefix.
@@ -194,25 +238,6 @@ func (b *IndexWriteBuf) UniqueLookup(prefix []byte) ([]byte, bool) {
 func (b *IndexWriteBuf) Get(logicalKey []byte) (IndexWrite, bool) {
 	op, ok := b.Ops[string(logicalKey)]
 	return op, ok
-}
-
-// Clone makes a shallow copy of the buffered index operations for statement-level rollback.
-func (b *IndexWriteBuf) Clone() *IndexWriteBuf {
-	cp := &IndexWriteBuf{
-		IndexID: b.IndexID,
-		Ops:     make(map[string]IndexWrite, len(b.Ops)),
-		dirty:   true,
-	}
-	for k, v := range b.Ops {
-		cp.Ops[k] = v
-	}
-	if len(b.uniqueLive) > 0 {
-		cp.uniqueLive = make(map[string][]byte, len(b.uniqueLive))
-		for k, v := range b.uniqueLive {
-			cp.uniqueLive[k] = v
-		}
-	}
-	return cp
 }
 
 func (b *IndexWriteBuf) SortedKeys() []string {

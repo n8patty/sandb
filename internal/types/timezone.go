@@ -141,6 +141,35 @@ func parseFixedOffsetZone(s string) (*time.Location, bool) {
 // trailing IANA/abbreviation timezone names ("2026-12-14 16:00:00 America/Chicago"),
 // and zone-less timestamps (interpreted in defaultLoc, defaulting to UTC).
 func ParseTimestampInZone(s string, defaultLoc *time.Location) (time.Time, error) {
+	t, err := parseTimestampInZone(s, defaultLoc)
+	if err == nil {
+		err = checkTimestampRange(t)
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t, nil
+}
+
+// checkTimestampRange rejects instants that do not fit in 64-bit Unix nanoseconds (about
+// 1677-09-21 to 2262-04-11); time.Time.UnixNano silently wraps outside that range.
+func checkTimestampRange(t time.Time) error {
+	if !time.Unix(0, t.UnixNano()).Equal(t) {
+		return fmt.Errorf("%w: %s", ErrTimestampOutOfRange, t.Format("2006-01-02 15:04:05"))
+	}
+	return nil
+}
+
+// TimestampFromUnix builds a TIMESTAMPTZ from Unix seconds and nanoseconds with range checking.
+func TimestampFromUnix(sec, nsec int64, displayTZ string) (Value, error) {
+	t := time.Unix(sec, nsec)
+	if err := checkTimestampRange(t); err != nil {
+		return NullValue(), err
+	}
+	return TimestamptzValue(t.UTC(), displayTZ), nil
+}
+
+func parseTimestampInZone(s string, defaultLoc *time.Location) (time.Time, error) {
 	if defaultLoc == nil {
 		defaultLoc = time.UTC
 	}
@@ -272,6 +301,9 @@ func ApplyAtTimeZone(v Value, tzName string, sessionLoc *time.Location) (Value, 
 			v = TimestamptzValue(t, "")
 		} else {
 			t, err := parseWallClockInLoc(strings.TrimSpace(v.Str), time.UTC)
+			if err == nil {
+				err = checkTimestampRange(t)
+			}
 			if err != nil {
 				return NullValue(), err
 			}

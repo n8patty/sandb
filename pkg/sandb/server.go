@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"sandb/internal/engine"
 )
@@ -20,6 +23,9 @@ type Server struct {
 	listener net.Listener
 	wg       sync.WaitGroup
 	closed   chan struct{}
+
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
 }
 
 // ListenAndServePG starts a PostgreSQL wire-protocol v3 TCP server on addr (e.g., ":5432").
@@ -32,6 +38,7 @@ func (db *DB) ListenAndServePG(addr string) (*Server, error) {
 		db:       db,
 		listener: ln,
 		closed:   make(chan struct{}),
+		conns:    make(map[net.Conn]struct{}),
 	}
 	srv.wg.Add(1)
 	go srv.acceptLoop()
@@ -42,13 +49,21 @@ func (s *Server) Addr() net.Addr {
 	return s.listener.Addr()
 }
 
+// Close stops accepting connections, disconnects all clients (rolling back their open
+// transactions) and waits for running queries to finish.
 func (s *Server) Close() error {
+	s.mu.Lock()
 	select {
 	case <-s.closed:
+		s.mu.Unlock()
 		return nil
 	default:
 		close(s.closed)
 	}
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
 	err := s.listener.Close()
 	s.wg.Wait()
 	return err
@@ -63,15 +78,60 @@ func (s *Server) acceptLoop() {
 			case <-s.closed:
 				return
 			default:
+				// Typically out of file descriptors; do not spin until some are released.
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
+		}
+		if !s.track(conn) {
+			_ = conn.Close()
+			return
 		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
+			defer s.untrack(c)
 			s.handleConn(c)
 		}(conn)
 	}
+}
+
+// track registers conn, or reports false if the server is already closed.
+func (s *Server) track(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		return false
+	default:
+		s.conns[conn] = struct{}{}
+		return true
+	}
+}
+
+func (s *Server) untrack(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+}
+
+// exec runs query, turning a panic into an error so that one bad query cannot take down the
+// server and every other client with it.
+func (s *Server) exec(sess *engine.Session, query string) (res *engine.Result, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Fprintf(os.Stderr, "sandb: panic while executing a query: %v\n%s", p, debug.Stack())
+			res, err = nil, fmt.Errorf("internal error: %v", p)
+		}
+	}()
+	return s.db.eng.Exec(context.Background(), sess, query, nil)
+}
+
+func txStatus(sess *engine.Session) []byte {
+	if sess.InTx() {
+		return []byte{'T'}
+	}
+	return []byte{'I'}
 }
 
 func (s *Server) handleConn(conn net.Conn) {
@@ -120,6 +180,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 
 	// Command loop
+	skipToSync := false
 	for {
 		msgType, err := br.ReadByte()
 		if err != nil {
@@ -149,24 +210,31 @@ func (s *Server) handleConn(conn net.Conn) {
 			if query == "" {
 				writePGMsg(bw, 'I', nil)
 			} else {
-				res, err := s.db.eng.Exec(context.Background(), sess, query, nil)
+				res, err := s.exec(sess, query)
 				if err != nil {
 					writePGError(bw, err.Error())
 				} else {
 					writePGResult(bw, res)
 				}
 			}
-			txStatus := byte('I')
-			if sess.InTx() {
-				txStatus = 'T'
+			writePGMsg(bw, 'Z', txStatus(sess))
+			if err := bw.Flush(); err != nil {
+				return
 			}
-			writePGMsg(bw, 'Z', []byte{txStatus})
+		case 'S': // Sync ends a failed extended-query sequence
+			skipToSync = false
+			writePGMsg(bw, 'Z', txStatus(sess))
 			if err := bw.Flush(); err != nil {
 				return
 			}
 		default:
+			// The extended protocol is not supported. Report that once, then ignore messages up
+			// to Sync as the protocol requires, so that the client stays in step.
+			if skipToSync {
+				continue
+			}
+			skipToSync = true
 			writePGError(bw, fmt.Sprintf("unsupported message type %q", msgType))
-			writePGMsg(bw, 'Z', []byte{'I'})
 			if err := bw.Flush(); err != nil {
 				return
 			}
@@ -243,14 +311,11 @@ func writePGResult(w *bufio.Writer, res *engine.Result) {
 			}
 			writePGMsg(w, 'D', dr)
 		}
-		tag := fmt.Sprintf("SELECT %d\x00", len(res.Rows))
-		writePGMsg(w, 'C', []byte(tag))
-		return
 	}
 
-	tag := res.Message
+	tag := res.CommandTag
 	if tag == "" {
-		tag = fmt.Sprintf("OK %d", res.RowsAffected)
+		tag = "OK"
 	}
 	writePGMsg(w, 'C', append([]byte(tag), 0))
 }

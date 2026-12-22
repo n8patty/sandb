@@ -202,7 +202,7 @@ func FromInterface(x any) (Value, error) {
 	case int64:
 		return IntValue(v), nil
 	case uint:
-		return IntValue(int64(v)), nil
+		return FromInterface(uint64(v))
 	case uint8:
 		return IntValue(int64(v)), nil
 	case uint16:
@@ -210,6 +210,9 @@ func FromInterface(x any) (Value, error) {
 	case uint32:
 		return IntValue(int64(v)), nil
 	case uint64:
+		if v > math.MaxInt64 {
+			return NullValue(), ErrIntegerOutOfRange
+		}
 		return IntValue(int64(v)), nil
 	case float32:
 		return FloatValue(float64(v)), nil
@@ -220,6 +223,9 @@ func FromInterface(x any) (Value, error) {
 	case []byte:
 		return BlobValue(v), nil
 	case time.Time:
+		if err := checkTimestampRange(v); err != nil {
+			return NullValue(), err
+		}
 		tzName := "UTC"
 		if loc := v.Location(); loc != nil && loc != time.UTC {
 			tzName = loc.String()
@@ -415,14 +421,14 @@ func CastInZone(v Value, target DataType, defaultLoc *time.Location) (Value, err
 		case TypeBool:
 			return IntValue(v.Int), nil
 		case TypeFloat:
-			return IntValue(int64(v.AsFloat())), nil
+			return floatToInt(v.AsFloat())
 		case TypeText:
 			s := strings.TrimSpace(v.Str)
 			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 				return IntValue(i), nil
 			}
 			if f, err := strconv.ParseFloat(s, 64); err == nil {
-				return IntValue(int64(f)), nil
+				return floatToInt(f)
 			}
 			return NullValue(), fmt.Errorf("cannot cast %q to INTEGER", v.Str)
 		case TypeTimestamp, TypeTimestamptz:

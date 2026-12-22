@@ -76,8 +76,7 @@ func (e *Engine) UnregisterScalarFunc(name string) {
 // --- DDL: CREATE [OR REPLACE] FUNCTION / DROP FUNCTION / SHOW FUNCTIONS ---
 
 func (e *Engine) execCreateFunction(stmt *sql.CreateFunctionStmt, loc *time.Location) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	if executor.IsBuiltinFunction(stmt.Name) {
 		return nil, fmt.Errorf("cannot create function %q: conflicts with built-in SQL function", stmt.Name)
@@ -144,8 +143,6 @@ func (e *Engine) execCreateFunction(stmt *sql.CreateFunctionStmt, loc *time.Loca
 		OrReplace: stmt.OrReplace,
 	})
 	_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.cat.CreateFunction(fnDef, stmt.OrReplace); err != nil {
 			return err
 		}
@@ -164,8 +161,7 @@ func (e *Engine) execCreateFunction(stmt *sql.CreateFunctionStmt, loc *time.Loca
 }
 
 func (e *Engine) execDropFunction(stmt *sql.DropFunctionStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	exists, err := e.cat.ValidateDropFunction(stmt.Name, stmt.IfExists)
 	if err != nil {
@@ -181,8 +177,6 @@ func (e *Engine) execDropFunction(stmt *sql.DropFunctionStmt) (*Result, error) {
 		IfExists:     stmt.IfExists,
 	})
 	_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.cat.DropFunction(stmt.Name, stmt.IfExists); err != nil {
 			return err
 		}

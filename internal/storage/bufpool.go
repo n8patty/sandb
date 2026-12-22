@@ -61,6 +61,9 @@ type BufferPool struct {
 	allocMu    sync.Mutex
 	totalPages uint32
 	freePages  []PageID
+	// flPages hold the on-disk freelist written by the last checkpoint. They become
+	// reusable once the next checkpoint supersedes that freelist.
+	flPages []PageID
 
 	// Metrics & checkpoint signal.
 	dirtyCount atomic.Int64
@@ -235,9 +238,11 @@ func (bp *BufferPool) FreePage(id PageID) {
 	if id < 2 {
 		return
 	}
+	var freed *Frame
 	sh := bp.shardFor(id)
 	sh.mu.Lock()
 	if f, ok := sh.pages[id]; ok {
+		freed = f
 		if f.dirty.Swap(false) {
 			bp.dirtyCount.Add(-1)
 		}
@@ -245,6 +250,11 @@ func (bp *BufferPool) FreePage(id PageID) {
 		delete(sh.pages, id)
 	}
 	sh.mu.Unlock()
+
+	// Recycle the frame unless a reader still pins it (then clock sweep reclaims it later).
+	if freed != nil && freed.pinCount.CompareAndSwap(0, 1) {
+		bp.returnUnusedFrame(freed)
+	}
 
 	bp.allocMu.Lock()
 	bp.freePages = append(bp.freePages, id)
@@ -296,6 +306,16 @@ func (bp *BufferPool) Stats() (uint64, uint64, int, int64) {
 	return bp.hits.Load(), bp.misses.Load(), n, bp.dirtyCount.Load()
 }
 
+// newReservedFrame allocates a frame that is already pinned by the caller.
+func newReservedFrame() *Frame {
+	f := new(Frame)
+	f.pinCount.Store(1)
+	return f
+}
+
+// acquireFrame returns a frame owned exclusively by the caller. The frame is not in any
+// shard yet, so ownership is expressed by pinCount == 1: the clock sweep must never hand
+// out a frame that another goroutine acquired but has not published.
 func (bp *BufferPool) acquireFrame() *Frame {
 	bp.clockMu.Lock()
 	defer bp.clockMu.Unlock()
@@ -307,7 +327,15 @@ func (bp *BufferPool) acquireFrame() *Frame {
 	}
 
 	if len(bp.frames) < bp.maxFrames {
-		f := new(Frame)
+		f := newReservedFrame()
+		bp.frames = append(bp.frames, f)
+		return f
+	}
+
+	// In-memory stores never write dirty pages back, and a pool that is almost entirely
+	// dirty has nothing to evict: sweeping it for every allocation would be quadratic.
+	if bp.store.IsMemory() || bp.dirtyCount.Load() >= int64(len(bp.frames)-len(bp.frames)/16) {
+		f := newReservedFrame()
 		bp.frames = append(bp.frames, f)
 		return f
 	}
@@ -324,7 +352,13 @@ func (bp *BufferPool) acquireFrame() *Frame {
 		bp.clockHand++
 
 		if !cand.inPool.Load() {
-			return cand
+			if cand.pinCount.CompareAndSwap(0, 1) {
+				if !cand.inPool.Load() {
+					return cand
+				}
+				cand.pinCount.Add(-1)
+			}
+			continue
 		}
 		if cand.dirty.Load() || cand.pinCount.Load() > 0 {
 			continue
@@ -339,6 +373,7 @@ func (bp *BufferPool) acquireFrame() *Frame {
 		sh.mu.Lock()
 		if cur, ok := sh.pages[pid]; ok && cur == cand && !cand.dirty.Load() && cand.pinCount.Load() == 0 {
 			delete(sh.pages, pid)
+			cand.pinCount.Store(1)
 			cand.inPool.Store(false)
 			sh.mu.Unlock()
 			return cand
@@ -348,11 +383,13 @@ func (bp *BufferPool) acquireFrame() *Frame {
 
 	// Soft-cap fallback: all frames are currently dirty or pinned (e.g. giant transaction).
 	// Grow temporarily; Checkpoint() will flush and shrink back to maxFrames.
-	f := new(Frame)
+	f := newReservedFrame()
 	bp.frames = append(bp.frames, f)
 	return f
 }
 
+// returnUnusedFrame gives back a frame reserved by acquireFrame. It stays pinned while on
+// the free list so the clock sweep cannot hand it out a second time.
 func (bp *BufferPool) returnUnusedFrame(f *Frame) {
 	bp.clockMu.Lock()
 	bp.freePool = append(bp.freePool, f)
@@ -366,64 +403,47 @@ func (bp *BufferPool) returnUnusedFrame(f *Frame) {
 // Caller MUST quiesce B+Tree writers during Checkpoint so the snapshot of dirty pages
 // is structurally consistent (readers may continue running concurrently).
 func (bp *BufferPool) Checkpoint(meta MetaState, onPostFlush func() error) (MetaState, error) {
-	// 1. Persist in-memory freelist into dedicated freelist pages if needed.
+	// 1. Persist the in-memory freelist into dedicated pages. Those pages are taken from the
+	// freelist itself, and the pages used by the previous checkpoint are recycled, so repeated
+	// checkpoints do not grow the file.
 	meta.FreeListHead = InvalidPageID
-	bp.allocMu.Lock()
-	freeCopy := append([]PageID(nil), bp.freePages...)
-	bp.allocMu.Unlock()
+	var flFrames []*Frame
+	if !bp.store.IsMemory() {
+		const maxPerPage = (PageSize - PageHeaderSize) / 4
+		bp.allocMu.Lock()
+		bp.freePages = append(bp.freePages, bp.flPages...)
+		bp.flPages = nil
+		for remaining := len(bp.freePages); remaining > 0; {
+			// Each block consumes one free page to describe up to maxPerPage others.
+			n := len(bp.freePages)
+			bp.flPages = append(bp.flPages, bp.freePages[n-1])
+			bp.freePages = bp.freePages[:n-1]
+			remaining -= 1 + maxPerPage
+		}
+		rest := bp.freePages
+		for _, flID := range bp.flPages {
+			chunk := rest[:min(len(rest), maxPerPage)]
+			rest = rest[len(chunk):]
 
-	if len(freeCopy) > 0 && !bp.store.IsMemory() {
-		// Reserve pages from freeCopy or extend totalPages to store the freelist chain.
-		// Each freelist page holds up to (PageSize - PageHeaderSize)/4 = 2038 PageIDs.
-		maxPerPage := (PageSize - PageHeaderSize) / 4
-		var head PageID
-		for len(freeCopy) > 0 {
-			take := len(freeCopy)
-			if take > maxPerPage {
-				take = maxPerPage
-			}
-			chunk := freeCopy[:take]
-			freeCopy = freeCopy[take:]
-
-			// Allocate a page for this freelist block.
-			bp.allocMu.Lock()
-			flID := PageID(bp.totalPages)
-			bp.totalPages++
-			bp.allocMu.Unlock()
-
-			frame := bp.acquireFrame()
+			// These frames never enter the pool: nothing reads freelist pages at runtime.
+			frame := &Frame{pageID: flID}
 			frame.Data.Init(flID, PageTypeFreeList)
-			frame.Data.SetRightSibling(head)
+			frame.Data.SetRightSibling(meta.FreeListHead)
 			frame.Data.SetExtra(uint32(len(chunk)))
 			for i, pid := range chunk {
 				binary.LittleEndian.PutUint32(frame.Data[PageHeaderSize+i*4:], uint32(pid))
 			}
-			frame.pageID = flID
-			frame.dirty.Store(true)
-			frame.inPool.Store(true)
-			bp.dirtyCount.Add(1)
-
-			sh := bp.shardFor(flID)
-			sh.mu.Lock()
-			sh.pages[flID] = frame
-			sh.mu.Unlock()
-
-			head = flID
+			flFrames = append(flFrames, frame)
+			meta.FreeListHead = flID
 		}
-		meta.FreeListHead = head
-		// Restore freeCopy? No — those IDs are still free in memory too! Wait:
-		// If we keep running after checkpoint, bp.freePages STILL has those IDs AND if we
-		// reuse them later, the old freelist pages won't be read unless we crash.
-		// To keep freelist pages clean across multiple checkpoints, pop them back out
-		// right after flushing (or track flPages to reclaim on next checkpoint).
-		// Even simpler: don't reuse flPages until next restart; freelist pages are tiny (1 page per 2038 freed pages = 0.05%).
+		bp.allocMu.Unlock()
 	}
 
 	meta.TotalPages = bp.TotalPages()
 	meta.Generation++
 
 	// 2. Collect all dirty frames and update their checksums.
-	var dirtyFrames []*Frame
+	dirtyFrames := flFrames
 	for i := range bp.shards {
 		sh := &bp.shards[i]
 		sh.mu.RLock()
@@ -614,13 +634,19 @@ func RecoverCheckpointFile(store PageStore) error {
 		}
 		return err
 	}
+	// Keep the journal if replaying it fails: the database file may be half-written, and the
+	// journal is then the only intact copy of those pages.
+	discard := true
 	defer func() {
 		_ = f.Close()
-		_ = os.Remove(ckptPath)
+		if discard {
+			_ = os.Remove(ckptPath)
+		}
 	}()
 
 	st, err := f.Stat()
 	if err != nil {
+		discard = false
 		return err
 	}
 	if st.Size() < 24 {
@@ -630,6 +656,7 @@ func RecoverCheckpointFile(store PageStore) error {
 
 	data, err := io.ReadAll(f)
 	if err != nil {
+		discard = false
 		return err
 	}
 	if len(data) < 24 {
@@ -661,6 +688,7 @@ func RecoverCheckpointFile(store PageStore) error {
 	}
 
 	// Complete & valid checkpoint! Apply all pages to store idempotently.
+	discard = false
 	pos := 12
 	var p Page
 	for i := 0; i < pageCount; i++ {
@@ -672,7 +700,11 @@ func RecoverCheckpointFile(store PageStore) error {
 			return fmt.Errorf("replay checkpoint page %d: %w", pid, err)
 		}
 	}
-	return store.Sync()
+	if err := store.Sync(); err != nil {
+		return err
+	}
+	discard = true
+	return nil
 }
 
 type crc32cWriter struct {

@@ -48,7 +48,7 @@ func (e *Engine) GetRowByPK(tx *txn.Tx, td *catalog.TableDef, pkLogicalKey []byt
 	// 2. O(log N) MVCC lookup in primary B+Tree: single-lock GetAtOrAfter((pkLogicalKey, ^readTS))!
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
-		return nil, false, fmt.Errorf("table tree not found for %s", td.Name)
+		return nil, false, fmt.Errorf("%w: table %s", errRelationDropped, td.Name)
 	}
 	readTS := e.effectiveReadTS(tx)
 	var seekBuf [64]byte
@@ -125,7 +125,7 @@ func (e *Engine) ScanTable(
 ) (executor.RowIter, error) {
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
-		return nil, fmt.Errorf("table tree not found for %s", td.Name)
+		return nil, fmt.Errorf("%w: table %s", errRelationDropped, td.Name)
 	}
 	if tx != nil {
 		tx.RecordTableScan(td.ID)
@@ -445,9 +445,12 @@ func (e *Engine) ScanIndex(
 	projCols []int,
 	needPK bool,
 ) (executor.RowIter, error) {
+	if tx != nil && !idx.ValidFor(tx.BeginTS) {
+		return e.scanIndexFromTable(tx, td, idx, startKey, endKey, endInclusive, reverse, projCols, needPK)
+	}
 	itree, ok := e.cat.GetIndexTree(idx.ID)
 	if !ok {
-		return nil, fmt.Errorf("index tree not found for %s", idx.Name)
+		return nil, fmt.Errorf("%w: index %s", errRelationDropped, idx.Name)
 	}
 	if tx != nil {
 		tx.RecordTableScan(td.ID)

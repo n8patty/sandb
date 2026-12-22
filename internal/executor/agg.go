@@ -32,19 +32,25 @@ func newAggState(spec planner.AggSpec) aggState {
 	return st
 }
 
-func (a *aggState) update(v types.Value, isStar bool) {
+func (a *aggState) update(v types.Value, isStar bool) error {
 	if isStar {
 		a.count++
-		return
+		return nil
 	}
 	if v.IsNull() {
-		return
+		return nil
+	}
+	if a.kind == planner.AggSum || a.kind == planner.AggAvg {
+		var err error
+		if v, err = types.ToNumeric(v); err != nil {
+			return err
+		}
 	}
 	if a.distinct {
 		h := types.HashValue(types.FNVOffset64, v)
 		for _, prev := range a.seen[h] {
 			if types.Compare(prev, v) == 0 {
-				return
+				return nil
 			}
 		}
 		a.seen[h] = append(a.seen[h], v)
@@ -56,7 +62,11 @@ func (a *aggState) update(v types.Value, isStar bool) {
 	case planner.AggSum:
 		a.hasVal = true
 		if v.Type == types.TypeInt && !a.isFloat {
-			a.sumInt += v.Int
+			sum, err := types.AddInt(a.sumInt, v.Int)
+			if err != nil {
+				return err
+			}
+			a.sumInt = sum
 		} else {
 			if !a.isFloat {
 				a.sumFloat = float64(a.sumInt)
@@ -78,6 +88,7 @@ func (a *aggState) update(v types.Value, isStar bool) {
 			a.hasVal = true
 		}
 	}
+	return nil
 }
 
 func (a *aggState) result() types.Value {
@@ -150,6 +161,9 @@ func (o *HashAggOp) compute(ctx *ExecCtx) error {
 			states[i] = newAggState(sp)
 		}
 		for {
+			if err := ctx.Ctx.Err(); err != nil {
+				return err
+			}
 			b, err := o.child.NextBatch(ctx)
 			if err != nil {
 				return err
@@ -160,13 +174,17 @@ func (o *HashAggOp) compute(ctx *ExecCtx) error {
 			for _, r := range b.Rows {
 				for i, sp := range o.plan.Aggs {
 					if sp.Arg == nil {
-						states[i].update(types.NullValue(), true)
+						if err := states[i].update(types.NullValue(), true); err != nil {
+							return err
+						}
 					} else {
 						v, err := Eval(sp.Arg, r, ctx)
 						if err != nil {
 							return err
 						}
-						states[i].update(v, false)
+						if err := states[i].update(v, false); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -194,6 +212,9 @@ func (o *HashAggOp) compute(ctx *ExecCtx) error {
 	gKeys := make([]types.Value, numGroups)
 
 	for {
+		if err := ctx.Ctx.Err(); err != nil {
+			return err
+		}
 		b, err := o.child.NextBatch(ctx)
 		if err != nil {
 			return err
@@ -233,13 +254,17 @@ func (o *HashAggOp) compute(ctx *ExecCtx) error {
 
 			for i, sp := range o.plan.Aggs {
 				if sp.Arg == nil {
-					target.states[i].update(types.NullValue(), true)
+					if err := target.states[i].update(types.NullValue(), true); err != nil {
+						return err
+					}
 				} else {
 					v, err := Eval(sp.Arg, r, ctx)
 					if err != nil {
 						return err
 					}
-					target.states[i].update(v, false)
+					if err := target.states[i].update(v, false); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -317,6 +342,9 @@ func (o *SortOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 		o.sorted = true
 		var items []sortItem
 		for {
+			if err := ctx.Ctx.Err(); err != nil {
+				return nil, err
+			}
 			b, err := o.child.NextBatch(ctx)
 			if err != nil {
 				return nil, err
@@ -393,13 +421,13 @@ type TopNOp struct {
 func (o *TopNOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 	if !o.done {
 		o.done = true
-		lim, err := evalIntLimit(o.plan.Limit, ctx)
+		lim, err := evalIntLimit(o.plan.Limit, ctx, math.MaxInt64)
 		if err != nil {
 			return nil, err
 		}
 		off := int64(0)
 		if o.plan.Offset != nil {
-			off, err = evalIntLimit(o.plan.Offset, ctx)
+			off, err = evalIntLimit(o.plan.Offset, ctx, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -422,6 +450,9 @@ func (o *TopNOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 		}
 
 		for {
+			if err := ctx.Ctx.Err(); err != nil {
+				return nil, err
+			}
 			b, err := o.child.NextBatch(ctx)
 			if err != nil {
 				return nil, err
@@ -545,7 +576,7 @@ func (o *LimitOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 	if !o.inited {
 		o.inited = true
 		if o.plan.Limit != nil {
-			l, err := evalIntLimit(o.plan.Limit, ctx)
+			l, err := evalIntLimit(o.plan.Limit, ctx, math.MaxInt64)
 			if err != nil {
 				return nil, err
 			}
@@ -553,7 +584,7 @@ func (o *LimitOp) NextBatch(ctx *ExecCtx) (*Batch, error) {
 			o.hasLim = true
 		}
 		if o.plan.Offset != nil {
-			off, err := evalIntLimit(o.plan.Offset, ctx)
+			off, err := evalIntLimit(o.plan.Offset, ctx, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -725,13 +756,14 @@ func hashRow(r types.Row) uint64 {
 	return h
 }
 
-func evalIntLimit(expr planner.BoundExpr, ctx *ExecCtx) (int64, error) {
+// evalIntLimit evaluates a LIMIT or OFFSET expression; NULL yields ifNull.
+func evalIntLimit(expr planner.BoundExpr, ctx *ExecCtx, ifNull int64) (int64, error) {
 	v, err := Eval(expr, nil, ctx)
 	if err != nil {
 		return 0, err
 	}
 	if v.IsNull() {
-		return 0, nil
+		return ifNull, nil
 	}
 	iv, err := types.Cast(v, types.TypeInt)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,13 +27,13 @@ type Result struct {
 	RowsAffected int64
 	LastInsertID int64
 	Message      string
+	CommandTag   string // PostgreSQL completion tag, e.g. "INSERT 0 3"
 }
 
 // --- DDL Execution ---
 
 func (e *Engine) execCreateSchema(stmt *sql.CreateSchemaStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	if e.cat.HasSchema(stmt.Name) {
 		if stmt.IfNotExists {
@@ -43,8 +44,6 @@ func (e *Engine) execCreateSchema(stmt *sql.CreateSchemaStmt) (*Result, error) {
 
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlCreateSchema, SchemaName: stmt.Name})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.cat.CreateSchema(stmt.Name, stmt.IfNotExists); err != nil {
 			return err
 		}
@@ -58,8 +57,7 @@ func (e *Engine) execCreateSchema(stmt *sql.CreateSchemaStmt) (*Result, error) {
 }
 
 func (e *Engine) execDropSchema(stmt *sql.DropSchemaStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	existed, err := e.cat.ValidateDropSchema(stmt.Name, stmt.IfExists, stmt.Cascade)
 	if err != nil {
@@ -71,8 +69,6 @@ func (e *Engine) execDropSchema(stmt *sql.DropSchemaStmt) (*Result, error) {
 
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropSchema, SchemaName: stmt.Name, Cascade: stmt.Cascade})
 	_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.cat.DropSchema(stmt.Name, stmt.IfExists, stmt.Cascade); err != nil {
 			return err
 		}
@@ -86,8 +82,7 @@ func (e *Engine) execDropSchema(stmt *sql.DropSchemaStmt) (*Result, error) {
 }
 
 func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	schemaName, canonicalName := catalog.NormalizeTableName(stmt.Name)
 	if !strings.EqualFold(schemaName, "public") && !e.cat.HasSchema(schemaName) {
@@ -329,9 +324,7 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 	}
 
 	// Create in catalog first to obtain deterministic IDs, then WAL-log durably!
-	e.ckptMu.RLock()
 	created, err := e.cat.CreateTable(td, 0)
-	e.ckptMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -341,14 +334,14 @@ func (e *Engine) execCreateTable(stmt *sql.CreateTableStmt, loc *time.Location) 
 		e.txMgr.SetFloorTS(lsn)
 		return nil
 	}); err != nil {
+		_, _ = e.cat.DropTable(created.Name, false)
 		return nil, err
 	}
 	return &Result{Message: fmt.Sprintf("CREATE TABLE %s", created.Name)}, nil
 }
 
 func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	if _, ok := e.cat.GetTable(stmt.Name); !ok {
 		if stmt.IfExists {
@@ -362,8 +355,6 @@ func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
 
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropTable, TableName: stmt.Name, Cascade: stmt.Cascade})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		_, err := e.cat.DropTable(stmt.Name, stmt.Cascade)
 		if err == nil {
 			e.txMgr.SetFloorTS(lsn)
@@ -377,8 +368,7 @@ func (e *Engine) execDropTable(stmt *sql.DropTableStmt) (*Result, error) {
 }
 
 func (e *Engine) execCreateIndex(stmt *sql.CreateIndexStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 	return e.execCreateIndexLocked(stmt)
 }
 
@@ -415,42 +405,40 @@ func (e *Engine) execCreateIndexLocked(stmt *sql.CreateIndexStmt) (*Result, erro
 		DescFlags:  descs,
 		Unique:     stmt.Unique,
 	}
-	if stmt.Unique {
-		if err := e.validateUniqueIndexBackfill(td, idxDef); err != nil {
-			return nil, err
-		}
+	if err := e.validateIndexBackfill(td, idxDef); err != nil {
+		return nil, err
 	}
+	idxDef.MarkBuilding()
 
-	e.ckptMu.RLock()
 	created, itree, err := e.cat.CreateIndex(idxDef, 0)
-	e.ckptMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
 
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlCreateIndex, Index: created})
 	_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.backfillIndex(td, created, itree, lsn); err != nil {
-			_ = e.cat.DropIndex(created.Name)
 			return err
 		}
+		created.SetValidFrom(lsn)
 		e.txMgr.SetFloorTS(lsn)
 		return nil
 	})
 	if err != nil {
+		_ = e.cat.DropIndex(created.Name)
 		return nil, err
 	}
 	return &Result{Message: fmt.Sprintf("CREATE INDEX %s", created.Name)}, nil
 }
 
-func (e *Engine) validateUniqueIndexBackfill(td *catalog.TableDef, idx *catalog.IndexDef) error {
+// validateIndexBackfill checks that every existing row can be indexed (key length, uniqueness)
+// before CREATE INDEX is logged.
+func (e *Engine) validateIndexBackfill(td *catalog.TableDef, idx *catalog.IndexDef) error {
 	allCols := make([]int, len(td.Columns))
 	for i := range allCols {
 		allCols[i] = i
 	}
-	iter, err := e.ScanTable(nil, td, nil, nil, false, false, allCols, false)
+	iter, err := e.ScanTable(nil, td, nil, nil, false, false, allCols, true)
 	if err != nil {
 		return err
 	}
@@ -469,7 +457,10 @@ func (e *Engine) validateUniqueIndexBackfill(td *catalog.TableDef, idx *catalog.
 		}
 		for _, ent := range entries {
 			prefix, hasNull := idx.EncodeIndexPrefix(keyBuf[:0], ent.Row)
-			if !hasNull {
+			if len(prefix)+len(ent.PK) > txn.MaxLogicalKeyLen {
+				return fmt.Errorf("cannot create index %s: %w (maximum is %d bytes)", idx.Name, txn.ErrKeyTooLong, txn.MaxLogicalKeyLen)
+			}
+			if idx.Unique && !hasNull {
 				ps := string(prefix)
 				if _, dup := seenUniq[ps]; dup {
 					return fmt.Errorf("UNIQUE index %s violation during backfill", idx.Name)
@@ -529,8 +520,7 @@ func (e *Engine) backfillIndex(td *catalog.TableDef, idx *catalog.IndexDef, itre
 }
 
 func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	if _, ok := e.cat.GetIndex(stmt.Name); !ok {
 		if stmt.IfExists {
@@ -543,8 +533,6 @@ func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
 	}
 	payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlDropIndex, IndexName: stmt.Name})
 	_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-		e.ckptMu.RLock()
-		defer e.ckptMu.RUnlock()
 		if err := e.cat.DropIndex(stmt.Name); err != nil {
 			return err
 		}
@@ -558,8 +546,7 @@ func (e *Engine) execDropIndex(stmt *sql.DropIndexStmt) (*Result, error) {
 }
 
 func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *time.Location) (*Result, error) {
-	e.ddlMu.Lock()
-	defer e.ddlMu.Unlock()
+	defer e.beginDDL()()
 
 	switch stmt.Action {
 	case sql.AlterAddColumn:
@@ -568,6 +555,9 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.TableName)
 		}
 		c := stmt.NewColumn
+		if c.AutoIncrement || c.PrimaryKey {
+			return nil, fmt.Errorf("ALTER TABLE ADD COLUMN does not support PRIMARY KEY or auto-incrementing columns")
+		}
 		colDef := catalog.ColumnDef{
 			Name:    c.Name,
 			Type:    c.Type,
@@ -576,6 +566,23 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 		if c.DefaultExpr != nil {
 			if err := applyColumnDefault(&colDef, c.DefaultExpr, loc); err != nil {
 				return nil, err
+			}
+		}
+
+		if colDef.DefaultExprSQL != "" {
+			missing, err := coerceColVal(evalColumnDefault(colDef, loc), colDef.Type, colDef.NotNull, loc)
+			if err != nil {
+				return nil, err
+			}
+			colDef.MissingVal = &missing
+		}
+		if colDef.NotNull && (!colDef.HasDefault || (colDef.DefaultExprSQL == "" && colDef.DefaultVal.IsNull())) {
+			populated, err := e.tableHasRows(td)
+			if err != nil {
+				return nil, err
+			}
+			if populated {
+				return nil, fmt.Errorf("column %q of table %q contains NULL values: NOT NULL requires a DEFAULT on a non-empty table", c.Name, td.Name)
 			}
 		}
 
@@ -678,10 +685,11 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			ForeignKeys: newFKs,
 		})
 		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-			e.ckptMu.RLock()
-			defer e.ckptMu.RUnlock()
 			if err := e.cat.AddColumn(stmt.TableName, colDef, newChecks, newFKs); err != nil {
 				return err
+			}
+			if colDef.NotNull || len(newChecks) > 0 || len(newFKs) > 0 {
+				e.invalidatePendingWrites(td.ID, lsn)
 			}
 			e.txMgr.SetFloorTS(lsn)
 			return nil
@@ -709,10 +717,8 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 		if !exists {
 			return &Result{Message: "ALTER TABLE"}, nil
 		}
-		if sess != nil && sess.InTx() && sess.tx.TableWrites != nil {
-			if tb, ok := sess.tx.TableWrites[td.ID]; ok && len(tb.Ops) > 0 {
-				return nil, fmt.Errorf("cannot DROP COLUMN %q on table %q while uncommitted writes exist in current transaction", stmt.ColumnName, td.Name)
-			}
+		if sess.hasPendingWrites(td.ID) {
+			return nil, fmt.Errorf("cannot DROP COLUMN %q on table %q while uncommitted writes exist in current transaction", stmt.ColumnName, td.Name)
 		}
 
 		// Collect CHECK constraints on this table that reference the dropped column (PostgreSQL auto-drops them).
@@ -734,8 +740,8 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			DropCheckNames: dropCheckNames,
 		})
 		_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-			e.ckptMu.RLock()
-			defer e.ckptMu.RUnlock()
+			e.invalidatePendingWrites(td.ID, lsn)
+			defer e.beginLayoutChange()()
 			if err := e.rewriteTableDropColumn(td, dropIdx); err != nil {
 				return err
 			}
@@ -756,6 +762,9 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			return nil, fmt.Errorf("%w: %s", catalog.ErrTableNotFound, stmt.TableName)
 		}
 		tc := stmt.Constraint
+		if (tc.IsCheck || tc.IsForeignKey) && sess.hasPendingWrites(td.ID) {
+			return nil, fmt.Errorf("cannot ADD CONSTRAINT on table %q while uncommitted writes exist in current transaction", td.Name)
+		}
 		if tc.IsCheck {
 			if exprContainsSubquery(tc.Check.Expr) {
 				return nil, fmt.Errorf("subqueries are not allowed in CHECK constraints")
@@ -782,11 +791,10 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			}
 			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddCheck, TableName: td.Name, Check: &chk})
 			_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-				e.ckptMu.RLock()
-				defer e.ckptMu.RUnlock()
 				if err := e.cat.AddCheckConstraint(td.Name, chk); err != nil {
 					return err
 				}
+				e.invalidatePendingWrites(td.ID, lsn)
 				e.txMgr.SetFloorTS(lsn)
 				return nil
 			})
@@ -813,11 +821,10 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			}
 			payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlAddForeignKey, TableName: td.Name, ForeignKey: &fkDef})
 			_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-				e.ckptMu.RLock()
-				defer e.ckptMu.RUnlock()
 				if err := e.cat.AddForeignKey(td.Name, fkDef); err != nil {
 					return err
 				}
+				e.invalidatePendingWrites(td.ID, lsn)
 				e.txMgr.SetFloorTS(lsn)
 				return nil
 			})
@@ -862,8 +869,6 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 			IfExists:       stmt.IfExists,
 		})
 		_, err = e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-			e.ckptMu.RLock()
-			defer e.ckptMu.RUnlock()
 			if err := e.cat.DropConstraint(stmt.TableName, stmt.ConstraintName, stmt.IfExists); err != nil {
 				return err
 			}
@@ -881,8 +886,6 @@ func (e *Engine) execAlterTable(sess *Session, stmt *sql.AlterTableStmt, loc *ti
 		}
 		payload, _ := json.Marshal(&ddlWALPayload{Kind: ddlRenameTable, TableName: stmt.TableName, NewName: stmt.NewName})
 		_, err := e.wal.AppendAndApply(storage.WALRecordDDL, payload, func(lsn uint64) error {
-			e.ckptMu.RLock()
-			defer e.ckptMu.RUnlock()
 			if err := e.cat.RenameTable(stmt.TableName, stmt.NewName); err != nil {
 				return err
 			}
@@ -1317,6 +1320,19 @@ func (e *Engine) execInsert(ctx context.Context, tx *txn.Tx, stmt *sql.InsertStm
 						}
 						return nil, fmt.Errorf("%w: concurrent insert conflict on table %s", txn.ErrSerializationFailure, td.Name)
 					}
+					// The conflicting row vanished: another transaction is deleting or renaming it, and
+					// its commit reaches the table before the index. Give it time to finish.
+					var dup *duplicateKeyError
+					if probeErr == nil && tx.Isolation == txn.IsolationReadCommitted && errors.As(err, &dup) {
+						isTarget := ocMatchPK
+						if dup.index != nil {
+							isTarget = slices.Contains(ocMatchIndexes, dup.index)
+						}
+						if isTarget && rowAttempt < maxUpsertRowRetries {
+							time.Sleep(time.Duration(rowAttempt) * 50 * time.Microsecond)
+							continue
+						}
+					}
 				}
 				return nil, err
 			}
@@ -1384,7 +1400,7 @@ func (e *Engine) getLatestRowByPK(tx *txn.Tx, td *catalog.TableDef, pkLogicalKey
 	}
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
-		return nil, false, false, fmt.Errorf("table tree not found for %s", td.Name)
+		return nil, false, false, fmt.Errorf("%w: table %s", errRelationDropped, td.Name)
 	}
 	val, latestTS, exists, err := e.latestCommittedVersion(tree, pkLogicalKey)
 	if err != nil || !exists || len(val) == 0 || val[0] == mvccTombstone {
@@ -1886,7 +1902,7 @@ func (e *Engine) deleteRowInTx(tx *txn.Tx, td *catalog.TableDef, oldPKKey []byte
 func (e *Engine) checkWriteConflict(tx *txn.Tx, td *catalog.TableDef, pkKey []byte) error {
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
-		return fmt.Errorf("table tree missing for %s", td.Name)
+		return fmt.Errorf("%w: table %s", errRelationDropped, td.Name)
 	}
 	_, latestTS, exists, err := e.latestCommittedVersion(tree, pkKey)
 	if err != nil {
@@ -1898,13 +1914,21 @@ func (e *Engine) checkWriteConflict(tx *txn.Tx, td *catalog.TableDef, pkKey []by
 	return nil
 }
 
+// duplicateKeyError reports a primary key (index == nil) or UNIQUE index violation.
+type duplicateKeyError struct {
+	index *catalog.IndexDef
+	msg   string
+}
+
+func (e *duplicateKeyError) Error() string { return e.msg }
+
 func (e *Engine) checkKeyAvailableForInsert(tx *txn.Tx, td *catalog.TableDef, pkKey []byte) error {
 	// Check own tx write buffer first
 	if tx.TableWrites != nil {
 		if tb, ok := tx.TableWrites[td.ID]; ok {
 			if op, found := tb.Get(pkKey); found {
 				if !op.IsDelete {
-					return fmt.Errorf("duplicate primary key violation on table %s", td.Name)
+					return &duplicateKeyError{msg: "duplicate primary key violation on table " + td.Name}
 				}
 				// Deleted earlier in same tx -> safe to re-insert (still check concurrent commit conflict below)
 			}
@@ -1913,7 +1937,7 @@ func (e *Engine) checkKeyAvailableForInsert(tx *txn.Tx, td *catalog.TableDef, pk
 
 	tree, ok := e.cat.GetTableTree(td.ID)
 	if !ok {
-		return fmt.Errorf("table tree missing for %s", td.Name)
+		return fmt.Errorf("%w: table %s", errRelationDropped, td.Name)
 	}
 	val, latestTS, exists, err := e.latestCommittedVersion(tree, pkKey)
 	if err != nil {
@@ -1934,7 +1958,7 @@ func (e *Engine) checkKeyAvailableForInsert(tx *txn.Tx, td *catalog.TableDef, pk
 				}
 			}
 			if !deletedInSelf {
-				return fmt.Errorf("duplicate primary key violation on table %s", td.Name)
+				return &duplicateKeyError{msg: "duplicate primary key violation on table " + td.Name}
 			}
 		}
 	}
@@ -1947,7 +1971,7 @@ func (e *Engine) checkUniqueIndex(tx *txn.Tx, idx *catalog.IndexDef, row []types
 		return err
 	}
 	if found {
-		return fmt.Errorf("UNIQUE constraint violation on index %s", idx.Name)
+		return &duplicateKeyError{index: idx, msg: "UNIQUE constraint violation on index " + idx.Name}
 	}
 	return nil
 }

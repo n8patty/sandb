@@ -30,6 +30,10 @@ func New(cat *catalog.Catalog) *Planner {
 type scope struct {
 	cols  []OutCol
 	outer *scope
+
+	// ungrouped is set on the scope of an aggregate's output: the aggregate's input, whose
+	// remaining columns exist but may not be referenced.
+	ungrouped *scope
 }
 
 // tableQualifierMatches reports whether a column's table qualifier colTable matches a SQL
@@ -88,6 +92,11 @@ func (s *scope) resolve(table, name string) (*BoundColRef, error) {
 		}
 		if matches > 1 {
 			return nil, fmt.Errorf("ambiguous column reference %q", name)
+		}
+		if cur.ungrouped != nil {
+			if c, err := cur.ungrouped.resolve(table, name); err == nil && c.OuterDepth == 0 {
+				return nil, fmt.Errorf("column %q must appear in GROUP BY or be used in an aggregate function", name)
+			}
 		}
 		depth++
 	}
@@ -758,7 +767,7 @@ func (p *Planner) planJoin(
 	}
 
 	for _, c := range onConjuncts {
-		if bin, ok := c.(*sql.BinaryExpr); ok && bin.Op == sql.TokEq {
+		if bin, ok := c.(*sql.BinaryExpr); ok && bin.Op == sql.TokEq && !isRowExpr(bin.Left) && !isRowExpr(bin.Right) {
 			// Try binding bin.Left on Left & bin.Right on Right (or reversed).
 			// Skip volatile expressions (e.g., VOLATILE custom functions) so they are never evaluated
 			// on the wrong side or double-evaluated in HashJoin/IndexNLJ!
@@ -1616,7 +1625,19 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 		}
 		be = foldConstants(be)
 		groupExprs[i] = be
-		groupASTKeys[i] = be.String()
+		groupASTKeys[i] = exprKey(be)
+	}
+
+	// Subqueries in the SELECT list, HAVING or ORDER BY run once per group: their enclosing row
+	// is the aggregate's output row, in which only grouped columns have a name.
+	aggScope := &scope{cols: make([]OutCol, len(groupExprs)), outer: outer, ungrouped: baseScope}
+	namedCols := make(map[int]bool, len(groupExprs))
+	for i, ge := range groupExprs {
+		aggScope.cols[i] = OutCol{Name: "?group?", HiddenFromUnqualified: true}
+		if c, ok := ge.(*BoundColRef); ok && c.OuterDepth == 0 && !namedCols[c.Idx] {
+			namedCols[c.Idx] = true
+			aggScope.cols[i] = baseScope.cols[c.Idx]
+		}
 	}
 
 	// Collect all Aggregate Calls from SELECT list and HAVING, rewriting expressions
@@ -1644,7 +1665,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 					}
 					boundArg = foldConstants(boundArg)
 				}
-				key := fmt.Sprintf("%d:%v:%v:%v", kind, call.Star, call.Distinct, boundArg)
+				key := fmt.Sprintf("%d:%v:%v:%s", kind, call.Star, call.Distinct, exprKey(boundArg))
 				aggIdx, exists := aggIndexByKey[key]
 				if !exists {
 					aggIdx = len(aggs)
@@ -1666,12 +1687,14 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 		}
 
 		// Check if expression matches one of the GROUP BY expressions!
-		if boundDirect, err := p.bindExpr(e, baseScope); err == nil {
+		if len(groupExprs) == 0 {
+			// Nothing to match; binding every sub-expression again would be quadratic.
+		} else if boundDirect, err := p.bindExpr(e, baseScope); err == nil {
 			folded := foldConstants(boundDirect)
-			s := folded.String()
+			s := exprKey(folded)
 			for gi, gk := range groupASTKeys {
 				if s == gk {
-					return &BoundColRef{Idx: gi, Name: s, Type: p.inferExprType(folded)}, nil
+					return &BoundColRef{Idx: gi, Name: folded.String(), Type: p.inferExprType(folded)}, nil
 				}
 			}
 		}
@@ -1741,7 +1764,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 			return &BoundRow{Elems: elems}, nil
 		case *sql.InExpr:
 			if x.Subquery != nil {
-				sub, err := p.planSelectWithOuter(x.Subquery, outer)
+				sub, err := p.planSelectWithOuter(x.Subquery, aggScope)
 				if err != nil {
 					return nil, err
 				}
@@ -1750,7 +1773,7 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 					return nil, err
 				}
 				p.nextSubID++
-				return &BoundInSubquery{Expr: inner, Not: x.Not, SubPlan: sub, SubID: p.nextSubID}, nil
+				return &BoundInSubquery{Expr: inner, Not: x.Not, SubPlan: sub, Correlated: planContainsOuterRef(sub), SubID: p.nextSubID}, nil
 			}
 			inner, err := rewriteForAgg(x.Expr)
 			if err != nil {
@@ -1849,6 +1872,8 @@ func (p *Planner) planAggAndProject(child PlanNode, stmt *sql.SelectStmt, topOrd
 				}
 			}
 			return &BoundCall{Name: x.Name, Args: args, Star: x.Star, Distinct: x.Distinct}, nil
+		case *sql.SubqueryExpr, *sql.ExistsExpr:
+			return p.bindExpr(e, aggScope)
 		default:
 			return nil, fmt.Errorf("unsupported expression %T in aggregate query", e)
 		}
@@ -2236,7 +2261,9 @@ func foldConstants(e BoundExpr) BoundExpr {
 			switch x.Op {
 			case sql.TokMinus:
 				if lit.Val.Type == types.TypeInt {
-					return &BoundLiteral{Val: types.IntValue(-lit.Val.Int)}
+					if n, err := types.NegInt(lit.Val.Int); err == nil {
+						return &BoundLiteral{Val: types.IntValue(n)}
+					}
 				}
 				if lit.Val.Type == types.TypeFloat {
 					return &BoundLiteral{Val: types.FloatValue(-lit.Val.AsFloat())}
@@ -2297,27 +2324,11 @@ func tryFoldBinary(op sql.TokenKind, a, b types.Value) (types.Value, bool) {
 		return types.NullValue(), true
 	}
 	switch op {
-	case sql.TokPlus:
-		if a.Type == types.TypeInt && b.Type == types.TypeInt {
-			return types.IntValue(a.Int + b.Int), true
-		}
-		if (a.Type == types.TypeInt || a.Type == types.TypeFloat) && (b.Type == types.TypeInt || b.Type == types.TypeFloat) {
-			return types.FloatValue(a.AsFloat() + b.AsFloat()), true
-		}
-	case sql.TokMinus:
-		if a.Type == types.TypeInt && b.Type == types.TypeInt {
-			return types.IntValue(a.Int - b.Int), true
-		}
-		if (a.Type == types.TypeInt || a.Type == types.TypeFloat) && (b.Type == types.TypeInt || b.Type == types.TypeFloat) {
-			return types.FloatValue(a.AsFloat() - b.AsFloat()), true
-		}
-	case sql.TokStar:
-		if a.Type == types.TypeInt && b.Type == types.TypeInt {
-			return types.IntValue(a.Int * b.Int), true
-		}
-		if (a.Type == types.TypeInt || a.Type == types.TypeFloat) && (b.Type == types.TypeInt || b.Type == types.TypeFloat) {
-			return types.FloatValue(a.AsFloat() * b.AsFloat()), true
-		}
+	case sql.TokPlus, sql.TokMinus, sql.TokStar:
+		// Leave overflow and type errors to execution: the expression may never be evaluated.
+		arithOp := map[sql.TokenKind]types.ArithOp{sql.TokPlus: types.OpAdd, sql.TokMinus: types.OpSub, sql.TokStar: types.OpMul}[op]
+		v, err := types.Arith(arithOp, a, b)
+		return v, err == nil
 	case sql.TokConcat:
 		return types.TextValue(a.String() + b.String()), true
 	case sql.TokEq:
@@ -2347,6 +2358,19 @@ func tryFoldBinary(op sql.TokenKind, a, b types.Value) (types.Value, bool) {
 // --- Helper utilities ---
 
 func splitAnd(e sql.Expr) []sql.Expr {
+	// (a, b) = (c, d) filters exactly like a = c AND b = d, which index lookups and hash
+	// joins can use.
+	if b, ok := e.(*sql.BinaryExpr); ok && b.Op == sql.TokEq {
+		l, lok := b.Left.(*sql.RowExpr)
+		r, rok := b.Right.(*sql.RowExpr)
+		if lok && rok && len(l.Elems) == len(r.Elems) && len(l.Elems) > 0 {
+			var parts []sql.Expr
+			for i := range l.Elems {
+				parts = append(parts, splitAnd(&sql.BinaryExpr{Op: sql.TokEq, Left: l.Elems[i], Right: r.Elems[i]})...)
+			}
+			return parts
+		}
+	}
 	if bin, ok := e.(*sql.BinaryExpr); ok && bin.Op == sql.KwAND {
 		return append(splitAnd(bin.Left), splitAnd(bin.Right)...)
 	}
@@ -2391,7 +2415,32 @@ func hasLocalColRef(e BoundExpr) bool {
 				return true
 			}
 		}
-	case *BoundInSubquery, *BoundSubquery, *BoundExists:
+	case *BoundInList:
+		if hasLocalColRef(x.Expr) {
+			return true
+		}
+		for _, item := range x.List {
+			if hasLocalColRef(item) {
+				return true
+			}
+		}
+	case *BoundBetween:
+		return hasLocalColRef(x.Expr) || hasLocalColRef(x.Low) || hasLocalColRef(x.High)
+	case *BoundLike:
+		return hasLocalColRef(x.Expr) || hasLocalColRef(x.Pattern)
+	case *BoundCase:
+		if hasLocalColRef(x.Operand) || hasLocalColRef(x.Else) {
+			return true
+		}
+		for _, w := range x.Whens {
+			if hasLocalColRef(w.When) || hasLocalColRef(w.Then) {
+				return true
+			}
+		}
+	case *BoundLiteral, *BoundParam:
+		return false
+	default:
+		// Subqueries, and any node type not analyzed above: assume it depends on the row.
 		return true
 	}
 	return false
@@ -2578,6 +2627,17 @@ func exprHasAggregate(e sql.Expr) bool {
 				return true
 			}
 		}
+	case *sql.InExpr:
+		if exprHasAggregate(x.Expr) {
+			return true
+		}
+		for _, it := range x.List {
+			if exprHasAggregate(it) {
+				return true
+			}
+		}
+	case *sql.LikeExpr:
+		return exprHasAggregate(x.Expr) || exprHasAggregate(x.Pattern)
 	case *sql.BetweenExpr:
 		return exprHasAggregate(x.Expr) || exprHasAggregate(x.Low) || exprHasAggregate(x.High)
 	}
@@ -3256,4 +3316,9 @@ func orderByUsesSelectAliases(orderBy []sql.OrderByItem, selectItems []sql.Selec
 		}
 	}
 	return false
+}
+
+func isRowExpr(e sql.Expr) bool {
+	_, ok := e.(*sql.RowExpr)
+	return ok
 }

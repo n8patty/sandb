@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -72,14 +73,16 @@ type WAL struct {
 	// Reusable encode buffer owned exclusively by the active group-commit leader.
 	encBuf []byte
 	closed bool
+	failed error // set once the file can no longer be trusted; all later commits fail
 }
 
 // OpenWAL opens or creates a WAL file at path, starting LSNs strictly above startLSN.
 func OpenWAL(path string, syncMode SyncMode, startLSN uint64) (*WAL, error) {
 	if path == "" || syncMode == SyncOff {
 		return &WAL{
-			syncMode: SyncOff,
-			nextLSN:  startLSN + 1,
+			syncMode:  SyncOff,
+			nextLSN:   startLSN + 1,
+			flushedTo: startLSN,
 		}, nil
 	}
 
@@ -87,12 +90,18 @@ func OpenWAL(path string, syncMode SyncMode, startLSN uint64) (*WAL, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := f.Stat()
+	// Drop anything after the last intact record. Appending behind a torn tail would make
+	// every later commit unreachable for the next recovery.
+	validLen, err := walValidLen(path)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
 	}
-	if st.Size() == 0 {
+	if err := f.Truncate(validLen); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if validLen == 0 {
 		if _, err := f.Write(walMagic[:]); err != nil {
 			_ = f.Close()
 			return nil, err
@@ -101,6 +110,7 @@ func OpenWAL(path string, syncMode SyncMode, startLSN uint64) (*WAL, error) {
 			_ = f.Close()
 			return nil, err
 		}
+		validLen = int64(len(walMagic))
 	} else {
 		if _, err := f.Seek(0, io.SeekEnd); err != nil {
 			_ = f.Close()
@@ -116,7 +126,7 @@ func OpenWAL(path string, syncMode SyncMode, startLSN uint64) (*WAL, error) {
 		flushedTo: startLSN,
 		encBuf:    make([]byte, 0, 64*1024),
 	}
-	w.bytesOut.Store(st.Size())
+	w.bytesOut.Store(validLen)
 	return w, nil
 }
 
@@ -135,6 +145,11 @@ func (w *WAL) AppendAndApply(recType WALRecordType, payload []byte, applyFn func
 	if w.closed {
 		w.qMu.Unlock()
 		return 0, errors.New("WAL is closed")
+	}
+	if w.failed != nil {
+		err := w.failed
+		w.qMu.Unlock()
+		return 0, err
 	}
 	w.pending = append(w.pending, req)
 	if w.flushing {
@@ -163,13 +178,15 @@ func (w *WAL) runLeaderLoop() {
 		// Grab entire current queue as one Group Commit batch.
 		batch := w.pending
 		w.pending = nil
+		ioErr := w.failed
 		baseLSN := w.nextLSN
 		w.nextLSN += uint64(len(batch))
 		w.qMu.Unlock()
 
 		// Step 1: Encode all records in the batch into one contiguous buffer and write + fsync ONCE.
-		var ioErr error
-		if w.file != nil && w.syncMode != SyncOff {
+		if ioErr != nil {
+			// The log failed after these requests were queued.
+		} else if w.file != nil && w.syncMode != SyncOff {
 			w.encBuf = w.encBuf[:0]
 			for i, r := range batch {
 				r.lsn = baseLSN + uint64(i)
@@ -177,12 +194,16 @@ func (w *WAL) runLeaderLoop() {
 			}
 			if _, err := w.file.Write(w.encBuf); err != nil {
 				ioErr = fmt.Errorf("wal write: %w", err)
+				w.discardUnwritten(ioErr, false)
 			} else {
-				w.bytesOut.Add(int64(len(w.encBuf)))
 				if w.syncMode == SyncFull {
 					if err := w.file.Sync(); err != nil {
 						ioErr = fmt.Errorf("wal sync: %w", err)
+						w.discardUnwritten(ioErr, true)
 					}
+				}
+				if ioErr == nil {
+					w.bytesOut.Add(int64(len(w.encBuf)))
 				}
 			}
 		} else {
@@ -191,14 +212,15 @@ func (w *WAL) runLeaderLoop() {
 			}
 		}
 
-		// Step 2: Execute each commit's applyFn in exact LSN order and notify callers.
+		// Step 2: Execute each commit's applyFn in exact LSN order, then notify callers.
+		// flushedTo must be published before any caller resumes: a checkpoint may start as
+		// soon as they do, and it records flushedTo as the LSN its pages contain.
 		for _, r := range batch {
 			if ioErr != nil {
 				r.err = ioErr
 			} else if r.applyFn != nil {
 				r.err = r.applyFn(r.lsn)
 			}
-			close(r.done)
 		}
 
 		if ioErr == nil && len(batch) > 0 {
@@ -206,6 +228,26 @@ func (w *WAL) runLeaderLoop() {
 			w.flushedTo = batch[len(batch)-1].lsn
 			w.qMu.Unlock()
 		}
+		for _, r := range batch {
+			close(r.done)
+		}
+	}
+}
+
+// discardUnwritten removes the bytes of a failed batch so that recovery never replays a
+// commit that was reported as failed. If that is impossible, or if fsync failed (after which
+// the kernel may have dropped dirty pages), the WAL refuses all further commits.
+func (w *WAL) discardUnwritten(cause error, fatal bool) {
+	end := w.bytesOut.Load()
+	if err := w.file.Truncate(end); err != nil {
+		fatal = true
+	} else if _, err := w.file.Seek(end, io.SeekStart); err != nil {
+		fatal = true
+	}
+	if fatal {
+		w.qMu.Lock()
+		w.failed = fmt.Errorf("write-ahead log is unusable after an I/O error, reopen the database: %w", cause)
+		w.qMu.Unlock()
 	}
 }
 
@@ -278,6 +320,47 @@ func (w *WAL) Close() error {
 	return nil
 }
 
+// walValidLen returns the length of the intact prefix of the WAL at path (0 if it has no header).
+func walValidLen(path string) (int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	if len(data) < len(walMagic) {
+		return 0, nil
+	}
+	if !bytes.Equal(data[:len(walMagic)], walMagic[:]) {
+		return 0, fmt.Errorf("invalid WAL header magic")
+	}
+	pos := len(walMagic)
+	for {
+		_, end, ok := nextWALRecord(data, pos)
+		if !ok {
+			return int64(pos), nil
+		}
+		pos = end
+	}
+}
+
+// nextWALRecord decodes the record at pos. ok is false at the end of the intact log.
+func nextWALRecord(data []byte, pos int) (rec WALRecord, end int, ok bool) {
+	if pos+17 > len(data) {
+		return rec, pos, false
+	}
+	payloadLen := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+	end = pos + 13 + payloadLen + 4
+	if payloadLen < 0 || end > len(data) {
+		return rec, pos, false
+	}
+	if ChecksumBytes(data[pos:end-4]) != binary.LittleEndian.Uint32(data[end-4:end]) {
+		return rec, pos, false
+	}
+	rec.LSN = binary.LittleEndian.Uint64(data[pos+4 : pos+12])
+	rec.Type = WALRecordType(data[pos+12])
+	rec.Payload = data[pos+13 : end-4]
+	return rec, end, true
+}
+
 // ReadWAL reads all valid, CRC32C-verified records with LSN > afterLSN from a WAL file.
 // Stops gracefully at EOF or any torn/partial record at the tail of the file (crash safety).
 func ReadWAL(path string, afterLSN uint64) ([]WALRecord, uint64, error) {
@@ -307,34 +390,20 @@ func ReadWAL(path string, afterLSN uint64) ([]WALRecord, uint64, error) {
 	maxLSN := afterLSN
 	var records []WALRecord
 
-	for pos+17 <= len(data) {
-		payloadLen := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
-		recEnd := pos + 13 + payloadLen + 4
-		if payloadLen < 0 || recEnd > len(data) {
-			// Torn/partial trailing record from an abrupt crash; truncate replay here.
+	for {
+		rec, end, ok := nextWALRecord(data, pos)
+		if !ok {
+			// End of log, or a torn trailing record from an abrupt crash.
 			break
 		}
-		expectedCRC := binary.LittleEndian.Uint32(data[recEnd-4 : recEnd])
-		actualCRC := ChecksumBytes(data[pos : recEnd-4])
-		if actualCRC != expectedCRC {
-			// Torn/corrupted trailing record; stop replay cleanly.
-			break
+		if rec.LSN > maxLSN {
+			maxLSN = rec.LSN
 		}
-		lsn := binary.LittleEndian.Uint64(data[pos+4 : pos+12])
-		recType := WALRecordType(data[pos+12])
-		if lsn > maxLSN {
-			maxLSN = lsn
+		if rec.LSN > afterLSN {
+			rec.Payload = append([]byte(nil), rec.Payload...)
+			records = append(records, rec)
 		}
-		if lsn > afterLSN {
-			payload := make([]byte, payloadLen)
-			copy(payload, data[pos+13:pos+13+payloadLen])
-			records = append(records, WALRecord{
-				LSN:     lsn,
-				Type:    recType,
-				Payload: payload,
-			})
-		}
-		pos = recEnd
+		pos = end
 	}
 	return records, maxLSN, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -196,6 +197,9 @@ type ColumnDef struct {
 	HasDefault      bool           `json:"has_default,omitempty"`
 	DefaultVal      types.Value    `json:"default_val,omitempty"`
 	DefaultExprSQL  string         `json:"default_expr_sql,omitempty"`
+	// MissingVal is what rows written before ALTER TABLE ADD COLUMN contain when the default
+	// is not a constant (e.g. CURRENT_TIMESTAMP, evaluated once when the column was added).
+	MissingVal *types.Value `json:"missing_val,omitempty"`
 }
 
 // ColumnStats holds basic statistics populated by ANALYZE for cost-based optimization.
@@ -223,6 +227,28 @@ type IndexDef struct {
 	DescFlags  []bool         `json:"desc_flags"`
 	Unique     bool           `json:"unique,omitempty"`
 	RootPageID storage.PageID `json:"root_page_id"`
+
+	// validFrom is the commit timestamp of the index backfill. The index holds no entries
+	// for older snapshots, so those must read the table instead. nil means always valid.
+	validFrom *atomic.Uint64
+}
+
+// MarkBuilding makes the index unusable for every snapshot until SetValidFrom is called.
+func (idx *IndexDef) MarkBuilding() {
+	idx.validFrom = new(atomic.Uint64)
+	idx.validFrom.Store(math.MaxUint64)
+}
+
+// SetValidFrom publishes the index to transactions that began at or after ts.
+func (idx *IndexDef) SetValidFrom(ts uint64) {
+	if idx.validFrom != nil {
+		idx.validFrom.Store(ts)
+	}
+}
+
+// ValidFor reports whether the index is complete for a transaction that began at beginTS.
+func (idx *IndexDef) ValidFor(beginTS uint64) bool {
+	return idx.validFrom == nil || idx.validFrom.Load() <= beginTS
 }
 
 // TableDef describes a relational table's schema, storage roots, indexes, and statistics.
@@ -241,8 +267,9 @@ type TableDef struct {
 	Stats            TableStats        `json:"stats"`
 
 	// Runtime cached fields (not serialized)
-	nextRowID atomic.Int64
-	rowCount  atomic.Int64
+	// Counters are shared by all copy-on-write versions of the same table.
+	nextRowID *atomic.Int64
+	rowCount  *atomic.Int64
 	statsPtr  atomic.Pointer[TableStats]
 	colMap    map[string]int
 	colTypes  []types.DataType
@@ -251,6 +278,8 @@ type TableDef struct {
 
 // InitRuntime populates runtime lookup caches and counters on TableDef when loading/creating.
 func (td *TableDef) InitRuntime() {
+	td.nextRowID = new(atomic.Int64)
+	td.rowCount = new(atomic.Int64)
 	td.nextRowID.Store(td.NextRowIDVal)
 	td.rowCount.Store(td.Stats.RowCount)
 	stCopy := td.Stats
@@ -265,7 +294,9 @@ func (td *TableDef) refreshColumnCaches() {
 	for i, c := range td.Columns {
 		td.colMap[strings.ToLower(c.Name)] = i
 		td.colTypes[i] = c.Type
-		if c.HasDefault {
+		if c.MissingVal != nil {
+			td.defaults[i] = *c.MissingVal
+		} else if c.HasDefault {
 			td.defaults[i] = c.DefaultVal
 		} else {
 			td.defaults[i] = types.NullValue()
@@ -535,6 +566,38 @@ func (c *Catalog) FlushMetadata() error {
 		}
 	}
 	return nil
+}
+
+// editTableLocked replaces td with a private copy that may be mutated, and registers the copy.
+// Running queries keep using the version they started with, so published TableDef and
+// IndexDef values are never modified (apart from fields guarded by c.mu).
+func (c *Catalog) editTableLocked(td *TableDef) *TableDef {
+	n := &TableDef{
+		ID:               td.ID,
+		Name:             td.Name,
+		Columns:          append([]ColumnDef(nil), td.Columns...),
+		PKCols:           append([]int(nil), td.PKCols...),
+		HasImplicitRowID: td.HasImplicitRowID,
+		AutoIncCol:       td.AutoIncCol,
+		NextRowIDVal:     td.NextRowIDVal,
+		RootPageID:       td.RootPageID,
+		Checks:           append([]CheckConstraint(nil), td.Checks...),
+		ForeignKeys:      append([]ForeignKeyDef(nil), td.ForeignKeys...),
+		Stats:            td.Stats,
+		nextRowID:        td.nextRowID,
+		rowCount:         td.rowCount,
+	}
+	n.statsPtr.Store(td.statsPtr.Load())
+	for _, idx := range td.Indexes {
+		cp := *idx
+		n.Indexes = append(n.Indexes, &cp)
+		c.indexes[strings.ToLower(cp.Name)] = &cp
+		c.indexesByID[cp.ID] = &cp
+	}
+	n.refreshColumnCaches()
+	c.tables[strings.ToLower(td.Name)] = n
+	c.tablesByID[td.ID] = n
+	return n
 }
 
 func (c *Catalog) persistTableLocked(td *TableDef) error {
@@ -820,6 +883,7 @@ func (c *Catalog) dropTableLocked(name string, cascade bool) (*TableDef, error) 
 			kept = append(kept, fk)
 		}
 		if removed {
+			other = c.editTableLocked(other)
 			other.ForeignKeys = kept
 			if err := c.persistTableLocked(other); err != nil {
 				return nil, err
@@ -892,6 +956,7 @@ func (c *Catalog) CreateIndex(idx *IndexDef, forcedID uint32) (*IndexDef, *btree
 	}
 	idx.RootPageID = itree.RootPageID()
 
+	td = c.editTableLocked(td)
 	td.Indexes = append(td.Indexes, idx)
 	c.indexes[lidxName] = idx
 	c.indexesByID[idx.ID] = idx
@@ -920,6 +985,7 @@ func (c *Catalog) DropIndex(name string) error {
 				return err
 			}
 		}
+		td = c.editTableLocked(td)
 		kept := td.Indexes[:0]
 		for _, cur := range td.Indexes {
 			if cur.ID != idx.ID {
@@ -962,6 +1028,7 @@ func (c *Catalog) AddColumn(tableName string, col ColumnDef, checks []CheckConst
 			return fmt.Errorf("%w: %s", ErrConstraintExists, fk.Name)
 		}
 	}
+	td = c.editTableLocked(td)
 	td.Columns = append(td.Columns, col)
 	td.Checks = append(td.Checks, checks...)
 	td.ForeignKeys = append(td.ForeignKeys, fks...)
@@ -1078,6 +1145,8 @@ func (c *Catalog) DropColumn(tableName, colName string, ifExists, cascade bool, 
 		}
 	}
 
+	td = c.editTableLocked(td)
+
 	// 1. Update or CASCADE-drop cross-table FKs referencing td.
 	for _, other := range c.tables {
 		if other.ID == td.ID {
@@ -1100,6 +1169,7 @@ func (c *Catalog) DropColumn(tableName, colName string, ifExists, cascade bool, 
 			}
 		}
 		if modified {
+			other = c.editTableLocked(other)
 			other.ForeignKeys = kept
 			if err := c.persistTableLocked(other); err != nil {
 				return false, err
@@ -1219,6 +1289,7 @@ func (c *Catalog) AddCheckConstraint(tableName string, chk CheckConstraint) erro
 	if c.hasConstraintNameLocked(td, chk.Name) {
 		return fmt.Errorf("%w: %s", ErrConstraintExists, chk.Name)
 	}
+	td = c.editTableLocked(td)
 	td.Checks = append(td.Checks, chk)
 	if err := c.persistTableLocked(td); err != nil {
 		return err
@@ -1239,6 +1310,7 @@ func (c *Catalog) AddForeignKey(tableName string, fk ForeignKeyDef) error {
 	if c.hasConstraintNameLocked(td, fk.Name) {
 		return fmt.Errorf("%w: %s", ErrConstraintExists, fk.Name)
 	}
+	td = c.editTableLocked(td)
 	td.ForeignKeys = append(td.ForeignKeys, fk)
 	if err := c.persistTableLocked(td); err != nil {
 		return err
@@ -1260,6 +1332,7 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 	// 1. Check CHECK constraints
 	for i, chk := range td.Checks {
 		if strings.EqualFold(chk.Name, constraintName) {
+			td = c.editTableLocked(td)
 			td.Checks = append(td.Checks[:i], td.Checks[i+1:]...)
 			if err := c.persistTableLocked(td); err != nil {
 				return err
@@ -1272,6 +1345,7 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 	// 2. Check FOREIGN KEY constraints
 	for i, fk := range td.ForeignKeys {
 		if strings.EqualFold(fk.Name, constraintName) {
+			td = c.editTableLocked(td)
 			td.ForeignKeys = append(td.ForeignKeys[:i], td.ForeignKeys[i+1:]...)
 			if err := c.persistTableLocked(td); err != nil {
 				return err
@@ -1287,6 +1361,7 @@ func (c *Catalog) DropConstraint(tableName, constraintName string, ifExists bool
 			if err := c.checkUniqueIndexNotReferencedByFKLocked(td, idx); err != nil {
 				return err
 			}
+			td = c.editTableLocked(td)
 			td.Indexes = append(td.Indexes[:i], td.Indexes[i+1:]...)
 			if it, ok := c.indexTrees[idx.ID]; ok {
 				_ = it.Drop()
@@ -1384,6 +1459,7 @@ func (c *Catalog) RenameTable(oldName, newName string) error {
 		return fmt.Errorf("%w: %s", ErrTableExists, newName)
 	}
 	_, _ = c.catTree.Delete([]byte("T:" + lOld))
+	td = c.editTableLocked(td)
 	delete(c.tables, lOld)
 	td.Name = newCanonical
 	for _, idx := range td.Indexes {
@@ -1395,6 +1471,9 @@ func (c *Catalog) RenameTable(oldName, newName string) error {
 		updated := false
 		for i := range other.ForeignKeys {
 			if TableKey(other.ForeignKeys[i].RefTable) == lOld {
+				if !updated && other.ID != td.ID {
+					other = c.editTableLocked(other)
+				}
 				other.ForeignKeys[i].RefTable = newCanonical
 				updated = true
 			}
@@ -1655,6 +1734,7 @@ func (c *Catalog) UpdateStats(tableName string, stats TableStats) error {
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
+	td = c.editTableLocked(td)
 	td.Stats = stats
 	td.rowCount.Store(stats.RowCount)
 	stCopy := stats

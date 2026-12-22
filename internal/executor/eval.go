@@ -49,13 +49,7 @@ func Eval(e planner.BoundExpr, row types.Row, ctx *ExecCtx) (types.Value, error)
 		case sql.TokPlus:
 			return v, nil
 		case sql.TokMinus:
-			if v.Type == types.TypeInt {
-				return types.IntValue(-v.Int), nil
-			}
-			if v.Type == types.TypeFloat {
-				return types.FloatValue(-v.AsFloat()), nil
-			}
-			return types.NullValue(), fmt.Errorf("cannot negate %s", v.Type)
+			return types.Arith(types.OpSub, types.IntValue(0), v)
 		case sql.KwNOT:
 			b, err := toBool(v)
 			if err != nil {
@@ -635,44 +629,15 @@ func evalBinary(x *planner.BoundBinary, row types.Row, ctx *ExecCtx) (types.Valu
 	case sql.TokConcat:
 		return types.TextValue(lv.String() + rv.String()), nil
 	case sql.TokPlus:
-		if lv.Type == types.TypeInt && rv.Type == types.TypeInt {
-			return types.IntValue(lv.Int + rv.Int), nil
-		}
-		return types.FloatValue(lv.AsFloat() + rv.AsFloat()), nil
+		return types.Arith(types.OpAdd, lv, rv)
 	case sql.TokMinus:
-		if lv.Type == types.TypeInt && rv.Type == types.TypeInt {
-			return types.IntValue(lv.Int - rv.Int), nil
-		}
-		return types.FloatValue(lv.AsFloat() - rv.AsFloat()), nil
+		return types.Arith(types.OpSub, lv, rv)
 	case sql.TokStar:
-		if lv.Type == types.TypeInt && rv.Type == types.TypeInt {
-			return types.IntValue(lv.Int * rv.Int), nil
-		}
-		return types.FloatValue(lv.AsFloat() * rv.AsFloat()), nil
+		return types.Arith(types.OpMul, lv, rv)
 	case sql.TokSlash:
-		if lv.Type == types.TypeInt && rv.Type == types.TypeInt {
-			if rv.Int == 0 {
-				return types.NullValue(), fmt.Errorf("division by zero")
-			}
-			return types.IntValue(lv.Int / rv.Int), nil
-		}
-		rf := rv.AsFloat()
-		if rf == 0 {
-			return types.NullValue(), fmt.Errorf("division by zero")
-		}
-		return types.FloatValue(lv.AsFloat() / rf), nil
+		return types.Arith(types.OpDiv, lv, rv)
 	case sql.TokPercent:
-		if lv.Type == types.TypeInt && rv.Type == types.TypeInt {
-			if rv.Int == 0 {
-				return types.NullValue(), fmt.Errorf("modulo by zero")
-			}
-			return types.IntValue(lv.Int % rv.Int), nil
-		}
-		rf := rv.AsFloat()
-		if rf == 0 {
-			return types.NullValue(), fmt.Errorf("modulo by zero")
-		}
-		return types.FloatValue(math.Mod(lv.AsFloat(), rf)), nil
+		return types.Arith(types.OpMod, lv, rv)
 	default:
 		return types.NullValue(), fmt.Errorf("unsupported binary operator")
 	}
@@ -686,6 +651,37 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 			return types.NullValue(), err
 		}
 		args[i] = v
+	}
+
+	// Numeric arguments may arrive as FLOAT or TEXT; convert them before use.
+	first, second := -1, -1
+	target := types.TypeNull
+	switch call.Name {
+	case "ABS", "FLOOR", "CEIL", "CEILING", "TO_TIMESTAMP":
+		first = 0
+	case "ROUND":
+		first, second, target = 0, 1, types.TypeInt
+	case "SUBSTR", "SUBSTRING":
+		first, second, target = 2, 1, types.TypeInt
+	case "LEFT", "RIGHT":
+		second, target = 1, types.TypeInt
+	}
+	if first >= 0 && first < len(args) {
+		var err error
+		if first == 0 {
+			args[first], err = types.ToNumeric(args[first])
+		} else {
+			args[first], err = types.Cast(args[first], target)
+		}
+		if err != nil {
+			return types.NullValue(), fmt.Errorf("%s: %w", call.Name, err)
+		}
+	}
+	if second >= 0 && second < len(args) {
+		var err error
+		if args[second], err = types.Cast(args[second], target); err != nil {
+			return types.NullValue(), fmt.Errorf("%s: %w", call.Name, err)
+		}
 	}
 
 	switch call.Name {
@@ -724,7 +720,11 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		}
 		if args[0].Type == types.TypeInt {
 			if args[0].Int < 0 {
-				return types.IntValue(-args[0].Int), nil
+				n, err := types.NegInt(args[0].Int)
+				if err != nil {
+					return types.NullValue(), err
+				}
+				return types.IntValue(n), nil
 			}
 			return args[0], nil
 		}
@@ -743,7 +743,14 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 			prec = args[1].AsInt()
 		}
 		pow := math.Pow(10, float64(prec))
-		return types.FloatValue(math.Round(f*pow) / pow), nil
+		scaled := f * pow
+		if pow == 0 {
+			return types.FloatValue(0), nil
+		}
+		if math.IsInf(scaled, 0) || math.IsNaN(scaled) {
+			return args[0], nil // more digits requested than f has
+		}
+		return types.FloatValue(math.Round(scaled) / pow), nil
 
 	case "FLOOR":
 		if len(args) != 1 {
@@ -800,28 +807,24 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		if args[0].IsNull() || args[1].IsNull() {
 			return types.NullValue(), nil
 		}
-		runes := []rune(args[0].String())
-		start := int(args[1].AsInt()) - 1 // SQL 1-based indexing
-		if start < 0 {
-			start = 0
+		if len(args) == 3 && args[2].IsNull() {
+			return types.NullValue(), nil
 		}
-		if start >= len(runes) {
+		// Positions are 1-based and may lie before the string: the length then counts from
+		// there, so SUBSTR('hello', 0, 2) is 'h'.
+		runes := []rune(args[0].String())
+		start, end := args[1].AsInt(), int64(len(runes))+1
+		if len(args) == 3 {
+			l := max(args[2].AsInt(), 0)
+			if stop, err := types.AddInt(start, l); err == nil && stop < end {
+				end = stop
+			}
+		}
+		start = max(start, 1)
+		if start >= end {
 			return types.TextValue(""), nil
 		}
-		end := len(runes)
-		if len(args) == 3 {
-			if args[2].IsNull() {
-				return types.NullValue(), nil
-			}
-			l := int(args[2].AsInt())
-			if l < 0 {
-				l = 0
-			}
-			if start+l < end {
-				end = start + l
-			}
-		}
-		return types.TextValue(string(runes[start:end])), nil
+		return types.TextValue(string(runes[start-1 : end-1])), nil
 
 	case "TRIM":
 		if len(args) < 1 || len(args) > 2 {
@@ -887,13 +890,7 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 			return types.NullValue(), nil
 		}
 		runes := []rune(args[0].String())
-		n := int(args[1].AsInt())
-		if n < 0 {
-			n = 0
-		}
-		if n > len(runes) {
-			n = len(runes)
-		}
+		n := sideLength(args[1].AsInt(), len(runes))
 		return types.TextValue(string(runes[:n])), nil
 
 	case "RIGHT":
@@ -904,13 +901,7 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 			return types.NullValue(), nil
 		}
 		runes := []rune(args[0].String())
-		n := int(args[1].AsInt())
-		if n < 0 {
-			n = 0
-		}
-		if n > len(runes) {
-			n = len(runes)
-		}
+		n := sideLength(args[1].AsInt(), len(runes))
 		return types.TextValue(string(runes[len(runes)-n:])), nil
 
 	case "TYPEOF":
@@ -951,6 +942,9 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 			sec = args[0].Int
 		} else {
 			f := args[0].AsFloat()
+			if math.IsNaN(f) || math.Abs(f) > 1e10 {
+				return types.NullValue(), types.ErrTimestampOutOfRange
+			}
 			sec = int64(math.Floor(f))
 			nsec = int64(math.Round((f - float64(sec)) * 1e9))
 		}
@@ -959,7 +953,7 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		if loc != nil && loc != time.UTC {
 			dispTZ = loc.String()
 		}
-		return types.TimestamptzValue(time.Unix(sec, nsec).UTC(), dispTZ), nil
+		return types.TimestampFromUnix(sec, nsec, dispTZ)
 
 	case "CURRENT_SETTING":
 		if len(args) != 1 {
@@ -991,6 +985,14 @@ func evalScalarCall(call *planner.BoundCall, row types.Row, ctx *ExecCtx) (types
 		}
 		return types.NullValue(), fmt.Errorf("unknown function %q", call.Name)
 	}
+}
+
+// sideLength resolves the count argument of LEFT and RIGHT: a negative count means all but that many.
+func sideLength(n int64, total int) int {
+	if n < 0 {
+		return int(max(int64(total)+max(n, -int64(total)), 0))
+	}
+	return int(min(n, int64(total)))
 }
 
 // IsBuiltinFunction reports whether name collides with any built-in aggregate or scalar SQL function.
@@ -1216,12 +1218,17 @@ func matchLike(text, pattern string, caseInsensitive bool) bool {
 	starIdx, matchIdx := -1, 0
 
 	for si < len(s) {
-		if pi < len(p) && (p[pi] == '_' || p[pi] == s[si]) {
-			si++
-			pi++
-		} else if pi < len(p) && p[pi] == '%' {
+		// The wildcard is tested first so that a literal '%' in the text cannot consume it.
+		if pi < len(p) && p[pi] == '%' {
 			starIdx = pi
 			matchIdx = si
+			pi++
+		} else if pi+1 < len(p) && p[pi] == '\\' && p[pi+1] == s[si] {
+			// Backslash makes the next pattern character literal.
+			si++
+			pi += 2
+		} else if pi < len(p) && p[pi] != '\\' && (p[pi] == '_' || p[pi] == s[si]) {
+			si++
 			pi++
 		} else if starIdx != -1 {
 			pi = starIdx + 1

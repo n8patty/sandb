@@ -24,6 +24,8 @@ const (
 var (
 	ErrKeyTooLarge = errors.New("btree key exceeds maximum length")
 	ErrKeyNotFound = errors.New("key not found")
+	// ErrTreeDropped is returned to readers whose tree was dropped by concurrent DDL.
+	ErrTreeDropped = errors.New("btree was dropped")
 )
 
 // BTree is a disk-backed B+Tree operating on arbitrary comparable []byte keys and []byte values.
@@ -413,6 +415,9 @@ type pathEntry struct {
 
 func (t *BTree) findLeafLocked(key []byte) (storage.PageID, error) {
 	cur := t.rootID
+	if cur == storage.InvalidPageID {
+		return storage.InvalidPageID, ErrTreeDropped
+	}
 	for {
 		f, err := t.bp.FetchPage(cur)
 		if err != nil {
@@ -431,6 +436,9 @@ func (t *BTree) findLeafLocked(key []byte) (storage.PageID, error) {
 
 func (t *BTree) findLeafWithPathLocked(key []byte, path *[]pathEntry) (storage.PageID, error) {
 	cur := t.rootID
+	if cur == storage.InvalidPageID {
+		return storage.InvalidPageID, ErrTreeDropped
+	}
 	for {
 		f, err := t.bp.FetchPage(cur)
 		if err != nil {
@@ -450,6 +458,9 @@ func (t *BTree) findLeafWithPathLocked(key []byte, path *[]pathEntry) (storage.P
 
 func (t *BTree) findLeftmostLeafLocked() (storage.PageID, error) {
 	cur := t.rootID
+	if cur == storage.InvalidPageID {
+		return storage.InvalidPageID, ErrTreeDropped
+	}
 	for {
 		f, err := t.bp.FetchPage(cur)
 		if err != nil {
@@ -467,6 +478,9 @@ func (t *BTree) findLeftmostLeafLocked() (storage.PageID, error) {
 
 func (t *BTree) findRightmostLeafLocked() (storage.PageID, error) {
 	cur := t.rootID
+	if cur == storage.InvalidPageID {
+		return storage.InvalidPageID, ErrTreeDropped
+	}
 	for {
 		f, err := t.bp.FetchPage(cur)
 		if err != nil {
@@ -628,7 +642,17 @@ func (t *BTree) splitInternalLocked(leftFrame *storage.Frame, insertIdx int, new
 		allCells[i+1] = cp
 	}
 
-	mid := total / 2
+	// Split by bytes, not by cell count: keys vary from a few bytes to MaxKeyLen, and an
+	// even count can leave one half larger than a page.
+	totalBytes := 0
+	for _, c := range allCells {
+		totalBytes += len(c) + storage.SlotSize
+	}
+	mid, leftBytes := 0, 0
+	for mid < total-2 && (mid == 0 || leftBytes+len(allCells[mid])/2 < totalBytes/2) {
+		leftBytes += len(allCells[mid]) + storage.SlotSize
+		mid++
+	}
 	promotedKey := append([]byte(nil), internalCellKey(allCells[mid])...)
 	leftRightChild := internalCellLeftChild(allCells[mid])
 
