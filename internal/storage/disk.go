@@ -118,10 +118,19 @@ type FileStore struct {
 	file *os.File
 }
 
-// OpenFileStore opens or creates a paged database file on disk.
+// ErrDatabaseInUse is returned when the database file is already open elsewhere.
+var ErrDatabaseInUse = errors.New("database is already open in another sandb process (such as sandb-tui); close it and try again")
+
+// OpenFileStore opens or creates a paged database file on disk. It holds an exclusive lock
+// until Close: each open database caches pages and log positions in memory, so two of them
+// on one file would overwrite each other's commits.
 func OpenFileStore(path string) (*FileStore, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
+		return nil, err
+	}
+	if err := lockFile(f); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	return &FileStore{path: path, file: f}, nil

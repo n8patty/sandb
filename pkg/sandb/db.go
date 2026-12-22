@@ -41,6 +41,10 @@ type TxOptions struct {
 	ReadOnly  bool
 }
 
+// ErrDatabaseInUse is returned by Open when the database file is already open,
+// in this process or another one.
+var ErrDatabaseInUse = storage.ErrDatabaseInUse
+
 // Sentinel transaction errors returned by Exec/Commit/Savepoint operations.
 var (
 	ErrReadOnlyTx           = txn.ErrReadOnlyTx

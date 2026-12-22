@@ -52,6 +52,8 @@ go build -o sandb-tui ./cmd/sandb-tui
 ./sandb -db hitachi_storage.sdb -tui
 ```
 
+A database file can be open in only one process at a time. While the TUI, shell or server has it open, other `sandb` commands on that file stop with an error and change nothing.
+
 ### Interactive SQL Shell
 ```bash
 ./sandb -db myapp.sdb
